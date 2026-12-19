@@ -68,9 +68,22 @@ function Invoke-NtDrawTopology {
 
     if (-not $State.HasData) {
         $y0 = 20
-        foreach ($t in @('NETWORK TOOL // LAN RECON TERMINAL', '', '> INITIALIZING PROBE ........ OK', '> SWEEPING SUBNET ......... RUNNING', '> AWAITING ARP TABLE ...... _')) {
+        $stat = [string]$State.Sync.Status
+        if ($stat -eq '') { $stat = 'waiting for the first scan' }
+        foreach ($t in @('NETWORK TOOL // LAN RECON TERMINAL', '', '> INITIALIZING PROBE ........ OK', ('> SCAN ...................... ' + $stat.ToUpper()), '> AWAITING ARP TABLE ...... _')) {
             $g.DrawString($t, $script:Font['Bold'], $script:Brush['Text'], 20, $y0)
             $y0 += 20
+        }
+        # show the newest error, if any, so a stuck start explains itself
+        $errs = @(Get-NtLog | Where-Object { $_ -like '*`[ERROR`]*' -or $_ -like '*`[WARN`]*' })
+        if ($errs.Count -gt 0) {
+            $y0 += 12
+            $g.DrawString('> LAST PROBLEM (see the Log tab for all):', $script:Font['Bold'], $script:Brush['Gw'], 20, $y0)
+            $y0 += 20
+            foreach ($e in @($errs | Select-Object -Last 3)) {
+                $g.DrawString([string]$e, $script:Font['Norm'], $script:Brush['Bad'], 20, $y0)
+                $y0 += 18
+            }
         }
         Invoke-NtDrawScanlines -Graphics $g
         return

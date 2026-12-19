@@ -137,3 +137,32 @@ Scheduled speed + loss test
 
 Export
  - "Export PNG" also works on the Health, Path and Wi-Fi tabs.
+
+
+Tray mode, 30-day history and ISP report (added)
+-------------------------------------------------
+Tray mode
+ - Minimizing the window hides it to the system tray; monitoring, the outage timeline and the daily
+   speed test keep running. Double-click the tray icon to bring the window back.
+ - Right-click the tray icon: Open, Run speed + loss test now, ISP report, Start with Windows (minimized),
+   Minimize to tray (untick to minimize to the taskbar as usual), Exit.
+ - "Start with Windows" puts a shortcut in your Startup folder that runs the tool hidden with
+   -StartMinimized. Untick it to remove the shortcut.
+ - Closing the window with X also hides it to the tray (untick "Close button keeps it running in the
+   tray" in the tray menu to make X exit). To quit, right-click the tray icon and choose Exit.
+
+30-day history
+ - Every minute is written to Data\history\yyyy-MM-dd.csv (pings answered/lost and total latency for
+   router and internet, DNS results). Files older than 30 days are deleted at startup.
+ - At startup the saved files are loaded in the background; the 24 h outage timeline is refilled, so a
+   restart does not wipe it.
+ - Health tab: "Last 30 days" table (availability, down minutes, loss, latency, router loss, DNS failures)
+   and an "Hour of day" grid for the last 7 days that shows patterns such as evening slowdowns.
+
+ISP report
+ - Health tab -> "ISP report" (or the tray menu). Choose 1-30 days; the first time it asks for your
+   subscribed speed (e.g. 500/500), saved in Data\settings.json (edit or delete that file to change it).
+ - Saves a PNG and a TXT with the same name: availability, outages (count, total, longest), packet loss
+   and latency to router vs internet, speed tests against the subscription, a verdict on whether the
+   problem is local or on the ISP side, daily table, hour-of-day grid, outage list, speed tests and the
+   current Path verdict if a trace is running.

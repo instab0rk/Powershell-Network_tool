@@ -60,6 +60,12 @@ function New-NtMonitorState {
         Path         = (New-NtPathState)
         # speed history
         SpeedHist    = @()
+        # long-term history
+        Days         = @{}
+        Hours        = @{}
+        FlushMin     = [DateTime]::MinValue
+        HistoryLoaded = $false
+        NextSpeed    = $null
     }
 }
 
@@ -104,19 +110,20 @@ function Add-NtAlert {
 
 function Add-NtBucket {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$State, [string]$Scope, [int]$Ok, [int]$Lost)
+    param([Parameter(Mandatory)]$State, [string]$Scope, [int]$Ok, [int]$Lost, [long]$SumMs = 0)
     $list = $State.Mon.Buckets[$Scope]
     $now = Get-Date
     $minute = New-Object DateTime($now.Year, $now.Month, $now.Day, $now.Hour, $now.Minute, 0)
     $last = $null
     if ($list.Count -gt 0) { $last = $list[$list.Count - 1] }
     if ($null -eq $last -or $last.T -ne $minute) {
-        $last = @{ T = $minute; Ok = 0; Lost = 0 }
+        $last = @{ T = $minute; Ok = 0; Lost = 0; Sum = [long]0 }
         [void]$list.Add($last)
         while ($list.Count -gt 1440) { $list.RemoveAt(0) }
     }
     $last.Ok = [int]$last.Ok + $Ok
     $last.Lost = [int]$last.Lost + $Lost
+    $last.Sum = [long]$last.Sum + $SumMs
 }
 
 function Set-NtOutageState {
@@ -173,17 +180,237 @@ function Update-NtOutages {
         $rec = $State.Stats[$ip]
         $ok = [int]$rec.Ok
         $lost = [int]$rec.Lost
+        $sum = [long]$rec.Sum
         $prev = $null
         if ($m.LastCounts.ContainsKey($scope)) { $prev = $m.LastCounts[$scope] }
-        $m.LastCounts[$scope] = @{ Ok = $ok; Lost = $lost; Ip = $ip }
+        $m.LastCounts[$scope] = @{ Ok = $ok; Lost = $lost; Sum = $sum; Ip = $ip }
         if ($null -eq $prev -or [string]$prev.Ip -ne $ip) { continue }
         $dOk = $ok - [int]$prev.Ok
         $dLost = $lost - [int]$prev.Lost
+        $dSum = $sum - [long]$prev.Sum
+        if ($dSum -lt 0) { $dSum = 0 }
         if (($dOk + $dLost) -gt 0) {
-            Add-NtBucket -State $State -Scope $scope -Ok $dOk -Lost $dLost
+            Add-NtBucket -State $State -Scope $scope -Ok $dOk -Lost $dLost -SumMs $dSum
             Set-NtOutageState -State $State -Scope $scope -Down ([int]$rec.Consec -ge 3)
         }
     }
+    Save-NtMinuteHistory -State $State
+}
+
+# ============================================================================ long-term history (30 days)
+# Data\history\yyyy-MM-dd.csv, one row per minute:
+#   Minute,GwOk,GwLost,GwSum,NetOk,NetLost,NetSum,DnsOk,DnsLost
+# Sum = total round-trip ms of the answered pings (average = Sum / Ok).
+
+function Find-NtBucket {
+    param($List, [DateTime]$Minute)
+    for ($i = $List.Count - 1; $i -ge 0 -and $i -ge $List.Count - 6; $i--) {
+        if ([DateTime]$List[$i].T -eq $Minute) { return $List[$i] }
+    }
+    $null
+}
+
+# Adds one minute row to the in-memory day / hour-of-day aggregates.
+function Add-NtHistoryRow {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Days, [Parameter(Mandatory)][hashtable]$Hours, [string]$Date, [int]$Hour, [long[]]$V)
+    # V: GwOk, GwLost, GwSum, NetOk, NetLost, NetSum, DnsOk, DnsLost
+    if (-not $Days.ContainsKey($Date)) {
+        $Days[$Date] = @{ Date = $Date; GwOk = [long]0; GwLost = [long]0; GwSum = [long]0; NetOk = [long]0; NetLost = [long]0; NetSum = [long]0; DnsOk = [long]0; DnsLost = [long]0; Minutes = 0; DownMin = 0 }
+    }
+    $d = $Days[$Date]
+    $names = 'GwOk', 'GwLost', 'GwSum', 'NetOk', 'NetLost', 'NetSum', 'DnsOk', 'DnsLost'
+    for ($i = 0; $i -lt 8; $i++) { $d[$names[$i]] = [long]$d[$names[$i]] + $V[$i] }
+    if (($V[3] + $V[4]) -gt 0) {
+        $d.Minutes = [int]$d.Minutes + 1
+        if ($V[3] -eq 0) { $d.DownMin = [int]$d.DownMin + 1 }
+    }
+    $hk = '{0}|{1}' -f $Date, $Hour
+    if (-not $Hours.ContainsKey($hk)) { $Hours[$hk] = @{ Ok = [long]0; Lost = [long]0; Sum = [long]0; DownMin = 0 } }
+    $h = $Hours[$hk]
+    $h.Ok = [long]$h.Ok + $V[3]
+    $h.Lost = [long]$h.Lost + $V[4]
+    $h.Sum = [long]$h.Sum + $V[5]
+    if (($V[3] + $V[4]) -gt 0 -and $V[3] -eq 0) { $h.DownMin = [int]$h.DownMin + 1 }
+}
+
+# Called every 5 s: writes every finished minute to today's file and the aggregates.
+function Save-NtMinuteHistory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    $cur = New-Object DateTime($now.Year, $now.Month, $now.Day, $now.Hour, $now.Minute, 0)
+    if ($null -eq $m.FlushMin -or $m.FlushMin -eq [DateTime]::MinValue) { $m.FlushMin = $cur; return }
+    $guard = 0
+    while ($m.FlushMin -lt $cur -and $guard -lt 10) {
+        $min = [DateTime]$m.FlushMin
+        $m.FlushMin = $min.AddMinutes(1)
+        $guard++
+        $v = New-Object 'long[]' 8
+        $any = $false
+        $i = 0
+        foreach ($scope in 'Gateway', 'Internet') {
+            $b = Find-NtBucket $m.Buckets[$scope] $min
+            if ($null -ne $b) { $v[$i] = [long]$b.Ok; $v[$i + 1] = [long]$b.Lost; $v[$i + 2] = [long]$b.Sum; $any = $true }
+            $i += 3
+        }
+        $b = Find-NtBucket $m.Buckets['Dns'] $min
+        if ($null -ne $b) { $v[6] = [long]$b.Ok; $v[7] = [long]$b.Lost; $any = $true }
+        if (-not $any) { continue }
+        $date = $min.ToString('yyyy-MM-dd')
+        Add-NtHistoryRow -Days $m.Days -Hours $m.Hours -Date $date -Hour $min.Hour -V $v
+        try {
+            $dir = Get-NtDataFile -State $State -Name 'history'
+            if ($dir) {
+                if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+                $f = Join-Path $dir ($date + '.csv')
+                $line = '{0},{1}' -f $min.ToString('HH:mm'), ($v -join ',')
+                if (-not (Test-Path -LiteralPath $f)) { $line = 'Minute,GwOk,GwLost,GwSum,NetOk,NetLost,NetSum,DnsOk,DnsLost' + [Environment]::NewLine + $line }
+                [System.IO.File]::AppendAllText($f, ($line + [Environment]::NewLine))
+            }
+        } catch { }
+        $m.Ver = [int]$m.Ver + 1
+    }
+    if ($m.FlushMin -lt $cur) { $m.FlushMin = $cur }
+}
+
+# Worker: reads up to $KeepDays of history files, deletes older ones, returns aggregates and the
+# minute rows of the last 24 h (to refill the timeline after a restart).
+function Invoke-NtLoadHistory {
+    [CmdletBinding()]
+    param([string]$Dir, [int]$KeepDays = 30)
+    $days = @{}
+    $hours = @{}
+    $recent = New-Object System.Collections.ArrayList
+    $cutoff = (Get-Date).Date.AddDays(-($KeepDays - 1))
+    $since = (Get-Date).AddHours(-24)
+    $files = 0
+    if ($Dir -and (Test-Path -LiteralPath $Dir)) {
+        foreach ($fi in @(Get-ChildItem -LiteralPath $Dir -Filter '*.csv' -File)) {
+            $dt = [DateTime]::MinValue
+            if (-not [DateTime]::TryParseExact($fi.BaseName, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$dt)) { continue }
+            if ($dt -lt $cutoff) {
+                try { Remove-Item -LiteralPath $fi.FullName -Force } catch { }
+                continue
+            }
+            $files++
+            $date = $fi.BaseName
+            $lines = @()
+            try { $lines = [System.IO.File]::ReadAllLines($fi.FullName) } catch { continue }
+            foreach ($line in $lines) {
+                $p = $line.Split(',')
+                if ($p.Count -lt 9 -or $p[0] -notmatch '^\d\d:\d\d$') { continue }
+                $v = New-Object 'long[]' 8
+                for ($i = 0; $i -lt 8; $i++) {
+                    $num = [long]0
+                    if ([long]::TryParse($p[$i + 1], [ref]$num)) { $v[$i] = $num }
+                }
+                $hour = [int]$p[0].Substring(0, 2)
+                Add-NtHistoryRow -Days $days -Hours $hours -Date $date -Hour $hour -V $v
+                $t = $dt.AddHours($hour).AddMinutes([int]$p[0].Substring(3, 2))
+                if ($t -ge $since) { [void]$recent.Add(@{ T = $t; V = $v }) }
+            }
+        }
+    }
+    [pscustomobject]@{ Days = $days; Hours = $hours; Recent = $recent.ToArray(); Files = $files }
+}
+
+function Start-NtHistoryLoad {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace)
+    $dir = Get-NtDataFile -State $State -Name 'history'
+    Start-NtWorker -Runspace $Runspace -Modules $script:MonModules -Command 'Invoke-NtLoadHistory' -Arguments @{ Dir = $dir; KeepDays = 30 }
+}
+
+function Merge-NtHistoryLoad {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Days']) { return }
+    $m = $State.Mon
+    # loaded aggregates first, then whatever this session already added
+    $days = $Result.Days
+    $hours = $Result.Hours
+    foreach ($k in @($m.Days.Keys)) {
+        $x = $m.Days[$k]
+        $v = [long[]]@($x.GwOk, $x.GwLost, $x.GwSum, $x.NetOk, $x.NetLost, $x.NetSum, $x.DnsOk, $x.DnsLost)
+        if (-not $days.ContainsKey($k)) { $days[$k] = $x } else {
+            $names = 'GwOk', 'GwLost', 'GwSum', 'NetOk', 'NetLost', 'NetSum', 'DnsOk', 'DnsLost'
+            for ($i = 0; $i -lt 8; $i++) { $days[$k][$names[$i]] = [long]$days[$k][$names[$i]] + $v[$i] }
+            $days[$k].Minutes = [int]$days[$k].Minutes + [int]$x.Minutes
+            $days[$k].DownMin = [int]$days[$k].DownMin + [int]$x.DownMin
+        }
+    }
+    foreach ($k in @($m.Hours.Keys)) {
+        $x = $m.Hours[$k]
+        if (-not $hours.ContainsKey($k)) { $hours[$k] = $x } else {
+            foreach ($n in 'Ok', 'Lost', 'Sum', 'DownMin') { $hours[$k][$n] = [long]$hours[$k][$n] + [long]$x[$n] }
+        }
+    }
+    $m.Days = $days
+    $m.Hours = $hours
+    # refill the 24 h timeline with minutes from before this session
+    $firstLive = @{}
+    foreach ($scope in 'Gateway', 'Internet', 'Dns') {
+        $firstLive[$scope] = [DateTime]::MaxValue
+        if ($m.Buckets[$scope].Count -gt 0) { $firstLive[$scope] = [DateTime]$m.Buckets[$scope][0].T }
+    }
+    $map = @{ Gateway = 0; Internet = 3; Dns = 6 }
+    foreach ($scope in 'Gateway', 'Internet', 'Dns') {
+        $old = New-Object System.Collections.ArrayList
+        foreach ($r in @($Result.Recent | Sort-Object { $_.T })) {
+            if ([DateTime]$r.T -ge $firstLive[$scope]) { continue }
+            $o = $map[$scope]
+            $ok = [long]$r.V[$o]; $lost = [long]$r.V[$o + 1]
+            if (($ok + $lost) -eq 0) { continue }
+            $sum = [long]0
+            if ($scope -ne 'Dns') { $sum = [long]$r.V[$o + 2] }
+            [void]$old.Add(@{ T = [DateTime]$r.T; Ok = [int]$ok; Lost = [int]$lost; Sum = $sum })
+        }
+        if ($old.Count -gt 0) {
+            $m.Buckets[$scope].InsertRange(0, $old)
+            while ($m.Buckets[$scope].Count -gt 1440) { $m.Buckets[$scope].RemoveAt(0) }
+        }
+    }
+    $m.HistoryLoaded = $true
+    $m.Ver = [int]$m.Ver + 1
+    Write-NtLog -Message ('History loaded: {0} day file(s), {1} days with data' -f $Result.Files, $days.Count)
+}
+
+# Per-day summary objects for the last N days (newest first).
+function Get-NtDaySummaries {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [int]$Days = 30)
+    $out = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $Days; $i++) {
+        $date = (Get-Date).Date.AddDays(-$i).ToString('yyyy-MM-dd')
+        if (-not $State.Mon.Days.ContainsKey($date)) { continue }
+        $d = $State.Mon.Days[$date]
+        $netN = [long]$d.NetOk + [long]$d.NetLost
+        $gwN = [long]$d.GwOk + [long]$d.GwLost
+        $avail = -1.0
+        if ([int]$d.Minutes -gt 0) { $avail = 100.0 * ([int]$d.Minutes - [int]$d.DownMin) / [int]$d.Minutes }
+        $loss = -1.0; if ($netN -gt 0) { $loss = 100.0 * [long]$d.NetLost / $netN }
+        $gwLoss = -1.0; if ($gwN -gt 0) { $gwLoss = 100.0 * [long]$d.GwLost / $gwN }
+        $avg = -1.0; if ([long]$d.NetOk -gt 0) { $avg = [double]$d.NetSum / [long]$d.NetOk }
+        $gwAvg = -1.0; if ([long]$d.GwOk -gt 0) { $gwAvg = [double]$d.GwSum / [long]$d.GwOk }
+        $dnsN = [long]$d.DnsOk + [long]$d.DnsLost
+        $dnsFail = -1.0; if ($dnsN -gt 0) { $dnsFail = 100.0 * [long]$d.DnsLost / $dnsN }
+        [void]$out.Add([pscustomobject]@{
+            Date = $date; Minutes = [int]$d.Minutes; DownMin = [int]$d.DownMin; Availability = $avail
+            LossPct = $loss; AvgMs = $avg; GwLossPct = $gwLoss; GwAvgMs = $gwAvg; DnsFailPct = $dnsFail
+        })
+    }
+    $out.ToArray()
+}
+
+# Hour-of-day cell for a date: @{ Ok; Lost; Sum; DownMin } or $null.
+function Get-NtHourCell {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Date, [int]$Hour)
+    $k = '{0}|{1}' -f $Date, $Hour
+    if ($State.Mon.Hours.ContainsKey($k)) { return $State.Mon.Hours[$k] }
+    $null
 }
 
 # Status of a scope right now: 'up' | 'down' | 'degraded' | 'unknown'.
@@ -1070,6 +1297,74 @@ function Import-NtSpeedHistory {
     } catch { }
 }
 
+
+# ============================================================================ settings (Data\settings.json)
+
+function Get-NtSettings {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $h = @{ SubscribedDown = 0.0; SubscribedUp = 0.0 }
+    try {
+        $f = Get-NtDataFile -State $State -Name 'settings.json'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $o = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+            foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value }
+        }
+    } catch { }
+    $h
+}
+
+function Save-NtSettings {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [hashtable]$Settings)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'settings.json'
+        if ($f) { [System.IO.File]::WriteAllText($f, ([pscustomobject]$Settings | ConvertTo-Json -Depth 3)) }
+    } catch { Write-NtLog -Level Error -Message ('settings.json: {0}' -f $_.Exception.Message) }
+}
+
+# Outage events from Data\outages.csv (plus ones still open) since a given time.
+function Get-NtOutagesSince {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [DateTime]$Since)
+    $out = New-Object System.Collections.ArrayList
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    try {
+        $f = Get-NtDataFile -State $State -Name 'outages.csv'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            foreach ($r in @(Import-Csv -LiteralPath $f)) {
+                $st = [DateTime]::MinValue
+                if (-not [DateTime]::TryParseExact([string]$r.Start, 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$st)) { continue }
+                if ($st -lt $Since) { continue }
+                [void]$out.Add([pscustomobject]@{ Scope = [string]$r.Scope; Start = $st; Seconds = (ConvertTo-NtInt $r.Seconds 0); Open = $false })
+            }
+        }
+    } catch { }
+    foreach ($e in @($State.Mon.Open.Values)) {
+        [void]$out.Add([pscustomobject]@{ Scope = [string]$e.Scope; Start = [DateTime]$e.Start; Seconds = [int]((Get-Date) - [DateTime]$e.Start).TotalSeconds; Open = $true })
+    }
+    @($out.ToArray() | Sort-Object -Property Start -Descending)
+}
+
+# Speed tests from Data\speed-history.csv since a given time.
+function Get-NtSpeedTestsSince {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [DateTime]$Since)
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $rows = @()
+    try {
+        $f = Get-NtDataFile -State $State -Name 'speed-history.csv'
+        if ($f -and (Test-Path -LiteralPath $f)) { $rows = @(Import-Csv -LiteralPath $f) }
+    } catch { }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($r in $rows) {
+        $t = [DateTime]::MinValue
+        if (-not [DateTime]::TryParseExact([string]$r.Time, 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
+        if ($t -ge $Since) { [void]$out.Add($r) }
+    }
+    $out.ToArray()
+}
+
 # ============================================================================ startup
 
 function Initialize-NtMonitor {
@@ -1081,7 +1376,8 @@ function Initialize-NtMonitor {
     Import-NtSpeedHistory -State $State
 }
 
-Export-ModuleMember -Function New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
+Export-ModuleMember -Function Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+    New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,
     Import-NtInventory, Save-NtInventory, Update-NtInventory, Set-NtDeviceLabel, Get-NtInventoryEntry,

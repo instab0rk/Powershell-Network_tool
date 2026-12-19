@@ -17,6 +17,7 @@
     .\Network_tool.ps1
     .\Network_tool.ps1 -Interval 15 -ProbeHost 8.8.8.8
     .\Network_tool.ps1 -SpeedTestHours 12      # automatic speed + loss test every 12 h (default 24)
+    .\Network_tool.ps1 -StartMinimized         # start in the system tray (used by "Start with Windows")
     powershell -WindowStyle Hidden -File .\Network_tool.ps1     # no console window
 #>
 [CmdletBinding()]
@@ -26,7 +27,8 @@ param(
     [string]$WebView2Dir = '',
     [switch]$NoPublicIP,
     [switch]$NoSweep,
-    [double]$SpeedTestHours = 24
+    [double]$SpeedTestHours = 24,
+    [switch]$StartMinimized
 )
 
 $root = $PSScriptRoot
@@ -75,6 +77,7 @@ $State.Runspaces = @{
     Intel   = (New-NtRunspace)
     Health  = (New-NtRunspace)
     Wifi    = (New-NtRunspace)
+    History = (New-NtRunspace)
 }
 
 # monitoring: Data folder holds devices.json, services.json, speed-history.csv, outages.csv, alerts.log
@@ -99,6 +102,9 @@ $script:LastNets = [DateTime]::MinValue
 $script:SpeedTrigger = 'Manual'
 $script:SpeedWasRunning = $false
 $script:LastSecondBit = 0
+$script:HistJob = $null
+$script:TrayHintShown = $false
+$script:ReallyExit = $false
 if ($SpeedTestHours -le 0) { $SpeedTestHours = 24 }
 $script:NextAutoSpeed = (Get-Date).AddHours($SpeedTestHours)
 
@@ -252,7 +258,7 @@ $notify.Icon = [System.Drawing.SystemIcons]::Information
 $notify.Text = 'Network tool'
 $notify.Visible = $true
 $State.Mon.Notify = $notify
-$notify.Add_DoubleClick({ try { $form.Activate() } catch { } })
+$notify.Add_DoubleClick({ try { Show-FromTray } catch { } })
 
 $tooltip = New-Object System.Windows.Forms.ToolTip
 $tooltip.BackColor = $cNode
@@ -262,6 +268,12 @@ $tooltip.ForeColor = $cText
 Set-NtThemeControl -Control $form
 Set-NtThemeControl -Control $top
 $form.BackColor = $cBack
+# input fields need to stand out from the toolbar: dark-green fill, bright text
+$inputBack = [System.Drawing.ColorTranslator]::FromHtml('#0b3d1a')
+$mon.Path.Target.BackColor = $inputBack
+$mon.Path.Target.ForeColor = $cText
+$mon.Path.Target.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard
+$mon.Path.Target.Font = New-NtThemeFont 10
 
 # header: banner + toolbar + content-sized tab strip on the left, fixed assistant box on the right
 $strip = Enable-NtThemeTabs -Tabs $tabs
@@ -471,6 +483,119 @@ $scroll.Add_Resize({
     try { if ($State.HasData) { Update-Canvas } } catch { Write-GuiError 'Resize' $_ }
 })
 
+# ---- ISP report
+function New-IspReportFile {
+    $days = [Microsoft.VisualBasic.Interaction]::InputBox('How many days should the report cover? (1-30)', 'ISP report', '7')
+    if ([string]::IsNullOrWhiteSpace($days)) { return }
+    $n = 7
+    if (-not [int]::TryParse($days.Trim(), [ref]$n)) { $n = 7 }
+    $n = [Math]::Max(1, [Math]::Min(30, $n))
+
+    $set = Get-NtSettings -State $State
+    if ([double]$set.SubscribedDown -le 0) {
+        $ans = [Microsoft.VisualBasic.Interaction]::InputBox('Your subscribed speed in Mbit/s as download/upload, e.g. 500/500. Leave empty to skip. (Saved in Data\settings.json)', 'ISP report', '')
+        if ($ans -match '^\s*(\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)\s*$') {
+            $set.SubscribedDown = ConvertTo-NtDouble $Matches[1]
+            $set.SubscribedUp = ConvertTo-NtDouble $Matches[2]
+            Save-NtSettings -State $State -Settings $set
+        }
+    }
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.Filter = 'PNG image|*.png'
+    $dlg.FileName = ('isp-report_{0}d_{1}.png' -f $n, (Get-Date).ToString('yyyy-MM-dd'))
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $rep = New-NtIspReport -State $State -Days $n -SubDown ([double]$set.SubscribedDown) -SubUp ([double]$set.SubscribedUp)
+    try {
+        $rep.Bitmap.Save($dlg.FileName, [System.Drawing.Imaging.ImageFormat]::Png)
+    } finally { $rep.Bitmap.Dispose() }
+    $txt = [System.IO.Path]::ChangeExtension($dlg.FileName, '.txt')
+    [System.IO.File]::WriteAllText($txt, [string]$rep.Text, (New-Object System.Text.UTF8Encoding($false)))
+    $State.Summary = 'Saved ' + $dlg.FileName + ' and ' + [System.IO.Path]::GetFileName($txt)
+    Write-NtLog ('ISP report saved: {0}' -f $dlg.FileName)
+    try { Start-Process -FilePath $dlg.FileName } catch { }
+}
+
+# ---- tray mode and start with Windows
+$startupLink = Join-Path ([Environment]::GetFolderPath('Startup')) 'Network tool.lnk'
+
+function Test-StartWithWindows { Test-Path -LiteralPath $startupLink }
+
+function Set-StartWithWindows {
+    param([bool]$Enable)
+    if (-not $Enable) {
+        if (Test-Path -LiteralPath $startupLink) { Remove-Item -LiteralPath $startupLink -Force }
+        Write-NtLog 'Start with Windows: off'
+        return
+    }
+    $scriptPath = $PSCommandPath
+    if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
+    $shell = New-Object -ComObject WScript.Shell
+    $lnk = $shell.CreateShortcut($startupLink)
+    $lnk.TargetPath = (Join-Path $PSHOME 'powershell.exe')
+    $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -StartMinimized' -f $scriptPath)
+    $lnk.WorkingDirectory = $root
+    $lnk.Description = 'Network tool (starts minimized in the system tray)'
+    $lnk.Save()
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+    Write-NtLog ('Start with Windows: on ({0})' -f $startupLink)
+}
+
+function Hide-ToTray {
+    $form.Hide()
+    if (-not $script:TrayHintShown) {
+        $script:TrayHintShown = $true
+        try { $notify.ShowBalloonTip(4000, 'Network tool', 'Still monitoring in the background. Double-click the tray icon to open; right-click it and choose Exit to quit.', [System.Windows.Forms.ToolTipIcon]::Info) } catch { }
+    }
+}
+
+function Show-FromTray {
+    $form.Show()
+    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal }
+    $form.Activate()
+}
+
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miOpen = $trayMenu.Items.Add('Open Network tool')
+$miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
+$miSpeed = $trayMenu.Items.Add('Run speed + loss test now')
+$miReport = $trayMenu.Items.Add('ISP report...')
+[void]$trayMenu.Items.Add('-')
+$miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Start with Windows (minimized)')
+$miStartup.CheckOnClick = $true
+$miStartup.Checked = (Test-StartWithWindows)
+[void]$trayMenu.Items.Add($miStartup)
+$miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
+$miMinTray.CheckOnClick = $true
+$miMinTray.Checked = $true
+[void]$trayMenu.Items.Add($miMinTray)
+$miCloseTray = New-Object System.Windows.Forms.ToolStripMenuItem('Close button keeps it running in the tray')
+$miCloseTray.CheckOnClick = $true
+$miCloseTray.Checked = $true
+[void]$trayMenu.Items.Add($miCloseTray)
+[void]$trayMenu.Items.Add('-')
+$miExit = $trayMenu.Items.Add('Exit')
+$notify.ContextMenuStrip = $trayMenu
+
+$miOpen.Add_Click({ try { Show-FromTray } catch { Write-GuiError 'Tray open' $_ } })
+$miSpeed.Add_Click({
+    try {
+        $script:SpeedTrigger = 'Manual'
+        Start-NtSpeedRun -State $State
+        $notify.ShowBalloonTip(3000, 'Network tool', 'Speed + loss test started.', [System.Windows.Forms.ToolTipIcon]::Info)
+    } catch { Write-GuiError 'Tray speed test' $_ }
+})
+$miReport.Add_Click({ try { Show-FromTray; New-IspReportFile } catch { Write-GuiError 'ISP report' $_ } })
+$miStartup.Add_CheckedChanged({ try { Set-StartWithWindows ([bool]$miStartup.Checked) } catch { Write-GuiError 'Start with Windows' $_ } })
+$miExit.Add_Click({ try { $script:ReallyExit = $true; $form.Close() } catch { } })
+
+$form.Add_Resize({
+    try {
+        if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized -and $miMinTray.Checked) { Hide-ToTray }
+    } catch { Write-GuiError 'Minimize' $_ }
+})
+
+$mon.Health.Report.Add_Click({ try { New-IspReportFile } catch { Write-GuiError 'ISP report' $_ } })
+
 # ---- monitoring tabs
 $mon.Path.Canvas.Add_Paint({
     param($sender, $e)
@@ -491,9 +616,20 @@ $mon.Path.Start.Add_Click({
     try {
         $t = ([string]$mon.Path.Target.Text).Trim()
         if ($t -eq '') { $t = [string]$State.ProbeHost; $mon.Path.Target.Text = $t }
+        # most recent target first in the drop-down
+        if ($mon.Path.Target.Items.Contains($t)) { $mon.Path.Target.Items.Remove($t) }
+        $mon.Path.Target.Items.Insert(0, $t)
+        $mon.Path.Target.Text = $t
+        if ([string]$State.GwIP -ne '' -and -not $mon.Path.Target.Items.Contains([string]$State.GwIP)) { [void]$mon.Path.Target.Items.Add([string]$State.GwIP) }
         Start-NtPath -State $State -Target $t
         $mon.Path.Canvas.Invalidate()
     } catch { Write-GuiError 'Path start' $_ }
+})
+$mon.Path.Target.Add_SelectionChangeCommitted({
+    try {
+        $pick = [string]$mon.Path.Target.SelectedItem
+        if ($pick -ne '') { $mon.Path.Target.Text = $pick; $mon.Path.Start.Enabled = $true; $mon.Path.Start.PerformClick() }
+    } catch { Write-GuiError 'Path target' $_ }
 })
 $mon.Path.Stop.Add_Click({
     try { Stop-NtPath -State $State; $mon.Path.Canvas.Invalidate() } catch { Write-GuiError 'Path stop' $_ }
@@ -713,6 +849,15 @@ $timer.Interval = 250
 $timer.Add_Tick({
     try {
         # discovery job and auto-scan
+        if ($null -ne $script:ScanJob -and ((Get-Date) - [DateTime]$script:ScanJob.Started).TotalSeconds -gt 120) {
+            # watchdog: a scan should take seconds; give up on a hung one and try again
+            Write-NtLog -Level Warn -Message ('Scan did not finish in 120 s (last step: {0}); restarting it' -f $State.Sync.Status)
+            Stop-NtWorker $script:ScanJob
+            $script:ScanJob = $null
+            $btnScan.Enabled = $true
+            $State.Summary = 'Previous scan hung; retrying'
+            $State.NextScan = (Get-Date).AddSeconds(5)
+        }
         if ($null -ne $script:ScanJob) {
             if (Test-NtWorkerDone $script:ScanJob) { Complete-Scan }
             else { $status.Text = 'Scanning... ' + [string]$State.Sync.Status }
@@ -732,6 +877,8 @@ $timer.Add_Tick({
         } else {
             $status.Text = $State.Summary
         }
+
+        if (-not $State.HasData -and $tabs.SelectedTab -eq $pageTopo) { $canvas.Invalidate() }
 
         # blinking terminal cursor on the status line
         if ((([Environment]::TickCount -shr 9) -band 1) -eq 1) { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') + ' _' }
@@ -792,6 +939,13 @@ $timer.Add_Tick({
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
 
+        # ---- saved 30-day history (loaded once in the background at startup)
+        if ($null -ne $script:HistJob -and (Test-NtWorkerDone $script:HistJob)) {
+            $w = $script:HistJob
+            $script:HistJob = $null
+            Merge-NtHistoryLoad -State $State -Result (Complete-NtWorker $w)
+        }
+
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
         Update-NtOutages -State $State
         Update-NtNicStats -State $State
@@ -811,7 +965,10 @@ $timer.Add_Tick({
         } else { Start-Wifi $false }
         $pathChanged = Update-NtPath -State $State
         $pathRunning = ($null -ne $State.Mon.Path -and [bool]$State.Mon.Path.Running)
-        $mon.Path.Start.Enabled = (-not $pathRunning)
+        # Start stays clickable: with a trace running it restarts with whatever target is in the box
+        $mon.Path.Start.Enabled = $true
+        if ($pathRunning) { if ($mon.Path.Start.Text -ne 'Restart') { $mon.Path.Start.Text = 'Restart' } }
+        elseif ($mon.Path.Start.Text -ne 'Start') { $mon.Path.Start.Text = 'Start' }
         $mon.Path.Stop.Enabled = $pathRunning
         $mon.Health.Check.Enabled = ($null -eq $script:HealthJob)
         $mon.Wifi.ScanNets.Enabled = ($null -eq $script:WifiJob)
@@ -868,16 +1025,33 @@ $timer.Add_Tick({
 })
 
 $form.Add_Shown({
-    try {
-        Update-ExportButton
-        Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $script:NextAutoSpeed.ToString('yyyy-MM-dd HH:mm'))
-        Update-Canvas
-        Start-Scan $true
-        $timer.Start()
-    } catch { Write-GuiError 'Startup' $_ }
+    # The timer drives everything (it also collects the scan result), so it starts first and every
+    # other startup step runs on its own: one failing step can no longer freeze the tool.
+    try { $timer.Start() } catch { Write-GuiError 'Startup: timer' $_ }
+    $steps = @(
+        @{ Name = 'first scan';      Run = { Start-Scan $true } },
+        @{ Name = 'export button';   Run = { Update-ExportButton } },
+        @{ Name = 'schedule';        Run = { Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $script:NextAutoSpeed.ToString('yyyy-MM-dd HH:mm')) } },
+        @{ Name = 'history';         Run = { $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History } },
+        @{ Name = 'canvas';          Run = { Update-Canvas } },
+        @{ Name = 'start minimized'; Run = { if ($StartMinimized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; Hide-ToTray } } }
+    )
+    foreach ($step in $steps) {
+        try { & $step.Run } catch { Write-GuiError ('Startup: ' + $step.Name) $_ }
+    }
 })
 
 $form.Add_FormClosing({
+    param($sender, $e)
+    # X button: hide to the tray instead of exiting (tray menu -> Exit really quits;
+    # Windows shutdown / logoff always lets it close)
+    try {
+        if (-not $script:ReallyExit -and $miCloseTray.Checked -and $e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
+            $e.Cancel = $true
+            Hide-ToTray
+            return
+        }
+    } catch { }
     try {
         $timer.Stop()
         Stop-NtWorker $script:ScanJob
@@ -885,6 +1059,7 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:IntelJob
         Stop-NtWorker $script:HealthJob
         Stop-NtWorker $script:WifiJob
+        Stop-NtWorker $script:HistJob
         try { Stop-NtPath -State $State } catch { }
         try { Save-NtInventory -State $State } catch { }
         try { $notify.Visible = $false; $notify.Dispose() } catch { }
@@ -896,4 +1071,5 @@ $form.Add_FormClosing({
     } catch { }
 })
 
-[void]$form.ShowDialog()
+# Application.Run (not ShowDialog) so the window can hide to the tray without ending the program
+[System.Windows.Forms.Application]::Run($form)

@@ -141,6 +141,65 @@ function Get-NtLevelColor {
     }
 }
 
+
+# ============================================================================ hour-of-day grid + day table
+
+# Rows = dates (newest at the bottom), columns = hours. Cell colour: green fine, amber some loss or
+# slow, red no answer for at least a minute, dark = no data. Average ping (ms) printed in the cell.
+function Invoke-NtDrawHourGrid {
+    param([System.Drawing.Graphics]$G, [Parameter(Mandatory)]$State, [int]$X, [int]$Y, [int]$Width, [int]$DayCount = 7)
+    $dates = New-Object System.Collections.ArrayList
+    for ($i = $DayCount - 1; $i -ge 0; $i--) { [void]$dates.Add((Get-Date).Date.AddDays(-$i).ToString('yyyy-MM-dd')) }
+    # median latency as the "normal" level
+    $avgs = New-Object System.Collections.ArrayList
+    foreach ($d in $dates) { foreach ($h in 0..23) {
+        $c = Get-NtHourCell -State $State -Date $d -Hour $h
+        if ($null -ne $c -and [long]$c.Ok -gt 0) { [void]$avgs.Add([double]$c.Sum / [long]$c.Ok) }
+    } }
+    $median = 0.0
+    if ($avgs.Count -gt 0) { $sorted = @($avgs | Sort-Object); $median = [double]$sorted[[int]($sorted.Count / 2)] }
+    $left = $X + 86
+    $cw = [Math]::Max(14.0, ($Width - $left - 12) / 24.0)
+    for ($h = 0; $h -lt 24; $h += 2) { Invoke-NtText $G ('{0:D2}' -f $h) ([int]($left + $h * $cw + 2)) $Y 'Sub' 'S' }
+    $Y += 16
+    foreach ($d in $dates) {
+        Invoke-NtText $G $d $X ($Y + 1) 'Sub' 'S'
+        foreach ($h in 0..23) {
+            $c = Get-NtHourCell -State $State -Date $d -Hour $h
+            $col = 'Node'
+            $txt = ''
+            if ($null -ne $c -and ([long]$c.Ok + [long]$c.Lost) -gt 0) {
+                $n = [long]$c.Ok + [long]$c.Lost
+                $loss = 100.0 * [long]$c.Lost / $n
+                $avg = 0.0
+                if ([long]$c.Ok -gt 0) { $avg = [double]$c.Sum / [long]$c.Ok; $txt = ('{0:N0}' -f $avg) }
+                $col = 'Line'
+                if ([int]$c.DownMin -gt 0 -or $loss -ge 5) { $col = 'Bad' }
+                elseif ($loss -ge 1 -or ($median -gt 0 -and $avg -gt [Math]::Max(2 * $median, $median + 20))) { $col = 'Gw' }
+            }
+            $cx = [single]($left + $h * $cw)
+            $G.FillRectangle((Get-NtMBrush $col), $cx, [single]$Y, [single]($cw - 2), [single]15)
+            if ($txt -ne '' -and $cw -ge 22) { $G.DrawString($txt, $script:MF.S, (Get-NtMBrush 'Back'), [single]($cx + 1), [single]($Y + 1)) }
+        }
+        $Y += 17
+    }
+    $Y + 4
+}
+
+function Get-NtDayRows {
+    param([Parameter(Mandatory)]$State, [int]$Days = 30, [int]$Max = 30)
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($d in @(Get-NtDaySummaries -State $State -Days $Days | Select-Object -First $Max)) {
+        $col = 'Text'
+        if ($d.DownMin -gt 0 -or $d.LossPct -ge 5) { $col = 'Bad' } elseif ($d.LossPct -ge 1) { $col = 'Gw' }
+        $fmt = { param($v, $f) if ([double]$v -lt 0) { '-' } else { ([double]$v).ToString($f) } }
+        [void]$rows.Add(@{ Cells = @($d.Date, (& $fmt $d.Availability 'N2'), [string]$d.DownMin, (& $fmt $d.LossPct 'N2'), (& $fmt $d.AvgMs 'N1'), (& $fmt $d.GwLossPct 'N2'), (& $fmt $d.GwAvgMs 'N1'), (& $fmt $d.DnsFailPct 'N1'), ('{0:N1} h' -f ($d.Minutes / 60.0))); Color = $col })
+    }
+    , $rows.ToArray()
+}
+
+$script:DayCols = @(@('Date', 100), @('Internet up %', 110), @('Down min', 80), @('Loss %', 70), @('Avg ms', 70), @('Router loss %', 110), @('Router ms', 80), @('DNS fail %', 90), @('Monitored', 90))
+
 # ============================================================================ Health tab drawing
 
 function Invoke-NtDrawHealth {
@@ -280,6 +339,16 @@ function Invoke-NtDrawHealth {
     }
     $y = Invoke-NtTable $g 12 $y @(@('Time', 120), @('Level', 60), @('Message', 900)) $rows.ToArray() $W
     $y += 12
+
+    # ---- long-term history
+    $note = ''
+    if (-not [bool]$m.HistoryLoaded) { $note = '  (loading saved history...)' }
+    $y = Invoke-NtSection $g ('LAST 30 DAYS  (Data\history)' + $note) $y $W
+    $y = Invoke-NtTable $g 12 $y $script:DayCols (Get-NtDayRows -State $State -Days 30 -Max 14) $W
+    $y += 12
+    $y = Invoke-NtSection $g 'HOUR OF DAY, LAST 7 DAYS  (internet: avg ms per hour; amber = loss or slow, red = outage)' $y $W
+    $y = Invoke-NtDrawHourGrid -G $g -State $State -X 12 -Y $y -Width $W -DayCount 7
+    $y += 10
 
     # ---- speed history
     $next = ''
@@ -487,6 +556,157 @@ function Invoke-NtDrawWifi {
     $y + 16
 }
 
+
+# ============================================================================ ISP report
+
+# Returns @{ Bitmap; Text } covering the last $Days days.
+function New-NtIspReport {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [int]$Days = 7, [double]$SubDown = 0, [double]$SubUp = 0)
+    $since = (Get-Date).Date.AddDays(-($Days - 1))
+    $sumDays = @(Get-NtDaySummaries -State $State -Days $Days)
+    $outs = @(Get-NtOutagesSince -State $State -Since $since)
+    $tests = @(Get-NtSpeedTestsSince -State $State -Since $since)
+    $pub = $State.Public
+
+    # ---- numbers
+    $mins = 0; $down = 0; $netOk = [long]0; $netLost = [long]0; $netSum = [long]0; $gwOk = [long]0; $gwLost = [long]0; $gwSum = [long]0
+    foreach ($k in @($State.Mon.Days.Keys)) {
+        $dt = [DateTime]::ParseExact($k, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+        if ($dt -lt $since) { continue }
+        $d = $State.Mon.Days[$k]
+        $mins += [int]$d.Minutes; $down += [int]$d.DownMin
+        $netOk += [long]$d.NetOk; $netLost += [long]$d.NetLost; $netSum += [long]$d.NetSum
+        $gwOk += [long]$d.GwOk; $gwLost += [long]$d.GwLost; $gwSum += [long]$d.GwSum
+    }
+    $avail = '-'; if ($mins -gt 0) { $avail = ('{0:N2} %' -f (100.0 * ($mins - $down) / $mins)) }
+    $netLoss = '-'; if (($netOk + $netLost) -gt 0) { $netLoss = ('{0:N2} %' -f (100.0 * $netLost / ($netOk + $netLost))) }
+    $gwLoss = '-'; if (($gwOk + $gwLost) -gt 0) { $gwLoss = ('{0:N2} %' -f (100.0 * $gwLost / ($gwOk + $gwLost))) }
+    $netAvg = '-'; if ($netOk -gt 0) { $netAvg = ('{0:N1} ms' -f ($netSum / [double]$netOk)) }
+    $gwAvg = '-'; if ($gwOk -gt 0) { $gwAvg = ('{0:N1} ms' -f ($gwSum / [double]$gwOk)) }
+    $inetOuts = @($outs | Where-Object { $_.Scope -eq 'Internet' })
+    $totalOut = 0; $longest = 0
+    foreach ($o in $inetOuts) { $totalOut += [int]$o.Seconds; if ([int]$o.Seconds -gt $longest) { $longest = [int]$o.Seconds } }
+    $downs = @($tests | ForEach-Object { ConvertTo-NtDouble $_.DownMbps } | Where-Object { $_ -gt 0 })
+    $ups = @($tests | ForEach-Object { ConvertTo-NtDouble $_.UpMbps } | Where-Object { $_ -gt 0 })
+    $stat = {
+        param($vals, $sub)
+        if (@($vals).Count -eq 0) { return 'no tests' }
+        $a = (@($vals) | Measure-Object -Average -Minimum -Maximum)
+        $t = ('avg {0:N0}, min {1:N0}, max {2:N0} Mbps' -f $a.Average, $a.Minimum, $a.Maximum)
+        if ($sub -gt 0) {
+            $below = @($vals | Where-Object { $_ -lt 0.5 * $sub }).Count
+            $t += ('  = {0:N0} % of the {1:N0} Mbps subscription on average; {2} of {3} tests below half' -f (100.0 * $a.Average / $sub), $sub, $below, @($vals).Count)
+        }
+        $t
+    }
+    $verdict = 'Not enough data yet for a verdict; leave the tool running for a few days.'
+    if ($mins -gt 60) {
+        $gwLossV = 0.0; if (($gwOk + $gwLost) -gt 0) { $gwLossV = 100.0 * $gwLost / ($gwOk + $gwLost) }
+        $netLossV = 0.0; if (($netOk + $netLost) -gt 0) { $netLossV = 100.0 * $netLost / ($netOk + $netLost) }
+        if ($inetOuts.Count -eq 0 -and $netLossV -lt 1) { $verdict = 'The connection was stable in this period: no internet outages and negligible packet loss.' }
+        elseif ($gwLossV -lt 0.5 -and ($netLossV -ge 1 -or $inetOuts.Count -gt 0)) { $verdict = ('The fault is on the ISP side: the router answered normally ({0} loss) while the internet had {1} outage(s) and {2} packet loss.' -f $gwLoss, $inetOuts.Count, $netLoss) }
+        elseif ($gwLossV -ge 0.5) { $verdict = ('There was also packet loss to the router itself ({0}); local Wi-Fi/cabling should be ruled out before blaming the ISP.' -f $gwLoss) }
+    }
+
+    # ---- text version
+    $repLines = New-Object System.Collections.ArrayList
+    $add = { param($l) [void]$repLines.Add([string]$l) }
+    & $add 'NETWORK QUALITY REPORT'
+    & $add ('Period: {0} to {1} ({2} days)   Generated: {3}' -f $since.ToString('yyyy-MM-dd'), (Get-Date).ToString('yyyy-MM-dd HH:mm'), $Days, (Get-Date).ToString('yyyy-MM-dd HH:mm'))
+    & $add ('Connection: public IP {0}   provider {1}   location {2}' -f $pub.IP, $pub.Org, $pub.Location)
+    & $add ('Measured from: {0}, pinging the router {1} and {2} once per second' -f [Environment]::MachineName, $State.GwIP, $State.ProbeHost)
+    & $add ''
+    & $add 'SUMMARY'
+    & $add ('  Internet availability: {0} ({1} minutes down out of {2} monitored)' -f $avail, $down, $mins)
+    & $add ('  Internet outages: {0}, total {1}, longest {2}' -f $inetOuts.Count, (Format-NtDuration $totalOut), (Format-NtDuration $longest))
+    & $add ('  Packet loss: internet {0}, router {1}' -f $netLoss, $gwLoss)
+    & $add ('  Average ping: internet {0}, router {1}' -f $netAvg, $gwAvg)
+    & $add ('  Download: {0}' -f (& $stat $downs $SubDown))
+    & $add ('  Upload:   {0}' -f (& $stat $ups $SubUp))
+    & $add ('  Verdict: {0}' -f $verdict)
+    & $add ''
+    & $add 'DAILY'
+    & $add '  Date        Up %     Down min  Loss %  Avg ms  Router loss %'
+    foreach ($d in $sumDays) {
+        & $add ('  {0}  {1,7}  {2,8}  {3,6}  {4,6}  {5,6}' -f $d.Date, ('{0:N2}' -f $d.Availability), $d.DownMin, ('{0:N2}' -f $d.LossPct), ('{0:N1}' -f $d.AvgMs), ('{0:N2}' -f $d.GwLossPct))
+    }
+    & $add ''
+    & $add 'OUTAGES'
+    if ($outs.Count -eq 0) { & $add '  none recorded' }
+    foreach ($o in ($outs | Select-Object -First 40)) {
+        $dur = Format-NtDuration ([int]$o.Seconds)
+        if ($o.Open) { $dur += ' (ongoing)' }
+        & $add ('  {0}  {1,-8}  {2}' -f ([DateTime]$o.Start).ToString('yyyy-MM-dd HH:mm:ss'), $o.Scope, $dur)
+    }
+    & $add ''
+    & $add 'SPEED TESTS'
+    if ($tests.Count -eq 0) { & $add '  none in this period' }
+    foreach ($t in $tests) { & $add ('  {0}  {1,-9} down {2,7}  up {3,7}  ping {4,6}  loss {5,6} %  bloat {6}' -f $t.Time, $t.Trigger, $t.DownMbps, $t.UpMbps, $t.IdleMs, $t.LossInternet, $t.Bufferbloat) }
+    $pathV = ''
+    if ($null -ne $State.Mon.Path -and $State.Mon.Path.Hops.Count -gt 0) {
+        $pathV = Get-NtPathVerdict -State $State
+        & $add ''
+        & $add ('PATH TO {0}: {1}' -f $State.Mon.Path.Target, $pathV)
+    }
+    $text = ($repLines.ToArray() -join "`r`n")
+
+    # ---- picture
+    $W = 1100
+    $draw = {
+        param($g)
+        Initialize-NtMG $g
+        $y = 12
+        $g.DrawString('NETWORK QUALITY REPORT', (New-NtThemeFont 16 $true), (Get-NtMBrush 'Text'), [single]12, [single]$y)
+        $y += 34
+        for ($i = 1; $i -le 3; $i++) { Invoke-NtText $g $repLines[$i] 12 $y 'Sub'; $y += 17 }
+        $y += 6
+        $y = Invoke-NtSection $g 'SUMMARY' $y $W
+        for ($i = 6; $i -le 11; $i++) { Invoke-NtText $g ($repLines[$i].Trim()) 12 $y 'Text'; $y += 18 }
+        $y = Invoke-NtPara $g ('Verdict: ' + $verdict) 12 $y ($W - 24) 'Text' 'B'
+        $y += 8
+        $y = Invoke-NtSection $g 'DAILY' $y $W
+        $y = Invoke-NtTable $g 12 $y $script:DayCols (Get-NtDayRows -State $State -Days $Days -Max 31) $W
+        $y += 10
+        $y = Invoke-NtSection $g ('HOUR OF DAY  (avg ping to the internet; amber = loss or slow, red = outage)') $y $W
+        $y = Invoke-NtDrawHourGrid -G $g -State $State -X 12 -Y $y -Width $W -DayCount ([Math]::Min($Days, 14))
+        $y += 8
+        $y = Invoke-NtSection $g 'OUTAGES' $y $W
+        $rows = New-Object System.Collections.ArrayList
+        foreach ($o in ($outs | Select-Object -First 20)) {
+            $dur = Format-NtDuration ([int]$o.Seconds)
+            if ($o.Open) { $dur += ' (ongoing)' }
+            [void]$rows.Add(@{ Cells = @(([DateTime]$o.Start).ToString('yyyy-MM-dd HH:mm:ss'), $o.Scope, $dur); Color = 'Gw' })
+        }
+        $y = Invoke-NtTable $g 12 $y @(@('Started', 180), @('Scope', 100), @('Duration', 160)) $rows.ToArray() $W
+        $y += 10
+        $y = Invoke-NtSection $g 'SPEED TESTS' $y $W
+        $gw2 = [int](($W - 36) / 2)
+        [void](Invoke-NtLineGraph $g 12 $y $gw2 70 $downs ([Math]::Max($SubDown * 1.1, 0)) 'Ok' 'Download' ' Mbps')
+        [void](Invoke-NtLineGraph $g (24 + $gw2) $y $gw2 70 $ups ([Math]::Max($SubUp * 1.1, 0)) 'Pc' 'Upload' ' Mbps')
+        $y += 80
+        $rows = New-Object System.Collections.ArrayList
+        foreach ($t in ($tests | Select-Object -Last 15)) { [void]$rows.Add(@{ Cells = @($t.Time, $t.Trigger, $t.DownMbps, $t.UpMbps, $t.IdleMs, $t.LossInternet, $t.Bufferbloat) }) }
+        $y = Invoke-NtTable $g 12 $y @(@('Time', 170), @('Trigger', 90), @('Down Mbps', 100), @('Up Mbps', 90), @('Ping ms', 80), @('Loss %', 70), @('Bloat', 60)) $rows.ToArray() $W
+        if ($pathV -ne '') {
+            $y += 10
+            $y = Invoke-NtSection $g ('PATH TO ' + $State.Mon.Path.Target) $y $W
+            $y = Invoke-NtPara $g $pathV 12 $y ($W - 24) 'Text'
+        }
+        $y += 10
+        $y = Invoke-NtPara $g ('Measured continuously by Network tool. Pings once per second to the router and to ' + $State.ProbeHost + '; a minute counts as down when no ping to the internet was answered in it.') 12 $y ($W - 24) 'Sub' 'S'
+        $y + 12
+    }
+    $probe = New-Object System.Drawing.Bitmap($W, 6000)
+    $g = [System.Drawing.Graphics]::FromImage($probe)
+    $h = 800
+    try { $h = [int](& $draw $g) } finally { $g.Dispose(); $probe.Dispose() }
+    $bmp = New-Object System.Drawing.Bitmap($W, [Math]::Max(400, $h))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try { [void](& $draw $g) } finally { $g.Dispose() }
+    @{ Bitmap = $bmp; Text = $text }
+}
+
 # ============================================================================ pages
 
 function New-NtScrollCanvas {
@@ -533,13 +753,18 @@ function New-NtMonitorTabs {
     $page.BackColor = Get-NtColor 'Back'
     $bar = New-NtToolbar
     $lbl = New-Object System.Windows.Forms.Label
-    $lbl.Text = 'Target'
+    $lbl.Text = 'Target (IP or host name):'
     $lbl.AutoSize = $true
-    $lbl.Margin = New-Object System.Windows.Forms.Padding(0, 8, 4, 0)
-    $box = New-Object System.Windows.Forms.TextBox
-    $box.Width = 200
+    $lbl.Margin = New-Object System.Windows.Forms.Padding(0, 8, 6, 0)
+    # editable drop-down: type any address, or pick a common / recently used one
+    $box = New-Object System.Windows.Forms.ComboBox
+    $box.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    $box.Width = 260
+    $box.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+    foreach ($t in @([string]$State.ProbeHost, '1.1.1.1', '8.8.8.8', '9.9.9.9', 'google.com', 'cloudflare.com', 'microsoft.com', 'vg.no', 'nrk.no')) {
+        if ($t -ne '' -and -not $box.Items.Contains($t)) { [void]$box.Items.Add($t) }
+    }
     $box.Text = [string]$State.ProbeHost
-    $box.Margin = New-Object System.Windows.Forms.Padding(0, 6, 0, 0)
     $btnStart = New-NtButton 'Start' 70
     $btnStop = New-NtButton 'Stop' 70
     $btnStop.Enabled = $false
@@ -557,16 +782,17 @@ function New-NtMonitorTabs {
     $btnCheck = New-NtButton 'Check now' 90
     $btnEdit = New-NtButton 'Edit services' 110
     $btnFolder = New-NtButton 'Open data folder' 130
+    $btnReport = New-NtButton 'ISP report' 100
     $chkNotify = New-Object System.Windows.Forms.CheckBox
     $chkNotify.Text = 'Desktop notifications'
     $chkNotify.AutoSize = $true
     $chkNotify.Checked = $true
     $chkNotify.Margin = New-Object System.Windows.Forms.Padding(14, 6, 0, 0)
-    $bar.Controls.AddRange(@($btnCheck, $btnEdit, $btnFolder, $chkNotify))
+    $bar.Controls.AddRange(@($btnCheck, $btnEdit, $btnFolder, $btnReport, $chkNotify))
     $sc = New-NtScrollCanvas
     $page.Controls.Add($sc.Scroll)
     $page.Controls.Add($bar)
-    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
+    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Report = $btnReport; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
 
     # ---- Wi-Fi
     $page = New-Object System.Windows.Forms.TabPage
@@ -628,5 +854,5 @@ function New-NtMonitorBitmap {
     $bmp
 }
 
-Export-ModuleMember -Function Invoke-NtDrawHealth, Invoke-NtDrawPath, Invoke-NtDrawWifi, New-NtMonitorTabs, Invoke-NtPaintMonitorCanvas,
+Export-ModuleMember -Function New-NtIspReport, Invoke-NtDrawHourGrid, Invoke-NtDrawHealth, Invoke-NtDrawPath, Invoke-NtDrawWifi, New-NtMonitorTabs, Invoke-NtPaintMonitorCanvas,
     New-NtMonitorBitmap, ConvertTo-NtDouble

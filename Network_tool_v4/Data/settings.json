@@ -26,9 +26,9 @@
     "RemoteMinLevel":  "warn",
     "DailySummary":  true,
     "DailySummaryTime":  "08:00",
-    "Theme":  "amber",
+    "Theme":  "green",
     "CertWarnDays":  21,
     "DashboardEnabled":  false,
     "DashboardPort":  8787,
-    "DashboardKey":  "stzxyu4yer"
+    "DashboardKey":  "6u3c3nuq8z"
 }

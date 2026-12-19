@@ -374,7 +374,7 @@ function Invoke-NtToolAction {
                 }
                 return
             }
-            if ($Action -eq 'clearmap') { $script:Map.Points.Clear(); $script:Map.Pending = $null; $script:Map.HeatKey = ''; Save-NtWalkMap; $ui.Map.Invalidate(); return }
+            if ($Action -eq 'clearmap') { $script:Map.Points.Clear(); $script:Map.Pending = $null; $script:Map.Unplaced = $null; $script:Map.HeatKey = ''; Save-NtWalkMap; $ui.Map.Invalidate(); return }
             if ($Action -eq 'savemap') {
                 if ($null -eq $script:Map.Image) { Add-NtToolOutput $Key 'Load a floor plan first.'; return }
                 $dlg = New-Object System.Windows.Forms.SaveFileDialog
@@ -483,11 +483,18 @@ function Add-NtWalkRow {
     }
     [void]$script:WalkRows.Add($row)
     # place it on the floor plan when a spot was clicked
-    if ($null -ne $script:Map.Pending -and [int]$sig -ge 0) {
-        [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$script:Map.Pending.X; Y = [double]$script:Map.Pending.Y; Signal = [double]$sig; Location = [string]$Result.Location; RouterMs = [string]$row.RouterMs; Loss = [string]$row.RouterLossPct })
-        $script:Map.Pending = $null
-        $script:Map.HeatKey = ''
-        Save-NtWalkMap
+    if ($null -ne $script:Map.Image) {
+        if ([int]$sig -lt 0) {
+            $script:Map.Pending = $null
+        } elseif ($null -ne $script:Map.Pending) {
+            [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$script:Map.Pending.X; Y = [double]$script:Map.Pending.Y; Signal = [double]$sig; Location = [string]$Result.Location; RouterMs = [string]$row.RouterMs; Loss = [string]$row.RouterLossPct })
+            $script:Map.Pending = $null
+            $script:Map.HeatKey = ''
+            Save-NtWalkMap
+        } else {
+            # measured without clicking first: the next click on the map places it
+            $script:Map.Unplaced = [pscustomobject]@{ Signal = [double]$sig; Location = [string]$Result.Location; RouterMs = [string]$row.RouterMs; Loss = [string]$row.RouterLossPct }
+        }
         try { $script:UI['walk'].Map.Invalidate() } catch { }
     }
     try {
@@ -521,30 +528,30 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
-public static class NtHeatV1
+public static class NtHeatV2
 {
-    // Colour for a Wi-Fi signal percentage: red (<30) - orange - yellow - green (>75).
-    public static Color ColorFor(double v)
+    // Colour for a 0..100 position on the scale: red - orange - yellow - green.
+    public static Color ColorFor(double t)
     {
-        double[] stops = { 20, 40, 55, 75 };
+        double[] stops = { 0, 33, 66, 100 };
         int[,] rgb = { { 230, 40, 40 }, { 255, 140, 0 }, { 240, 220, 40 }, { 40, 220, 90 } };
-        if (v <= stops[0]) return Color.FromArgb(rgb[0, 0], rgb[0, 1], rgb[0, 2]);
+        if (t <= 0) return Color.FromArgb(rgb[0, 0], rgb[0, 1], rgb[0, 2]);
         for (int i = 1; i < stops.Length; i++)
         {
-            if (v <= stops[i])
+            if (t <= stops[i])
             {
-                double t = (v - stops[i - 1]) / (stops[i] - stops[i - 1]);
+                double f = (t - stops[i - 1]) / (stops[i] - stops[i - 1]);
                 return Color.FromArgb(
-                    (int)(rgb[i - 1, 0] + t * (rgb[i, 0] - rgb[i - 1, 0])),
-                    (int)(rgb[i - 1, 1] + t * (rgb[i, 1] - rgb[i - 1, 1])),
-                    (int)(rgb[i - 1, 2] + t * (rgb[i, 2] - rgb[i - 1, 2])));
+                    (int)(rgb[i - 1, 0] + f * (rgb[i, 0] - rgb[i - 1, 0])),
+                    (int)(rgb[i - 1, 1] + f * (rgb[i, 1] - rgb[i - 1, 1])),
+                    (int)(rgb[i - 1, 2] + f * (rgb[i, 2] - rgb[i - 1, 2])));
             }
         }
         return Color.FromArgb(rgb[3, 0], rgb[3, 1], rgb[3, 2]);
     }
 
-    // Small bitmap (w x h cells); xs/ys are 0..1 positions, vals signal %. Inverse-distance
-    // weighting; fades out far away from every measured spot. Draw it scaled up (smooth).
+    // Small bitmap (w x h cells); xs/ys are 0..1 positions, vals 0..100 scale positions.
+    // Inverse-distance weighting; fades out far away from every measured spot.
     public static Bitmap Render(int w, int h, double[] xs, double[] ys, double[] vals, int alpha)
     {
         Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -581,12 +588,12 @@ public static class NtHeatV1
 '@
 
 function Initialize-NtHeat {
-    if ('NtHeatV1' -as [type]) { return $true }
+    if ('NtHeatV2' -as [type]) { return $true }
     try { Add-Type -TypeDefinition $script:HeatSource -ReferencedAssemblies 'System.Drawing' -Language CSharp -ErrorAction Stop; $true }
     catch { Write-NtLog -Level Error -Message ('Heat map helper: {0}' -f $_.Exception.Message); $false }
 }
 
-$script:Map = @{ Image = $null; ImagePath = ''; Points = (New-Object System.Collections.ArrayList); Pending = $null; Heat = $null; HeatKey = ''; Rect = [System.Drawing.Rectangle]::Empty }
+$script:Map = @{ Image = $null; ImagePath = ''; Points = (New-Object System.Collections.ArrayList); Pending = $null; Unplaced = $null; Heat = $null; HeatKey = ''; Rect = [System.Drawing.Rectangle]::Empty }
 
 function Get-NtMapFile { param([string]$Name) Get-NtDataFile -State $script:TS -Name $Name }
 
@@ -617,8 +624,13 @@ function Set-NtWalkMapImage {
     if (-not $Keep) {
         $ext = [System.IO.Path]::GetExtension($Path).ToLower()
         $target = Get-NtMapFile ('floorplan' + $ext)
-        Copy-Item -LiteralPath $Path -Destination $target -Force
-        $script:Map.Points.Clear()
+        $same = ([System.IO.Path]::GetFullPath($Path) -eq [System.IO.Path]::GetFullPath($target))
+        if (-not $same) {
+            Copy-Item -LiteralPath $Path -Destination $target -Force
+            $script:Map.Points.Clear()
+        }
+        $script:Map.Pending = $null
+        $script:Map.Unplaced = $null
     }
     # load without locking the file
     $bytes = [System.IO.File]::ReadAllBytes($target)
@@ -668,21 +680,39 @@ function Invoke-NtDrawWalkMap {
         $G.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
         $G.DrawImage($img, $mp.Rect)
         $pts = @($mp.Points.ToArray())
-        if ($pts.Count -ge 2 -and $heatOk) {
+        # colour scale: weakest measured spot = red, strongest = green (at least 15 points wide), because
+        # Windows reports signal as a 0-100 quality that sits near 100 % in most rooms
+        $lo = 0.0; $hi = 100.0
+        if ($pts.Count -gt 0) {
+            $vals = @($pts | ForEach-Object { [double]$_.Signal })
+            $lo = ($vals | Measure-Object -Minimum).Minimum
+            $hi = ($vals | Measure-Object -Maximum).Maximum
+            if (($hi - $lo) -lt 15) { $mid = ($hi + $lo) / 2.0; $lo = $mid - 7.5; $hi = $mid + 7.5 }
+        }
+        $norm = { param($v) [Math]::Max(0.0, [Math]::Min(100.0, 100.0 * ([double]$v - $lo) / ($hi - $lo))) }
+        if ($pts.Count -ge 1 -and $heatOk) {
             $key = ('{0}|{1}|{2}' -f $iw, $ih, (@($pts | ForEach-Object { '{0:F3},{1:F3},{2}' -f $_.X, $_.Y, $_.Signal }) -join ';'))
-            if ($key -ne $mp.HeatKey) {
-                if ($null -ne $mp.Heat) { $mp.Heat.Dispose() }
+            if ($key -ne $mp.HeatKey -or $null -eq $mp.Heat) {
+                if ($null -ne $mp.Heat) { $mp.Heat.Dispose(); $mp.Heat = $null }
                 $cw = [Math]::Max(8, [int]($iw / 6)); $ch = [Math]::Max(8, [int]($ih / 6))
-                $mp.Heat = [NtHeatV1]::Render($cw, $ch, [double[]]@($pts | ForEach-Object { $_.X }), [double[]]@($pts | ForEach-Object { $_.Y }), [double[]]@($pts | ForEach-Object { $_.Signal }), 130)
+                $mp.Heat = [NtHeatV2]::Render($cw, $ch, [double[]]@($pts | ForEach-Object { $_.X }), [double[]]@($pts | ForEach-Object { $_.Y }), [double[]]@($pts | ForEach-Object { & $norm $_.Signal }), 130)
                 $mp.HeatKey = $key
             }
             $G.DrawImage($mp.Heat, $mp.Rect)
+            # legend
+            $lw = [Math]::Min(260, $iw); $lx = $rx; $ly = $ry + $ih + 6
+            for ($i = 0; $i -lt $lw; $i += 2) {
+                $lb = New-Object System.Drawing.SolidBrush([NtHeatV2]::ColorFor(100.0 * $i / $lw))
+                try { $G.FillRectangle($lb, ($lx + $i), $ly, 2, 8) } finally { $lb.Dispose() }
+            }
+            $G.DrawString(('{0:N0} %' -f $lo), $small, $sub, [single]$lx, [single]($ly + 9))
+            $G.DrawString(('{0:N0} % signal' -f $hi), $small, $sub, [single]($lx + $lw - 70), [single]($ly + 9))
         }
         $G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         foreach ($p in $pts) {
             $x = $rx + $p.X * $iw; $y = $ry + $p.Y * $ih
             $c = Get-NtColor 'Ok'
-            if ($heatOk) { $c = [NtHeatV1]::ColorFor([double]$p.Signal) }
+            if ($heatOk) { $c = [NtHeatV2]::ColorFor((& $norm $p.Signal)) }
             $b = New-Object System.Drawing.SolidBrush($c)
             $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, 1.5)
             try {
@@ -702,8 +732,10 @@ function Invoke-NtDrawWalkMap {
                 $G.DrawEllipse($pen, [single]($x - 7), [single]($y - 7), 14, 14)
             } finally { $pen.Dispose() }
         }
-        $hint = 'Click on the map where you are, then "Measure here". Red < 30 %, orange, yellow, green > 75 % signal.'
-        if ($pts.Count -ge 2) { $hint = ('{0} spots. Colours are estimated between spots; blank areas are too far from any measurement.' -f $pts.Count) }
+        $hint = 'Click on the map where you are, then "Measure here" (or measure first and click afterwards).'
+        if ($null -ne $mp.Unplaced) { $hint = ('Click on the map where you measured "{0}" ({1:N0} %) to place it.' -f $mp.Unplaced.Location, $mp.Unplaced.Signal) }
+        elseif ($null -ne $mp.Pending) { $hint = 'Spot marked. Now press "Measure here".' }
+        elseif ($pts.Count -ge 2) { $hint = ('{0} spots. Red = weakest, green = strongest measured; colours are estimated between spots.' -f $pts.Count) }
         $G.DrawString($hint, $small, $sub, 10, 8)
     } finally { $sub.Dispose(); $txt.Dispose(); $font.Dispose(); $small.Dispose(); $labBg.Dispose() }
 }
@@ -826,7 +858,17 @@ function New-NtToolsTab {
         try {
             $r = $script:Map.Rect
             if ($null -eq $script:Map.Image -or $r.Width -le 0 -or -not $r.Contains($e.Location)) { return }
-            $script:Map.Pending = [pscustomobject]@{ X = ($e.X - $r.X) / [double]$r.Width; Y = ($e.Y - $r.Y) / [double]$r.Height }
+            $px = ($e.X - $r.X) / [double]$r.Width; $py = ($e.Y - $r.Y) / [double]$r.Height
+            if ($null -ne $script:Map.Unplaced) {
+                $u0 = $script:Map.Unplaced
+                [void]$script:Map.Points.Add([pscustomobject]@{ X = $px; Y = $py; Signal = [double]$u0.Signal; Location = [string]$u0.Location; RouterMs = [string]$u0.RouterMs; Loss = [string]$u0.Loss })
+                $script:Map.Unplaced = $null
+                $script:Map.HeatKey = ''
+                Save-NtWalkMap
+                $sender.Invalidate()
+                return
+            }
+            $script:Map.Pending = [pscustomobject]@{ X = $px; Y = $py }
             $sender.Invalidate()
             $box = $script:UI['walk'].Location
             if (([string]$box.Text).Trim() -eq '') { $box.Text = ('Spot ' + ($script:Map.Points.Count + 1)) }

@@ -84,6 +84,13 @@ function Set-NtThemeControl {
             $Control.ForeColor = $p['Text']
             $Control.BackColor = [System.Drawing.Color]::Transparent
             $Control.Font = New-NtThemeFont 9
+            if ([string]$Control.AccessibleDescription -ne 'nt-check') {
+                $Control.AccessibleDescription = 'nt-check'
+                $Control.Add_Paint({
+                    param($sender, $e)
+                    try { Invoke-NtDrawCheckGlyph -Box $sender -Graphics $e.Graphics } catch { }
+                })
+            }
         } elseif ($Control -is [System.Windows.Forms.ComboBox]) {
             $Control.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
             $Control.BackColor = $p['Node']
@@ -111,6 +118,40 @@ function Set-NtThemeControl {
         }
     } catch { }
     foreach ($child in @($Control.Controls)) { Set-NtThemeControl -Control $child }
+}
+
+# Paints a dark-green box with a bright check over the standard check box glyph.
+$script:CheckFill = ConvertFrom-NtThemeHex '#0b3d1a'
+function Invoke-NtDrawCheckGlyph {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Windows.Forms.CheckBox]$Box, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
+    $p = $script:Palette
+    $size = 13
+    $y = [int](($Box.ClientSize.Height - $size) / 2)
+    $bg = $p['Node']
+    if ($null -ne $Box.Parent) { $bg = $Box.Parent.BackColor }
+    $g = $Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $bBg = New-Object System.Drawing.SolidBrush($bg)
+    $bFill = New-Object System.Drawing.SolidBrush($script:CheckFill)
+    $border = New-Object System.Drawing.Pen($p['Text'], 1)
+    $tick = New-Object System.Drawing.Pen($p['Text'], 2.2)
+    $tick.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $tick.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    $tick.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+    try {
+        $g.FillRectangle($bBg, 0, ($y - 2), ($size + 3), ($size + 4))
+        $g.FillRectangle($bFill, 1, $y, ($size - 1), ($size - 1))
+        $g.DrawRectangle($border, 1, $y, ($size - 1), ($size - 1))
+        if ($Box.Checked) {
+            $pts = [System.Drawing.PointF[]]@(
+                [System.Drawing.PointF]::new(3.5, ($y + 6.5)),
+                [System.Drawing.PointF]::new(6.0, ($y + 9.5)),
+                [System.Drawing.PointF]::new(11.0, ($y + 3.0))
+            )
+            $g.DrawLines($tick, $pts)
+        }
+    } finally { $bBg.Dispose(); $bFill.Dispose(); $border.Dispose(); $tick.Dispose() }
 }
 
 # Hides the native tab header and returns a strip of "[ Name ]" buttons that size to their text.
@@ -246,5 +287,5 @@ function Invoke-NtDrawScanlines {
     } finally { $pen.Dispose() }
 }
 
-Export-ModuleMember -Function Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
+Export-ModuleMember -Function Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
     Enable-NtThemeList, Invoke-NtDrawScanlines

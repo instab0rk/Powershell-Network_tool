@@ -262,6 +262,26 @@ $form.Controls.Add($header)
 Update-HeaderLayout
 $assistant.BringToFront()
 
+# Keep the window wide enough for the toolbar and every tab button next to the assistant box.
+# Runs at startup and whenever tabs are added or renamed; never wider than the screen.
+function Update-FormFit {
+    $empty = [System.Drawing.Size]::Empty
+    $tabsW = [int]$strip.GetPreferredSize($empty).Width
+    $toolW = [int]$top.GetPreferredSize($empty).Width
+    $needClient = [Math]::Max($tabsW, $toolW) + [int]$assistant.Width + 12
+    $chrome = [int]($form.Width - $form.ClientSize.Width)
+    $minW = $needClient + $chrome
+    try {
+        $screenW = [int][System.Windows.Forms.Screen]::FromControl($form).WorkingArea.Width
+        if ($minW -gt $screenW) { $minW = $screenW }
+    } catch { }
+    if ($form.MinimumSize.Width -ne $minW) {
+        $form.MinimumSize = New-Object System.Drawing.Size($minW, 600)
+        if ($form.Width -lt $minW) { $form.Width = $minW }
+    }
+}
+Update-FormFit
+
 # ------------------------------------------------------------------ actions
 function Write-GuiError {
     param([string]$Where, $ErrorRecord)
@@ -402,6 +422,7 @@ $tabs.Add_SelectedIndexChanged({
         $sel = $tabs.SelectedTab
         Sync-Paused
         if (Test-NtWebTabPage $sel) { Enable-NtWebTab -State $State -Page $sel }
+        Update-ExportButton
         if ($sel -eq $pageTopo -and $State.HasData) { $canvas.Invalidate(); $statsPanel.Invalidate() }
     } catch { Write-GuiError 'Tab change' $_ }
 })
@@ -429,19 +450,102 @@ $State.Info.Csv.Add_Click({
     } catch { Write-GuiError 'Export CSV' $_ }
 })
 
+# ---- PNG export of the current tab (Topology with live stats, LAN details, Speed + loss test)
+function New-PanelBitmap {
+    param([int]$Width, [int]$Height, [scriptblock]$Draw)
+    $bmp = New-Object System.Drawing.Bitmap([Math]::Max(1, $Width), [Math]::Max(1, $Height))
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try { & $Draw $g } finally { $g.Dispose() }
+    $bmp
+}
+
+function New-TopologyExport {
+    $cw = [int]$canvas.Width; $ch = [int]$canvas.Height
+    $sw = [int]$statsPanel.Width; $sh = [int]$statsPanel.Height
+    $topo = New-PanelBitmap $cw $ch { param($g) Invoke-NtDrawTopology -State $State -Graphics $g }
+    $stats = New-PanelBitmap $sw $sh { param($g) Invoke-NtDrawStats -State $State -Graphics $g -Width $sw }
+    try {
+        $lines = @(([string]$details.Text) -split "`r?`n")
+        $font = New-NtThemeFont 9
+        try {
+            $lineH = [int][Math]::Ceiling($font.GetHeight()) + 1
+            $detH = 16 + $lines.Count * $lineH
+            $h = [Math]::Max($ch, $sh + $detH)
+            $bmp = New-Object System.Drawing.Bitmap(($cw + $sw), $h)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+                $g.Clear($cBack)
+                $g.DrawImage($topo, 0, 0)
+                $g.DrawImage($stats, $cw, 0)
+                $pen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+                try { $g.DrawLine($pen, $cw, 0, $cw, $h) } finally { $pen.Dispose() }
+                $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::SingleBitPerPixelGridFit
+                $brush = New-Object System.Drawing.SolidBrush($cText)
+                try {
+                    $y = $sh + 8
+                    foreach ($l in $lines) { $g.DrawString($l, $font, $brush, [single]($cw + 10), [single]$y); $y += $lineH }
+                } finally { $brush.Dispose() }
+            } finally { $g.Dispose() }
+            $bmp
+        } finally { $font.Dispose() }
+    } finally { $topo.Dispose(); $stats.Dispose() }
+}
+
+function Get-ExportTarget {
+    $sel = $tabs.SelectedTab
+    if ($sel -eq $pageTopo)  { return 'Topology' }
+    if ($sel -eq $pageInfo)  { return 'LAN details' }
+    if ($sel -eq $pageSuite) { return 'Speed test' }
+    if ($sel -eq $pageLog)   { return 'Log' }
+    ''
+}
+
+function Update-ExportButton {
+    $t = Get-ExportTarget
+    $btnExport.Enabled = ($t -ne '')
+    if ($t -eq 'Log') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
+}
+
 $btnExport.Add_Click({
     try {
-        if (-not $State.HasData) { return }
+        $target = Get-ExportTarget
+        if ($target -eq '') { return }
+        if ($target -eq 'Topology' -and -not $State.HasData) { return }
+        $stamp = (Get-Date).ToString('yyyy-MM-dd_HHmm')
+        if ($target -eq 'Log') {
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog
+            $dlg.Filter = 'Text file|*.txt'
+            $dlg.FileName = 'network-tool-log_' + $stamp + '.txt'
+            if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            $head = @(
+                ('Network tool log - exported {0}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')),
+                ('Host: {0}   PowerShell {1}' -f [Environment]::MachineName, $PSVersionTable.PSVersion),
+                ''
+            )
+            [System.IO.File]::WriteAllLines($dlg.FileName, [string[]]($head + @(Get-NtLog)), (New-Object System.Text.UTF8Encoding($false)))
+            $State.Summary = 'Saved ' + $dlg.FileName
+            return
+        }
         $dlg = New-Object System.Windows.Forms.SaveFileDialog
         $dlg.Filter = 'PNG image|*.png'
-        $dlg.FileName = 'network-topology.png'
-        if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            $bmp = New-Object System.Drawing.Bitmap($canvas.Width, $canvas.Height)
-            try {
-                $g = [System.Drawing.Graphics]::FromImage($bmp)
-                try { Invoke-NtDrawTopology -State $State -Graphics $g } finally { $g.Dispose() }
-                $bmp.Save($dlg.FileName, [System.Drawing.Imaging.ImageFormat]::Png)
-            } finally { $bmp.Dispose() }
+        switch ($target) {
+            'Topology'    { $dlg.FileName = 'network-topology_' + $stamp + '.png' }
+            'LAN details' { $dlg.FileName = 'lan-details_' + $stamp + '.png' }
+            'Speed test'  { $dlg.FileName = 'speed-loss-test_' + $stamp + '.png' }
+        }
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $bmp = $null
+        switch ($target) {
+            'Topology'    { $bmp = New-TopologyExport }
+            'LAN details' { $bmp = New-NtInfoBitmap -State $State }
+            'Speed test'  {
+                $sc = $State.Speed.Canvas
+                $w = [int]$sc.ClientSize.Width; $h = [int]$sc.ClientSize.Height
+                $bmp = New-PanelBitmap $w $h { param($g) Invoke-NtDrawSpeedTab -State $State -Graphics $g -Width $w -Height $h }
+            }
+        }
+        if ($null -ne $bmp) {
+            try { $bmp.Save($dlg.FileName, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
             $State.Summary = 'Saved ' + $dlg.FileName
         }
     } catch { Write-GuiError 'Export PNG' $_ }
@@ -521,6 +625,7 @@ $timer.Add_Tick({
         }
 
         Update-NtTabStrip -Strip $strip
+        Update-FormFit
         try {
             Update-NtAssistant -State $State -Context @{
                 Scanning = ($null -ne $script:ScanJob)
@@ -555,6 +660,7 @@ $timer.Add_Tick({
 
 $form.Add_Shown({
     try {
+        Update-ExportButton
         Update-Canvas
         Start-Scan $true
         $timer.Start()

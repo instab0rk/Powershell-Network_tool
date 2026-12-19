@@ -225,4 +225,78 @@ function Update-NtInfoTab {
     $info.Label.Text = ('{0} devices | ports/UPnP last scanned {1}' -f $rows.Count, $when)
 }
 
-Export-ModuleMember -Function New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab
+
+# A terminal-style picture of the LAN details tab: adapter facts on top, then the device table.
+function New-NtInfoBitmap {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $rows = @(Get-NtInfoRows -State $State)
+    $netLines = @((Get-NtInfoNetText -State $State) -split "`r?`n")
+    $cells = New-Object System.Collections.ArrayList
+    [void]$cells.Add([string[]]@($script:InfoCols | ForEach-Object { ([string]$_[0]).ToUpper() }))
+    foreach ($r in $rows) {
+        [void]$cells.Add([string[]]@($r.IP, $r.Name, $r.Vendor, $r.Type, $r.Mac, $r.Ports, $r.Upnp, $r.Ping, $r.Loss, $r.Os))
+    }
+    $nCols = $script:InfoCols.Count
+    $widths = New-Object 'int[]' $nCols
+    foreach ($c in $cells) {
+        for ($i = 0; $i -lt $nCols; $i++) {
+            $len = ([string]$c[$i]).Length
+            if ($len -gt 40) { $len = 40 }
+            if ($len -gt $widths[$i]) { $widths[$i] = $len }
+        }
+    }
+
+    $font = New-NtThemeFont 9
+    $fontBold = New-NtThemeFont 9 $true
+    $probe = New-Object System.Drawing.Bitmap(1, 1)
+    $pg = [System.Drawing.Graphics]::FromImage($probe)
+    $sfT = [System.Drawing.StringFormat]::GenericTypographic
+    $cw = $pg.MeasureString('MMMMMMMMMM', $font, 1000, $sfT).Width / 10.0
+    $pg.Dispose(); $probe.Dispose()
+    $lh = [int][Math]::Ceiling($font.GetHeight()) + 2
+
+    $totalChars = 0
+    foreach ($w in $widths) { $totalChars += $w + 2 }
+    $maxNet = 0
+    foreach ($l in $netLines) { if ($l.Length -gt $maxNet) { $maxNet = $l.Length } }
+    $imgW = [int]([Math]::Max($totalChars, $maxNet + 2) * $cw) + 24
+    $imgH = 16 + ($netLines.Count + 2) * $lh + ($cells.Count + 1) * $lh + 16
+
+    $bmp = New-Object System.Drawing.Bitmap($imgW, $imgH)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $bText = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
+    $bSub = New-Object System.Drawing.SolidBrush((Get-NtColor 'Sub'))
+    $bHead = New-Object System.Drawing.SolidBrush((Get-NtColor 'Line'))
+    $bBack = New-Object System.Drawing.SolidBrush((Get-NtColor 'Back'))
+    try {
+        $g.Clear((Get-NtColor 'Back'))
+        $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::SingleBitPerPixelGridFit
+        $y = 12
+        $g.DrawString(('root@lan:~# nettool --lan-details   [{0}]' -f (Get-Date).ToString('yyyy-MM-dd HH:mm')), $fontBold, $bSub, 12, $y)
+        $y += $lh + 4
+        foreach ($l in $netLines) { $g.DrawString($l, $font, $bText, 12, $y); $y += $lh }
+        $y += $lh
+        $first = $true
+        foreach ($c in $cells) {
+            $x = 12.0
+            if ($first) { $g.FillRectangle($bHead, 8, ($y - 1), ($imgW - 16), $lh) }
+            for ($i = 0; $i -lt $nCols; $i++) {
+                $txt = [string]$c[$i]
+                if ($txt.Length -gt 40) { $txt = $txt.Substring(0, 39) + '~' }
+                $brush = $bText
+                if ($first) { $brush = $bBack }
+                $g.DrawString($txt, $font, $brush, [single]$x, [single]$y, $sfT)
+                $x += ($widths[$i] + 2) * $cw
+            }
+            $y += $lh
+            $first = $false
+        }
+    } finally {
+        $g.Dispose(); $font.Dispose(); $fontBold.Dispose()
+        $bText.Dispose(); $bSub.Dispose(); $bHead.Dispose(); $bBack.Dispose()
+    }
+    $bmp
+}
+
+Export-ModuleMember -Function New-NtInfoBitmap, New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab

@@ -389,22 +389,24 @@ function Invoke-NtDrawHealth {
         $target = [string]$s.Target
         if ([string]$s.Type -eq 'http') { $target = [string]$s.Url }
         elseif ([string]$s.Type -eq 'tcp') { $target = ('{0}:{1}' -f $s.Target, $s.Port) }
+        $expiry = ([string]$s.Type -in 'cert', 'domain')
         $res = $null
         if ($m.SvcResults.ContainsKey($name)) { $res = $m.SvcResults[$name] }
         $status = 'waiting'; $ms = '-'; $det = ''; $col = 'Sub'
         if ($null -ne $res) {
             if ($res.Ok) { $status = 'UP'; $col = 'Ok' } else { $status = 'DOWN'; $col = 'Bad' }
+            if ($expiry) { if ($res.Ok) { $status = 'OK' } else { $status = 'WARN'; $col = 'Gw' } }
             $ms = ('{0} ms' -f $res.Ms)
             $det = [string]$res.Detail
         }
         $up = '-'
-        if ($m.SvcHist.ContainsKey($name) -and $m.SvcHist[$name].Count -gt 0) {
+        if (-not $expiry -and $m.SvcHist.ContainsKey($name) -and $m.SvcHist[$name].Count -gt 0) {
             $okN = @($m.SvcHist[$name] | Where-Object { $_ }).Count
             $up = ('{0:N1} %' -f (100.0 * $okN / $m.SvcHist[$name].Count))
         }
         [void]$rows.Add(@{ Cells = @($name, ([string]$s.Type).ToUpper(), $target, $status, $ms, $up, $det); Color = $col })
     }
-    $y = Invoke-NtTable $g 12 $y @(@('Service', 150), @('Type', 50), @('Target', 260), @('Status', 60), @('Time', 70), @('Uptime', 70), @('Detail', 200)) $rows.ToArray() $W
+    $y = Invoke-NtTable $g 12 $y @(@('Service', 150), @('Type', 60), @('Target', 240), @('Status', 60), @('Time', 70), @('Uptime', 70), @('Detail', 470)) $rows.ToArray() $W
     $y += 12
 
     # ---- alerts
@@ -1024,16 +1026,17 @@ function New-NtMonitorTabs {
     $btnFolder = New-NtButton 'Open data folder' 130
     $btnReport = New-NtButton 'ISP report' 100
     $btnChecks = New-NtButton 'Run checks' 100
+    $btnWatchSite = New-NtButton 'Watch a website...' 150
     $chkNotify = New-Object System.Windows.Forms.CheckBox
     $chkNotify.Text = 'Desktop notifications'
     $chkNotify.AutoSize = $true
     $chkNotify.Checked = $true
     $chkNotify.Margin = New-Object System.Windows.Forms.Padding(14, 6, 0, 0)
-    $bar.Controls.AddRange(@($btnCheck, $btnChecks, $btnEdit, $btnFolder, $btnReport, $chkNotify))
+    $bar.Controls.AddRange(@($btnCheck, $btnChecks, $btnWatchSite, $btnEdit, $btnFolder, $btnReport, $chkNotify))
     $sc = New-NtScrollCanvas
     $page.Controls.Add($sc.Scroll)
     $page.Controls.Add($bar)
-    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Report = $btnReport; RunChecks = $btnChecks; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
+    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Report = $btnReport; RunChecks = $btnChecks; WatchSite = $btnWatchSite; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
 
     # ---- Wi-Fi
     $page = New-Object System.Windows.Forms.TabPage

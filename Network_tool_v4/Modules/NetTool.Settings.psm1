@@ -41,6 +41,7 @@ function Get-NtDefaultSettings {
         DailySummary     = $true
         DailySummaryTime = '08:00'
         Theme            = 'green'
+        CertWarnDays     = 21
         DashboardEnabled = $false
         DashboardPort    = 8787
         DashboardKey     = ''
@@ -105,6 +106,7 @@ $script:Spec = @(
     @{ Key = 'SpeedTestHours'; Label = 'Automatic speed + loss test every (hours)'; Type = 'num'; Min = 1; Max = 720 },
     @{ Key = 'SubscribedDown'; Label = 'Subscribed download speed (Mbit/s, 0 = unknown)'; Type = 'num'; Min = 0; Max = 100000 },
     @{ Key = 'SubscribedUp'; Label = 'Subscribed upload speed (Mbit/s, 0 = unknown)'; Type = 'num'; Min = 0; Max = 100000 },
+    @{ Key = 'CertWarnDays'; Label = 'Warn this many days before a watched certificate / domain expires'; Type = 'int'; Min = 1; Max = 365 },
     @{ Key = 'PingTargets'; Label = 'Ping graph targets (comma separated; "router" = your router)'; Type = 'text'; Width = 420 },
     @{ Section = 'WINDOW' },
     @{ Key = 'Theme'; Label = 'Colour theme (CRT phosphor; the tool restarts to apply it)'; Type = 'choice'; Items = @('green', 'amber', 'blue', 'white') },

@@ -1,0 +1,52 @@
+[
+    {
+        "GwOk":  67,
+        "Samples":  19,
+        "First":  "2026-12-19 23:39",
+        "NetLost":  9,
+        "NetSum":  1332,
+        "RxSum":  2717,
+        "Seconds":  89,
+        "GwSum":  943,
+        "Downs":  [
+
+                  ],
+        "Last":  "2026-12-19 23:41",
+        "Ssid":  "Telenor2951hus",
+        "Channel":  1,
+        "Bssid":  "90:9f:22:73:69:26",
+        "NetOk":  72,
+        "Key":  "Telenor2951hus|90:9f:22:73:69:26",
+        "Band":  "2.4 GHz",
+        "Ups":  [
+
+                ],
+        "GwLost":  9,
+        "SigSum":  1315
+    },
+    {
+        "GwOk":  370,
+        "Samples":  87,
+        "First":  "2026-12-19 23:34",
+        "NetLost":  0,
+        "NetSum":  4834,
+        "RxSum":  52005,
+        "Seconds":  408,
+        "GwSum":  3571,
+        "Downs":  [
+
+                  ],
+        "Last":  "2026-12-19 23:44",
+        "Ssid":  "5.0_EXT",
+        "Channel":  100,
+        "Bssid":  "3c:64:cf:49:5e:89",
+        "NetOk":  382,
+        "Key":  "5.0_EXT|3c:64:cf:49:5e:89",
+        "Band":  "5 GHz",
+        "Ups":  [
+
+                ],
+        "GwLost":  0,
+        "SigSum":  7757
+    }
+]

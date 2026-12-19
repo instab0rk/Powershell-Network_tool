@@ -599,6 +599,56 @@ function Invoke-NtServiceCheck {
                     else { $detail = ('tcp {0} timeout' -f $port) }
                 } finally { $c.Close() }
             }
+            'cert' {
+                # TLS certificate of host:port - days left and whether Windows trusts it
+                if ($port -le 0) { $port = 443 }
+                $warn = ConvertTo-NtInt (Get-NtProp $Service 'WarnDays' 21) 21
+                $c = New-Object System.Net.Sockets.TcpClient
+                try {
+                    $ar = $c.BeginConnect($target, $port, $null, $null)
+                    if (-not $ar.AsyncWaitHandle.WaitOne(5000)) { throw ('tcp {0} timeout' -f $port) }
+                    $c.EndConnect($ar)
+                    $script:CertErrors = [System.Net.Security.SslPolicyErrors]::None
+                    $cb = [System.Net.Security.RemoteCertificateValidationCallback] { param($s, $cert, $chain, $errors) $script:CertErrors = $errors; $true }
+                    $ssl = New-Object System.Net.Security.SslStream($c.GetStream(), $false, $cb)
+                    try {
+                        $ssl.ReadTimeout = 5000
+                        $ssl.AuthenticateAsClient($target)
+                        $x = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+                        $days = [int][Math]::Floor(($x.NotAfter - (Get-Date)).TotalDays)
+                        $issuer = ([regex]::Match($x.Issuer, '(?:^|,\s*)O=([^,]+)')).Groups[1].Value
+                        if ($issuer -eq '') { $issuer = ([regex]::Match($x.Issuer, 'CN=([^,]+)')).Groups[1].Value }
+                        $trusted = ([string]$script:CertErrors -eq 'None')
+                        $ok = ($days -ge $warn -and $trusted)
+                        $detail = ('certificate valid {0} more days (until {1}), {2}' -f $days, $x.NotAfter.ToString('yyyy-MM-dd'), $issuer)
+                        if ($days -lt 0) { $detail = ('certificate EXPIRED {0} days ago ({1})' -f (-$days), $x.NotAfter.ToString('yyyy-MM-dd')) }
+                        elseif ($days -lt $warn) { $detail = ('certificate expires in {0} days ({1}), {2}' -f $days, $x.NotAfter.ToString('yyyy-MM-dd'), $issuer) }
+                        if (-not $trusted) { $detail += ('; NOT TRUSTED: {0}' -f $script:CertErrors) }
+                    } finally { $ssl.Dispose() }
+                } finally { $c.Close() }
+            }
+            'domain' {
+                # domain registration expiry from the registry (RDAP)
+                $warn = ConvertTo-NtInt (Get-NtProp $Service 'WarnDays' 30) 30
+                $req = [System.Net.HttpWebRequest]::Create(('https://rdap.org/domain/{0}' -f $target))
+                $req.Timeout = 10000
+                $req.UserAgent = 'Mozilla/5.0 NetworkTool'
+                $req.Accept = 'application/rdap+json, application/json'
+                $resp = $req.GetResponse()
+                try { $json = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } finally { $resp.Close() }
+                $o = $json | ConvertFrom-Json
+                $exp = $null
+                foreach ($ev in @($o.events)) { if ($null -ne $ev -and [string]$ev.eventAction -eq 'expiration') { $exp = [DateTime]::Parse([string]$ev.eventDate, [Globalization.CultureInfo]::InvariantCulture) } }
+                if ($null -eq $exp) {
+                    $ok = $true
+                    $detail = 'registry does not publish an expiry date (common for .no and some other ccTLDs)'
+                } else {
+                    $days = [int][Math]::Floor(($exp - (Get-Date)).TotalDays)
+                    $ok = ($days -ge $warn)
+                    $detail = ('domain registered until {0} ({1} days)' -f $exp.ToString('yyyy-MM-dd'), $days)
+                    if ($days -lt $warn) { $detail = ('domain EXPIRES in {0} days ({1}) - renew it' -f $days, $exp.ToString('yyyy-MM-dd')) }
+                }
+            }
             'http' {
                 $req = [System.Net.HttpWebRequest]::Create($url)
                 $req.Timeout = 6000
@@ -632,7 +682,7 @@ function Invoke-NtServiceCheck {
         $detail = $_.Exception.Message
     }
     $sw.Stop()
-    [pscustomobject]@{ Name = [string](Get-NtProp $Service 'Name' $target); Ok = $ok; Ms = [int]$sw.ElapsedMilliseconds; Detail = $detail }
+    [pscustomobject]@{ Name = [string](Get-NtProp $Service 'Name' $target); Ok = $ok; Ms = [int]$sw.ElapsedMilliseconds; Detail = $detail; Type = $type; CheckedAt = (Get-Date) }
 }
 
 # Worker entry: DNS + services in one go.
@@ -681,6 +731,31 @@ function Import-NtServices {
     $m.Ver = [int]$m.Ver + 1
 }
 
+# Adds certificate + domain expiry watches for a website to services.json.
+function Add-NtSiteWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Site)
+    $h = $Site.Trim().ToLower()
+    if ($h -match '^https?://([^/:]+)(?::(\d+))?') { $h = $Matches[1] }
+    $h = $h.TrimEnd('/').TrimEnd('.')
+    if ($h -notmatch '^[a-z0-9.-]+\.[a-z]{2,}$') { return ('"{0}" does not look like a host name' -f $Site) }
+    $parts = $h.Split('.')
+    $reg = $h
+    if ($parts.Count -gt 2) { $reg = ($parts[-2..-1]) -join '.' }
+    if ($parts.Count -gt 2 -and $parts[-1].Length -eq 2 -and @('co', 'com', 'net', 'org', 'gov', 'ac', 'edu') -contains $parts[-2]) { $reg = ($parts[-3..-1]) -join '.' }
+    $list = New-Object System.Collections.ArrayList
+    foreach ($s in @($State.Mon.Services)) { [void]$list.Add($s) }
+    $names = @($list | ForEach-Object { [string]$_.Name })
+    $added = 0
+    if ($names -notcontains ('Cert ' + $h)) { [void]$list.Add([pscustomobject]@{ Name = ('Cert ' + $h); Type = 'cert'; Target = $h; Port = 443 }); $added++ }
+    if ($names -notcontains ('Domain ' + $reg)) { [void]$list.Add([pscustomobject]@{ Name = ('Domain ' + $reg); Type = 'domain'; Target = $reg }); $added++ }
+    $f = Get-NtDataFile -State $State -Name 'services.json'
+    $json = ConvertTo-Json -InputObject @($list.ToArray()) -Depth 3
+    [System.IO.File]::WriteAllText($f, $json)
+    Import-NtServices -State $State
+    ''
+}
+
 function Start-NtHealthJob {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace)
@@ -710,6 +785,16 @@ function Start-NtHealthJob {
         foreach ($p in $s.PSObject.Properties) { $h[$p.Name] = $p.Value }
         if ([string]$h['Target'] -eq '{GATEWAY}') { $h['Target'] = [string]$State.GwIP }
         if ([string]$h['Target'] -eq '' -and [string]$h['Type'] -ne 'http') { continue }
+        # certificate / domain expiry change slowly: check them every 6 hours, not every minute
+        $ty = ([string]$h['Type']).ToLower()
+        if ($ty -eq 'cert' -or $ty -eq 'domain') {
+            if (-not $h.ContainsKey('WarnDays') -and $null -ne $State.Settings) { $h['WarnDays'] = [int]$State.Settings['CertWarnDays'] }
+            $nm = [string]$h['Name']; if ($nm -eq '') { $nm = [string]$h['Target'] }
+            if ($m.SvcResults.ContainsKey($nm)) {
+                $pr = $m.SvcResults[$nm]
+                if ($null -ne $pr.PSObject.Properties['CheckedAt'] -and ((Get-Date) - [DateTime]$pr.CheckedAt).TotalHours -lt 6) { continue }
+            }
+        }
         [void]$svc.Add($h)
     }
     Start-NtWorker -Runspace $Runspace -Modules $script:MonModules -Command 'Invoke-NtHealthCheck' -Arguments @{
@@ -746,7 +831,12 @@ function Merge-NtHealthResult {
         if (-not $m.SvcHist.ContainsKey($name)) { $m.SvcHist[$name] = New-Object System.Collections.ArrayList }
         [void]$m.SvcHist[$name].Add([bool]$s.Ok)
         while ($m.SvcHist[$name].Count -gt 1440) { $m.SvcHist[$name].RemoveAt(0) }
-        if ($null -ne $prev -and [bool]$prev.Ok -ne [bool]$s.Ok) {
+        $isExpiry = ($null -ne $s.PSObject.Properties['Type'] -and [string]$s.Type -in 'cert', 'domain')
+        if ($isExpiry) {
+            # expiry warnings: once when it turns bad (also on the first check), once when fixed
+            if (-not [bool]$s.Ok -and ($null -eq $prev -or [bool]$prev.Ok)) { Add-NtAlert -State $State -Level 'warn' -Text ('Service {0}: {1}' -f $name, $s.Detail) }
+            elseif ([bool]$s.Ok -and $null -ne $prev -and -not [bool]$prev.Ok) { Add-NtAlert -State $State -Level 'info' -Text ('Service {0}: OK again ({1})' -f $name, $s.Detail) }
+        } elseif ($null -ne $prev -and [bool]$prev.Ok -ne [bool]$s.Ok) {
             if ($s.Ok) { Add-NtAlert -State $State -Level 'warn' -Text ('Service {0} is back up' -f $name) }
             else { Add-NtAlert -State $State -Level 'bad' -Text ('Service {0} is down ({1})' -f $name, $s.Detail) }
         }
@@ -2312,7 +2402,7 @@ function Initialize-NtMonitor {
     Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Add-NtSiteWatch, Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

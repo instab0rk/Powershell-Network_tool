@@ -59,8 +59,8 @@ function New-NtInfoTab {
     $btnCopy.Width = 90
     $btnCopy.FlatStyle = [System.Windows.Forms.FlatStyle]::System
     $btnCsv = New-Object System.Windows.Forms.Button
-    $btnCsv.Text = 'Export CSV'
-    $btnCsv.Width = 90
+    $btnCsv.Text = 'Export inventory...'
+    $btnCsv.Width = 140
     $btnCsv.FlatStyle = [System.Windows.Forms.FlatStyle]::System
     $lblInfo = New-Object System.Windows.Forms.Label
     $lblInfo.AutoSize = $true
@@ -153,6 +153,113 @@ function Get-NtInfoRows {
         }
     }
     @($rows.ToArray() | Sort-Object Sort)
+}
+
+# ---------------------------------------------------------------------------- inventory export
+
+# Every device the tool knows: online now (full details) plus offline ones from devices.json.
+function Get-NtInventoryRows {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $out = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($r in @(Get-NtInfoRows -State $State)) {
+        $key = Get-NtInventoryKey $r.Device
+        $seen[$key] = $true
+        $last = ''
+        $watch = ''
+        if ($null -ne $State.Mon -and $State.Mon.Inventory.ContainsKey($key)) {
+            $e = $State.Mon.Inventory[$key]
+            $last = ([DateTime]$e.LastSeen).ToString('yyyy-MM-dd HH:mm')
+            $w = @(); if ([bool]$e['WatchOn']) { $w += 'online' }; if ([bool]$e['WatchOff']) { $w += 'offline' }
+            $watch = $w -join '+'
+        }
+        [void]$out.Add([pscustomobject]@{
+            Status = 'online'; Label = $r.Label; Name = $r.Name; IP = $r.IP; MAC = $r.Mac; Vendor = $r.Vendor; Type = $r.Type
+            OpenPorts = $r.Ports; Risk = $r.Risk; Services = $r.Services; Model = $r.Upnp; OsHint = $r.Os; Ping = $r.Ping; Loss = $r.Loss
+            FirstSeen = $r.FirstSeen; LastSeen = $last; Alerts = $watch; Sort = (ConvertTo-NtIPLong $r.IP)
+        })
+    }
+    if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory) {
+        foreach ($e in @($State.Mon.Inventory.Values)) {
+            if ($seen.ContainsKey([string]$e.Key)) { continue }
+            $w = @(); if ([bool]$e['WatchOn']) { $w += 'online' }; if ([bool]$e['WatchOff']) { $w += 'offline' }
+            $sort = [long]0
+            try { $sort = ConvertTo-NtIPLong ([string]$e.IP) } catch { }
+            [void]$out.Add([pscustomobject]@{
+                Status = 'offline'; Label = [string]$e.Label; Name = [string]$e.Name; IP = [string]$e.IP; MAC = [string]$e.Mac; Vendor = [string]$e.Vendor; Type = ''
+                OpenPorts = ''; Risk = ''; Services = ''; Model = ''; OsHint = ''; Ping = ''; Loss = ''
+                FirstSeen = ([DateTime]$e.FirstSeen).ToString('yyyy-MM-dd HH:mm'); LastSeen = ([DateTime]$e.LastSeen).ToString('yyyy-MM-dd HH:mm'); Alerts = ($w -join '+'); Sort = $sort
+            })
+        }
+    }
+    @($out.ToArray() | Sort-Object @{ Expression = { if ($_.Status -eq 'online') { 0 } else { 1 } } }, Sort)
+}
+
+function Export-NtInventory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
+    $rows = @(Get-NtInventoryRows -State $State)
+    $cols = 'Status', 'Label', 'Name', 'IP', 'MAC', 'Vendor', 'Type', 'OpenPorts', 'Risk', 'Services', 'Model', 'OsHint', 'Ping', 'Loss', 'FirstSeen', 'LastSeen', 'Alerts'
+    if ($Path -match '\.csv$') {
+        $rows | Select-Object $cols | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+        return $rows.Count
+    }
+    $E = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }
+    $hex = { param($n) $c = Get-NtColor $n; ('#{0:x2}{1:x2}{2:x2}' -f $c.R, $c.G, $c.B) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">')
+    [void]$sb.Append(('<title>Network map - {0}</title><style>' -f (& $E ([Environment]::MachineName))))
+    [void]$sb.Append(('body{{margin:0;padding:18px;background:{0};color:{1};font:13px/1.45 Consolas,Menlo,monospace}}h1{{font-size:18px;margin:0}}h2{{font-size:14px;border-bottom:1px solid {2};padding-bottom:3px;margin-top:22px}}.s{{color:{3}}}.off{{color:{3}}}.bad{{color:{4}}}table{{border-collapse:collapse;width:100%}}th{{background:{2};color:{0};text-align:left;padding:4px 6px;cursor:pointer;white-space:nowrap}}td{{padding:3px 6px;border-bottom:1px solid {2};vertical-align:top}}.tree{{background:{5};border:1px solid {2};padding:10px 14px;white-space:pre;overflow-x:auto}}' -f (& $hex 'Back'), (& $hex 'Text'), (& $hex 'Line'), (& $hex 'Sub'), (& $hex 'Gw'), (& $hex 'Node')))
+    [void]$sb.Append('</style></head><body>')
+    $pub = $State.Public
+    [void]$sb.Append(('<h1>&gt; NETWORK MAP</h1><div class="s">{0} - exported {1} from {2}</div>' -f (& $E ('{0} devices, {1} online' -f $rows.Count, @($rows | Where-Object { $_.Status -eq 'online' }).Count)), (Get-Date).ToString('yyyy-MM-dd HH:mm'), (& $E ([Environment]::MachineName))))
+    # tree: internet -> router -> devices grouped by type
+    $tree = New-Object System.Text.StringBuilder
+    $pubTxt = '(unknown)'
+    if ($null -ne $pub -and $pub.Found) { $pubTxt = ('{0}  {1}  {2}' -f $pub.IP, $pub.Org, $pub.Location) }
+    [void]$tree.AppendLine(('[INTERNET] {0}' -f $pubTxt))
+    foreach ($s in @($State.Topology.Subnets)) {
+        $gw = '-'
+        if ($s.HasGateway) { $gw = [string]$s.Gateway.IP }
+        [void]$tree.AppendLine(('  |'))
+        [void]$tree.AppendLine(('  +-- [ROUTER] {0}   network {1} ({2})' -f $gw, $s.Cidr, $s.Interface))
+        $groups = @($rows | Where-Object { $_.Status -eq 'online' -and [string]$_.IP -ne $gw } | Group-Object -Property Type | Sort-Object -Property Name)
+        foreach ($grp in $groups) {
+            $gn = [string]$grp.Name; if ($gn -eq '') { $gn = 'Other' }
+            [void]$tree.AppendLine(('        |'))
+            [void]$tree.AppendLine(('        +-- {0} ({1})' -f $gn, $grp.Count))
+            foreach ($r in $grp.Group) {
+                $nm = [string]$r.Label; if ($nm -eq '') { $nm = [string]$r.Name }; if ($nm -eq '' -or $nm -eq '-') { $nm = [string]$r.Vendor }
+                [void]$tree.AppendLine(('        |     {0,-15} {1}' -f $r.IP, $nm))
+            }
+        }
+    }
+    $off = @($rows | Where-Object { $_.Status -eq 'offline' })
+    if ($off.Count -gt 0) { [void]$tree.AppendLine(''); [void]$tree.AppendLine(('  (+ {0} known devices offline - see the table)' -f $off.Count)) }
+    [void]$sb.Append('<h2>TOPOLOGY</h2><div class="tree">' + (& $E $tree.ToString()) + '</div>')
+    # network facts
+    [void]$sb.Append('<h2>NETWORK</h2><div class="tree">')
+    foreach ($n in @($State.IntelNets)) {
+        [void]$sb.Append((& $E ('{0} ({1})  IP {2}/{3}  gateway {4}  DNS {5}' -f $n.Alias, $n.Type, $n.IP, $n.Prefix, (@($n.Gateways) -join ', '), (@($n.Dns) -join ', '))) + "`n")
+    }
+    [void]$sb.Append('</div>')
+    # table
+    [void]$sb.Append('<h2>DEVICES <span class="s">(click a column to sort)</span></h2><table id="t"><thead><tr>')
+    foreach ($c in $cols) { [void]$sb.Append(('<th>{0}</th>' -f $c)) }
+    [void]$sb.Append('</tr></thead><tbody>')
+    foreach ($r in $rows) {
+        $cls = ''
+        if ($r.Status -eq 'offline') { $cls = ' class="off"' } elseif ([string]$r.Risk -ne '') { $cls = ' class="bad"' }
+        [void]$sb.Append(('<tr{0}>' -f $cls))
+        foreach ($c in $cols) { [void]$sb.Append(('<td>{0}</td>' -f (& $E $r.$c))) }
+        [void]$sb.Append('</tr>')
+    }
+    [void]$sb.Append('</tbody></table>')
+    [void]$sb.Append('<script>document.querySelectorAll("#t th").forEach(function(th,i){var asc=true;th.onclick=function(){var tb=document.querySelector("#t tbody");var rs=Array.prototype.slice.call(tb.rows);rs.sort(function(a,b){var x=a.cells[i].innerText,y=b.cells[i].innerText;var ip=/^\d+\.\d+\.\d+\.\d+$/;if(ip.test(x)&&ip.test(y)){x=x.split(".").map(function(p){return ("00"+p).slice(-3)}).join(".");y=y.split(".").map(function(p){return ("00"+p).slice(-3)}).join(".")}return (asc?1:-1)*x.localeCompare(y,undefined,{numeric:true})});asc=!asc;rs.forEach(function(r){tb.appendChild(r)})}})</script>')
+    [void]$sb.Append('<p class="s">Exported by Network tool. Contains MAC addresses and device names: share with care.</p></body></html>')
+    [System.IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    $rows.Count
 }
 
 function Get-NtInfoNetText {
@@ -344,4 +451,4 @@ function New-NtInfoBitmap {
     $bmp
 }
 
-Export-ModuleMember -Function Get-NtInfoCells, New-NtInfoBitmap, New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab
+Export-ModuleMember -Function Get-NtInventoryRows, Export-NtInventory, Get-NtInfoCells, New-NtInfoBitmap, New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab

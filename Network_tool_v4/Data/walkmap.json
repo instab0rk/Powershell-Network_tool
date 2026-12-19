@@ -1,0 +1,13 @@
+{
+    "Image":  "C:\\Users\\kevin\\Documents\\Prosjekter\\Powershell\\Network_tool_v4\\Data\\floorplan.png",
+    "Points":  [
+                   {
+                       "X":  0.55518018018018023,
+                       "Y":  0.52570093457943923,
+                       "Signal":  90,
+                       "Location":  "Spot 1",
+                       "RouterMs":  "5.0",
+                       "Loss":  "0"
+                   }
+               ]
+}

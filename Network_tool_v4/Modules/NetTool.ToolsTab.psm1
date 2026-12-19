@@ -42,7 +42,8 @@ $script:ToolList = @(
     @('listen', 'Open ports (this PC)'),
     @('fixit', 'Fix-it'),
     @('nat', 'NAT type (gaming)'),
-    @('gameping', 'Game server ping')
+    @('gameping', 'Game server ping'),
+    @('vpn', 'VPN leak test')
 )
 
 # ============================================================================ small control helpers
@@ -222,6 +223,21 @@ function Get-NtDnsChoices {
     @($list.ToArray() | Select-Object -Unique)
 }
 
+# The router's UPnP description URL (from the port / UPnP scan), or ''.
+function Get-NtIgdLocation {
+    $st = $script:TS
+    $loc = ''
+    foreach ($ip in @($st.Intel.Keys)) {
+        $u = $st.Intel[$ip].Upnp
+        if ($null -eq $u) { continue }
+        if ([string]$u.Type -match 'InternetGatewayDevice' -or $ip -eq [string]$st.GwIP) {
+            if ([string]$u.Location -ne '') { $loc = [string]$u.Location }
+            if ([string]$u.Type -match 'InternetGatewayDevice') { break }
+        }
+    }
+    $loc
+}
+
 function Set-NtComboItems {
     param($Combo, [string[]]$Items)
     $keep = [string]$Combo.Text
@@ -346,6 +362,32 @@ function Invoke-NtToolAction {
             }
         }
         'walk' {
+            if ($Action -eq 'loadmap') {
+                $dlg = New-Object System.Windows.Forms.OpenFileDialog
+                $dlg.Filter = 'Pictures|*.png;*.jpg;*.jpeg;*.bmp;*.gif'
+                if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    if ($script:Map.Points.Count -gt 0) {
+                        $ans = [System.Windows.Forms.MessageBox]::Show('A new floor plan starts a new map (the current spots are removed). Continue?', 'Floor plan', [System.Windows.Forms.MessageBoxButtons]::YesNo)
+                        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                    }
+                    Set-NtWalkMapImage -Path $dlg.FileName
+                }
+                return
+            }
+            if ($Action -eq 'clearmap') { $script:Map.Points.Clear(); $script:Map.Pending = $null; $script:Map.HeatKey = ''; Save-NtWalkMap; $ui.Map.Invalidate(); return }
+            if ($Action -eq 'savemap') {
+                if ($null -eq $script:Map.Image) { Add-NtToolOutput $Key 'Load a floor plan first.'; return }
+                $dlg = New-Object System.Windows.Forms.SaveFileDialog
+                $dlg.Filter = 'PNG image|*.png'
+                $dlg.FileName = ('wifi-heatmap_{0}.png' -f (Get-Date).ToString('yyyy-MM-dd'))
+                if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                    $bmp = New-NtWalkMapBitmap
+                    try { $bmp.Save($dlg.FileName, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
+                    $ui.Map.Invalidate()
+                    Add-NtToolOutput $Key ('Heat map saved: ' + $dlg.FileName)
+                }
+                return
+            }
             if ($Action -eq 'opencsv') {
                 $f = Get-NtDataFile -State $st -Name 'walktest.csv'
                 if ($f -and (Test-Path -LiteralPath $f)) { Start-Process -FilePath $f } else { Add-NtToolOutput $Key 'No walk test saved yet.' }
@@ -360,17 +402,13 @@ function Invoke-NtToolAction {
             $wait = ([string]$ui.Mode.SelectedItem -like '*closing*')
             Start-NtToolJob 'conns' $Key 'Invoke-NtToolConnections' @{ IncludeWaiting = $wait; Filter = ([string]$ui.Filter.Text).Trim() }
         }
+        'vpn' {
+            $ui.Out.Clear()
+            Start-NtToolJob 'vpn' $Key 'Invoke-NtToolVpnLeak' @{ IgdLocation = (Get-NtIgdLocation) }
+        }
         'nat' {
             $ui.Out.Clear()
-            $loc = ''
-            foreach ($ip in @($st.Intel.Keys)) {
-                $u = $st.Intel[$ip].Upnp
-                if ($null -eq $u) { continue }
-                if ([string]$u.Type -match 'InternetGatewayDevice' -or $ip -eq [string]$st.GwIP) {
-                    if ([string]$u.Location -ne '') { $loc = [string]$u.Location }
-                    if ([string]$u.Type -match 'InternetGatewayDevice') { break }
-                }
-            }
+            $loc = Get-NtIgdLocation
             $pub = ''
             if ($null -ne $st.Public -and $st.Public.Found) { $pub = [string]$st.Public.IP }
             Start-NtToolJob 'nat' $Key 'Invoke-NtToolNat' @{ IgdLocation = $loc; Gateway = [string]$st.GwIP; PublicIP = $pub }
@@ -444,6 +482,14 @@ function Add-NtWalkRow {
         InternetMs = (& $fmt $net.Avg 'F1'); InternetLossPct = (& $fmt $net.Loss 'F0')
     }
     [void]$script:WalkRows.Add($row)
+    # place it on the floor plan when a spot was clicked
+    if ($null -ne $script:Map.Pending -and [int]$sig -ge 0) {
+        [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$script:Map.Pending.X; Y = [double]$script:Map.Pending.Y; Signal = [double]$sig; Location = [string]$Result.Location; RouterMs = [string]$row.RouterMs; Loss = [string]$row.RouterLossPct })
+        $script:Map.Pending = $null
+        $script:Map.HeatKey = ''
+        Save-NtWalkMap
+        try { $script:UI['walk'].Map.Invalidate() } catch { }
+    }
     try {
         $f = Get-NtDataFile -State $script:TS -Name 'walktest.csv'
         $csv = @($row | ConvertTo-Csv -NoTypeInformation)
@@ -465,6 +511,211 @@ function Add-NtWalkRow {
         Add-NtToolOutput 'walk' ('Strongest: {0} ({1}%)   weakest: {2} ({3}%). Below ~40% expect slow speeds and drop-outs; a mesh node or extender works best where the signal is still 50-70%.' -f $best.Location, $best.SignalPct, $worst.Location, $worst.SignalPct)
     }
     Add-NtToolOutput 'walk' ('(saved to Data\walktest.csv)')
+}
+
+# ============================================================================ floor-plan heat map
+
+$script:HeatSource = @'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+public static class NtHeatV1
+{
+    // Colour for a Wi-Fi signal percentage: red (<30) - orange - yellow - green (>75).
+    public static Color ColorFor(double v)
+    {
+        double[] stops = { 20, 40, 55, 75 };
+        int[,] rgb = { { 230, 40, 40 }, { 255, 140, 0 }, { 240, 220, 40 }, { 40, 220, 90 } };
+        if (v <= stops[0]) return Color.FromArgb(rgb[0, 0], rgb[0, 1], rgb[0, 2]);
+        for (int i = 1; i < stops.Length; i++)
+        {
+            if (v <= stops[i])
+            {
+                double t = (v - stops[i - 1]) / (stops[i] - stops[i - 1]);
+                return Color.FromArgb(
+                    (int)(rgb[i - 1, 0] + t * (rgb[i, 0] - rgb[i - 1, 0])),
+                    (int)(rgb[i - 1, 1] + t * (rgb[i, 1] - rgb[i - 1, 1])),
+                    (int)(rgb[i - 1, 2] + t * (rgb[i, 2] - rgb[i - 1, 2])));
+            }
+        }
+        return Color.FromArgb(rgb[3, 0], rgb[3, 1], rgb[3, 2]);
+    }
+
+    // Small bitmap (w x h cells); xs/ys are 0..1 positions, vals signal %. Inverse-distance
+    // weighting; fades out far away from every measured spot. Draw it scaled up (smooth).
+    public static Bitmap Render(int w, int h, double[] xs, double[] ys, double[] vals, int alpha)
+    {
+        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        BitmapData d = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+        byte[] buf = new byte[d.Stride * h];
+        double aspect = (double)w / Math.Max(1, h);
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                double px = (x + 0.5) / w, py = (y + 0.5) / h;
+                double num = 0, den = 0, nearest = 1e9;
+                for (int i = 0; i < vals.Length; i++)
+                {
+                    double dx = (px - xs[i]) * aspect, dy = py - ys[i];
+                    double dist2 = dx * dx + dy * dy + 1e-6;
+                    double wgt = 1.0 / (dist2 * dist2);
+                    num += wgt * vals[i]; den += wgt;
+                    if (dist2 < nearest) nearest = dist2;
+                }
+                double v = den > 0 ? num / den : 0;
+                double near = Math.Sqrt(nearest);
+                double fade = near < 0.18 ? 1.0 : Math.Max(0.0, 1.0 - (near - 0.18) / 0.22);
+                Color c = ColorFor(v);
+                int i0 = y * d.Stride + x * 4;
+                buf[i0] = c.B; buf[i0 + 1] = c.G; buf[i0 + 2] = c.R; buf[i0 + 3] = (byte)(alpha * fade);
+            }
+        }
+        Marshal.Copy(buf, 0, d.Scan0, buf.Length);
+        bmp.UnlockBits(d);
+        return bmp;
+    }
+}
+'@
+
+function Initialize-NtHeat {
+    if ('NtHeatV1' -as [type]) { return $true }
+    try { Add-Type -TypeDefinition $script:HeatSource -ReferencedAssemblies 'System.Drawing' -Language CSharp -ErrorAction Stop; $true }
+    catch { Write-NtLog -Level Error -Message ('Heat map helper: {0}' -f $_.Exception.Message); $false }
+}
+
+$script:Map = @{ Image = $null; ImagePath = ''; Points = (New-Object System.Collections.ArrayList); Pending = $null; Heat = $null; HeatKey = ''; Rect = [System.Drawing.Rectangle]::Empty }
+
+function Get-NtMapFile { param([string]$Name) Get-NtDataFile -State $script:TS -Name $Name }
+
+function Import-NtWalkMap {
+    try {
+        $j = Get-NtMapFile 'walkmap.json'
+        if ($j -and (Test-Path -LiteralPath $j)) {
+            $o = (Get-Content -Raw -LiteralPath $j) | ConvertFrom-Json
+            $script:Map.Points.Clear()
+            foreach ($p in @($o.Points | Where-Object { $null -ne $_ })) { [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$p.X; Y = [double]$p.Y; Signal = [double]$p.Signal; Location = [string]$p.Location; RouterMs = [string]$p.RouterMs; Loss = [string]$p.Loss }) }
+            if ([string]$o.Image -ne '' -and (Test-Path -LiteralPath ([string]$o.Image))) { Set-NtWalkMapImage -Path ([string]$o.Image) -Keep $true }
+        }
+    } catch { Write-NtLog -Level Warn -Message ('walkmap.json: {0}' -f $_.Exception.Message) }
+}
+
+function Save-NtWalkMap {
+    try {
+        $j = Get-NtMapFile 'walkmap.json'
+        $o = [pscustomobject]@{ Image = $script:Map.ImagePath; Points = @($script:Map.Points.ToArray()) }
+        [System.IO.File]::WriteAllText($j, (ConvertTo-Json -InputObject $o -Depth 4))
+    } catch { Write-NtLog -Level Warn -Message ('Could not save walkmap.json: {0}' -f $_.Exception.Message) }
+}
+
+# Loads a floor plan (copied into Data so the map survives moving the original).
+function Set-NtWalkMapImage {
+    param([string]$Path, [bool]$Keep = $false)
+    $target = $Path
+    if (-not $Keep) {
+        $ext = [System.IO.Path]::GetExtension($Path).ToLower()
+        $target = Get-NtMapFile ('floorplan' + $ext)
+        Copy-Item -LiteralPath $Path -Destination $target -Force
+        $script:Map.Points.Clear()
+    }
+    # load without locking the file
+    $bytes = [System.IO.File]::ReadAllBytes($target)
+    $ms = New-Object System.IO.MemoryStream(, $bytes)
+    $img = [System.Drawing.Image]::FromStream($ms)
+    if ($null -ne $script:Map.Image) { try { $script:Map.Image.Dispose() } catch { } }
+    $script:Map.Image = New-Object System.Drawing.Bitmap($img)
+    $img.Dispose(); $ms.Dispose()
+    $script:Map.ImagePath = $target
+    $script:Map.HeatKey = ''
+    $ui = $script:UI['walk']
+    $ui.Map.Visible = $true
+    Update-NtWalkLayout
+    if (-not $Keep) { Save-NtWalkMap }
+    $ui.Map.Invalidate()
+}
+
+function Update-NtWalkLayout {
+    $ui = $script:UI['walk']
+    if ($null -eq $ui -or $null -eq $ui.Map) { return }
+    $w = [int]($ui.Panel.ClientSize.Width * 0.55)
+    if ($w -lt 300) { $w = 300 }
+    $ui.Map.Width = $w
+}
+
+# Draws floor plan + heat overlay + spots. Returns nothing.
+function Invoke-NtDrawWalkMap {
+    param([System.Drawing.Graphics]$G, [int]$W, [int]$H)
+    $G.Clear((Get-NtColor 'Back'))
+    $mp = $script:Map
+    $sub = New-Object System.Drawing.SolidBrush((Get-NtColor 'Sub'))
+    $txt = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
+    $font = New-NtThemeFont 9
+    $small = New-NtThemeFont 8
+    $labBg = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(170, 0, 0, 0))
+    $heatOk = Initialize-NtHeat
+    try {
+        if ($null -eq $mp.Image) {
+            $G.DrawString('Load a floor plan (photo or drawing of your home), click where you stand, then press "Measure here".', $font, $sub, [System.Drawing.RectangleF]::new(10, 10, [single]($W - 20), 80))
+            return
+        }
+        $img = $mp.Image
+        $sc = [Math]::Min(($W - 20) / [double]$img.Width, ($H - 40) / [double]$img.Height)
+        $iw = [int]($img.Width * $sc); $ih = [int]($img.Height * $sc)
+        $rx = [int](($W - $iw) / 2); $ry = 30
+        $mp.Rect = [System.Drawing.Rectangle]::new($rx, $ry, $iw, $ih)
+        $G.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $G.DrawImage($img, $mp.Rect)
+        $pts = @($mp.Points.ToArray())
+        if ($pts.Count -ge 2 -and $heatOk) {
+            $key = ('{0}|{1}|{2}' -f $iw, $ih, (@($pts | ForEach-Object { '{0:F3},{1:F3},{2}' -f $_.X, $_.Y, $_.Signal }) -join ';'))
+            if ($key -ne $mp.HeatKey) {
+                if ($null -ne $mp.Heat) { $mp.Heat.Dispose() }
+                $cw = [Math]::Max(8, [int]($iw / 6)); $ch = [Math]::Max(8, [int]($ih / 6))
+                $mp.Heat = [NtHeatV1]::Render($cw, $ch, [double[]]@($pts | ForEach-Object { $_.X }), [double[]]@($pts | ForEach-Object { $_.Y }), [double[]]@($pts | ForEach-Object { $_.Signal }), 130)
+                $mp.HeatKey = $key
+            }
+            $G.DrawImage($mp.Heat, $mp.Rect)
+        }
+        $G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        foreach ($p in $pts) {
+            $x = $rx + $p.X * $iw; $y = $ry + $p.Y * $ih
+            $c = Get-NtColor 'Ok'
+            if ($heatOk) { $c = [NtHeatV1]::ColorFor([double]$p.Signal) }
+            $b = New-Object System.Drawing.SolidBrush($c)
+            $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::Black, 1.5)
+            try {
+                $G.FillEllipse($b, [single]($x - 6), [single]($y - 6), 12, 12)
+                $G.DrawEllipse($pen, [single]($x - 6), [single]($y - 6), 12, 12)
+            } finally { $b.Dispose(); $pen.Dispose() }
+            $lab = ('{0} {1:N0}%' -f $p.Location, $p.Signal)
+            $G.FillRectangle($labBg, [single]($x + 8), [single]($y - 8), [single]($G.MeasureString($lab, $small).Width + 2), 15)
+            $G.DrawString($lab, $small, [System.Drawing.Brushes]::White, [single]($x + 9), [single]($y - 7))
+        }
+        if ($null -ne $mp.Pending) {
+            $x = $rx + $mp.Pending.X * $iw; $y = $ry + $mp.Pending.Y * $ih
+            $pen = New-Object System.Drawing.Pen((Get-NtColor 'Pc'), 2)
+            try {
+                $G.DrawLine($pen, [single]($x - 10), [single]$y, [single]($x + 10), [single]$y)
+                $G.DrawLine($pen, [single]$x, [single]($y - 10), [single]$x, [single]($y + 10))
+                $G.DrawEllipse($pen, [single]($x - 7), [single]($y - 7), 14, 14)
+            } finally { $pen.Dispose() }
+        }
+        $hint = 'Click on the map where you are, then "Measure here". Red < 30 %, orange, yellow, green > 75 % signal.'
+        if ($pts.Count -ge 2) { $hint = ('{0} spots. Colours are estimated between spots; blank areas are too far from any measurement.' -f $pts.Count) }
+        $G.DrawString($hint, $small, $sub, 10, 8)
+    } finally { $sub.Dispose(); $txt.Dispose(); $font.Dispose(); $small.Dispose(); $labBg.Dispose() }
+}
+
+function New-NtWalkMapBitmap {
+    $ui = $script:UI['walk']
+    $w = [Math]::Max(900, $ui.Map.Width); $h = [Math]::Max(650, $ui.Map.Height)
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $script:Map.HeatKey = ''
+    try { Invoke-NtDrawWalkMap -G $g -W $w -H $h } finally { $g.Dispose(); $script:Map.HeatKey = '' }
+    $bmp
 }
 
 # ============================================================================ build the tab
@@ -562,8 +813,33 @@ function New-NtToolsTab {
     # ---- Wi-Fi walk test
     $u = New-NtToolPanel 'walk' 'Wi-Fi walk test' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
     $u.Location = New-NtTBox '' 220
-    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv')))
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv'), (New-NtTButton 'Load floor plan...' 'walk' 'loadmap'), (New-NtTButton 'Clear map spots' 'walk' 'clearmap'), (New-NtTButton 'Save heat map PNG' 'walk' 'savemap')))
+    # floor-plan heat map, right half of the walk-test panel
+    $map = New-Object System.Windows.Forms.Panel
+    $map.Dock = [System.Windows.Forms.DockStyle]::Right
+    $map.Width = 520
+    $map.BackColor = Get-NtColor 'Back'
+    $map.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($map, $true, $null)
+    $map.Add_Paint({ param($sender, $e) try { Invoke-NtDrawWalkMap -G $e.Graphics -W $sender.ClientSize.Width -H $sender.ClientSize.Height } catch { Write-NtLog -Level Error -Message ('Paint (heat map): {0}' -f $_.Exception.Message) } })
+    $map.Add_MouseClick({
+        param($sender, $e)
+        try {
+            $r = $script:Map.Rect
+            if ($null -eq $script:Map.Image -or $r.Width -le 0 -or -not $r.Contains($e.Location)) { return }
+            $script:Map.Pending = [pscustomobject]@{ X = ($e.X - $r.X) / [double]$r.Width; Y = ($e.Y - $r.Y) / [double]$r.Height }
+            $sender.Invalidate()
+            $box = $script:UI['walk'].Location
+            if (([string]$box.Text).Trim() -eq '') { $box.Text = ('Spot ' + ($script:Map.Points.Count + 1)) }
+        } catch { }
+    })
+    $map.Add_Resize({ param($sender, $e) try { $script:Map.HeatKey = ''; $sender.Invalidate() } catch { } })
+    $u.Panel.Controls.Add($map)
+    $map.BringToFront()
+    $u.Out.BringToFront()
+    $u.Panel.Add_Resize({ try { Update-NtWalkLayout } catch { } })
+    $u.Map = $map
     $script:UI['walk'] = $u
+    try { Import-NtWalkMap } catch { }
 
     # ---- Packet capture
     $u = New-NtToolPanel 'capture' 'Packet capture' 'Record network traffic with Windows'' built-in pktmon and save it as .pcapng for Wireshark. Needs administrator rights. Captures may contain private data - handle with care.' 2
@@ -598,6 +874,11 @@ function New-NtToolsTab {
     $u.Extra = New-NtTBox '' 260
     $u.Bar.Controls.AddRange(@($u.Rounds, (New-NtTLabel 'Extra servers (host:port)'), $u.Extra, (New-NtTButton 'Measure' 'gameping' 'run'), (New-NtTButton 'Stop' 'gameping' 'stop')))
     $script:UI['gameping'] = $u
+
+    # ---- VPN leak test
+    $u = New-NtToolPanel 'vpn' 'VPN leak test' 'With your VPN connected: checks that web traffic, IPv6 and DNS lookups really leave through the VPN and not through your own ISP (identified via the router).'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'vpn' 'run')))
+    $script:UI['vpn'] = $u
 
     # ---- Fix-it
     $u = New-NtToolPanel 'fixit' 'Fix-it' 'Standard Windows network repairs, from harmless to drastic. Start with "Quick diagnosis". Actions that drop the connection ask first; some need administrator rights.' 2

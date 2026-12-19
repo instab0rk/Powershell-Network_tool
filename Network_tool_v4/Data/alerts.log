@@ -1,0 +1,50 @@
+2026-12-19 23:35:26 [WARN] PC: sharing on public networks: ON - network discovery is allowed on Public networks: others on a cafe or hotel Wi-Fi can see this PC. Turn it off for Public in Advanced sharing settings.
+2026-12-19 23:39:20 [WARN] Wi-Fi disconnected (Wi-Fi)
+2026-12-19 23:39:22 [WARN] Adapter Wi-Fi disconnected
+2026-12-19 23:39:26 [INFO] Network changed: Wi-Fi 10.0.0.0/24 via 10.0.0.138  ->  no network
+2026-12-19 23:39:32 [BAD] Internet unreachable
+2026-12-19 23:39:50 [BAD] DNS lookups failing
+2026-12-19 23:39:50 [BAD] Service Cloudflare DNS is down (Exception calling "EndConnect" with "1" argument(s): "A socket operation was attempted to an unreachable host 1.1.1.1:53")
+2026-12-19 23:39:51 [INFO] Wi-Fi connected (Wi-Fi, 600 Mbps)
+2026-12-19 23:39:52 [WARN] Internet back after 20 s
+2026-12-19 23:39:52 [WARN] Adapter Wi-Fi connected
+2026-12-19 23:39:55 [WARN] Wi-Fi disconnected (Wi-Fi)
+2026-12-19 23:39:57 [WARN] New device joined: unknown device at 10.0.0.1 (MAC 46-64-CF-49-5E-89)
+2026-12-19 23:39:57 [INFO] alarm25e023.home is back online at 10.0.0.4
+2026-12-19 23:39:57 [INFO] sahap-cae748.local is back online at 10.0.0.12
+2026-12-19 23:39:57 [INFO] device-462.home is back online at 10.0.0.73
+2026-12-19 23:39:57 [INFO] sahap-cae778.local is back online at 10.0.0.87
+2026-12-19 23:39:57 [WARN] New device joined: Telit Communication s.p.a at 10.0.0.97 (MAC 9C-BA-C9-0E-8E-9E)
+2026-12-19 23:39:57 [INFO] SILDENWIN is back online at 10.0.0.130
+2026-12-19 23:39:57 [INFO] mysmartwifi.local is back online at 10.0.0.138
+2026-12-19 23:39:57 [WARN] ARP poisoning: 1 shared MAC(s) - One MAC answers for several IPs: 46-64-CF-49-5E-89 -> 10.0.0.1, 10.0.0.3, 10.0.0.5, 10.0.0.7, 10.0.0.125. Can be ARP poisoning, but also a Wi-Fi extender in bridge mode or a VM host.
+2026-12-19 23:39:57 [INFO] Wi-Fi roamed to another access point (90:9f:22:73:69:26)
+2026-12-19 23:39:57 [INFO] Wi-Fi connected (Wi-Fi, 143 Mbps)
+2026-12-19 23:39:58 [WARN] Link speed on Wi-Fi changed from 600 to 143 Mbit/s
+2026-12-19 23:39:58 [WARN] PC: sharing on public networks: ON - network discovery is allowed on Public networks: others on a cafe or hotel Wi-Fi can see this PC. Turn it off for Public in Advanced sharing settings.
+2026-12-19 23:40:01 [INFO] Changed: Wi-Fi network 5.0_EXT -> Telenor2951hus
+2026-12-19 23:40:01 [INFO] Changed: Access point 3c:64:cf:49:5e:89 -> 90:9f:22:73:69:26
+2026-12-19 23:40:01 [INFO] Network changed: no network  ->  Wi-Fi 10.0.0.0/24 via 10.0.0.138
+2026-12-19 23:40:01 [WARN] Evil twin: 2 unknown AP(s) - New access point(s) broadcasting "Telenor2951hus": 90:9f:22:73:69:21 ch 69 33% WPA3 (CCMP); 90:9f:22:73:69:2b ch 69 9% WPA3 (CCMP). If you added a mesh node/extender, press "Trust current access points" on the Wi-Fi tab.
+2026-12-19 23:40:02 [WARN] ARP poisoning: 1 shared MAC(s) - One MAC answers for several IPs: 46-64-CF-49-5E-89 -> 10.0.0.1, 10.0.0.3, 10.0.0.5, 10.0.0.7, 10.0.0.125. Can be ARP poisoning, but also a Wi-Fi extender in bridge mode or a VM host.
+2026-12-19 23:40:02 [WARN] Dns back after 12 s
+2026-12-19 23:40:02 [WARN] Service Cloudflare DNS is back up
+2026-12-19 23:40:32 [INFO] macbookair.home is back online at 10.0.0.8
+2026-12-19 23:40:32 [INFO] kevinsiniphone.home is back online at 10.0.0.131
+2026-12-19 23:40:37 [WARN] PC: sharing on public networks: ON - network discovery is allowed on Public networks: others on a cafe or hotel Wi-Fi can see this PC. Turn it off for Public in Advanced sharing settings.
+2026-12-19 23:41:23 [WARN] Weak Wi-Fi signal: 3%
+2026-12-19 23:41:24 [BAD] Router (gateway) stopped answering
+2026-12-19 23:41:24 [BAD] Internet unreachable
+2026-12-19 23:41:33 [WARN] Wi-Fi disconnected (Wi-Fi)
+2026-12-19 23:41:34 [INFO] ARP poisoning: back to normal
+2026-12-19 23:41:34 [WARN] Adapter Wi-Fi disconnected
+2026-12-19 23:41:38 [INFO] Network changed: Wi-Fi 10.0.0.0/24 via 10.0.0.138  ->  no network
+2026-12-19 23:41:46 [INFO] Wi-Fi connected (Wi-Fi, 143 Mbps)
+2026-12-19 23:41:46 [INFO] Wi-Fi roamed to another access point (3c:64:cf:49:5e:89)
+2026-12-19 23:41:50 [WARN] Internet back after 26 s
+2026-12-19 23:41:50 [WARN] Adapter Wi-Fi connected
+2026-12-19 23:41:50 [WARN] Link speed on Wi-Fi changed from 143 to 600 Mbit/s
+2026-12-19 23:41:50 [INFO] Network changed: no network  ->  Wi-Fi 10.0.0.0/24 via 10.0.0.138
+2026-12-19 23:41:53 [INFO] Changed: Wi-Fi network Telenor2951hus -> 5.0_EXT
+2026-12-19 23:41:53 [INFO] Changed: Access point 90:9f:22:73:69:26 -> 3c:64:cf:49:5e:89
+2026-12-19 23:43:04 [WARN] PC: sharing on public networks: ON - network discovery is allowed on Public networks: others on a cafe or hotel Wi-Fi can see this PC. Turn it off for Public in Advanced sharing settings.

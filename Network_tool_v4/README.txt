@@ -403,3 +403,33 @@ BACKUP / RESTORE
   Settings -> "Back up..." saves settings, labels, inventory, history, timeline and
   Wi-Fi data as one zip. "Restore..." loads one (the current data is saved to
   Data\backups first) and restarts the tool. Use it to move to a new PC.
+
+VPN LEAK TEST (Tools tab)
+  Connect your VPN, then Tools -> VPN leak test -> Run test. Compares the IPv4 and
+  IPv6 addresses the internet sees, and the DNS resolvers that answer for you,
+  with your own ISP (read from the router over UPnP). Flags IPv4 bypass, IPv6
+  leaks and DNS leaks. Browser WebRTC leaks are not covered.
+
+WEBSITE / CERTIFICATE WATCH (Health tab)
+  "Watch a website..." adds two checks to services.json: the HTTPS certificate
+  (days left, trusted or not) and the domain registration expiry (RDAP; some
+  registries such as .no do not publish it). Checked every 6 hours; warns
+  Settings -> "Warn this many days before ..." (default 21) days ahead.
+  Manual entries: {"Name":"Cert example.com","Type":"cert","Target":"example.com","Port":443}
+                  {"Name":"Domain example.com","Type":"domain","Target":"example.com"}
+
+FLOOR-PLAN HEAT MAP (Tools -> Wi-Fi walk test)
+  "Load floor plan..." (photo or drawing of your home). Click where you stand, then
+  "Measure here"; repeat in each room. Signal is shown as a colour map (red weak,
+  green strong) estimated between spots. "Save heat map PNG" exports it. Saved in
+  Data\floorplan.* and Data\walkmap.json.
+
+INVENTORY EXPORT (LAN details)
+  "Export inventory..." saves every known device (online and offline, with labels,
+  vendor, type, ports, risks, services, first/last seen) as an HTML network map
+  (topology tree, network facts, sortable table) or as CSV.
+
+AIKO REACTS
+  AIKO now comments on events as they happen: new or watched devices, outages and
+  recoveries, cable/Wi-Fi changes, security alerts, failing services, and the
+  results of each speed test.

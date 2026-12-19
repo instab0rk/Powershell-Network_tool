@@ -377,6 +377,7 @@ function New-NtAssistantState {
         LastSay    = ''
         LastSig    = ''
         LastScanSay = [long]-999999
+        LastAlertT = (Get-Date)       # react only to alerts raised after start-up
         Eye        = 'o'
         Mouth      = 'smile'
         Blink      = $false
@@ -413,6 +414,58 @@ function Set-NtAssistantSay {
     $a.LastSay = $Text
     $a.NextQuip = $now + [long](($Text.Length / 3.0) * 250) + $HoldMs + 6000
     $a.QuietUntil = $now + 4000
+}
+
+# What AIKO says about an alert (new device, outage, cable pulled ...). $null = stay quiet.
+function Get-NtAikoReaction {
+    [CmdletBinding()]
+    param([string]$Text, [string]$Level)
+    $pick = { param([string[]]$opts) [string](Get-Random -InputObject $opts) }
+    $short = $Text
+    if ($short.Length -gt 90) { $short = $short.Substring(0, 87) + '...' }
+    switch -Regex ($Text) {
+        '^New device joined: (.+?) at (\S+)' { return @{ Text = (& $pick @(('Fresh face on the LAN: {0} ({1}). Friend or foe, {{HOST}}?' -f $Matches[1], $Matches[2]), ('Ooh, {0} just plugged into our grid. Should I be jealous?' -f $Matches[1]), ('New signal detected: {0}. I am keeping an eye on it. Both eyes, actually.' -f $Matches[1]))); Mood = 'star' } }
+        '^Device left: (.+?) \(' { return @{ Text = (& $pick @(('{0} logged off. Bye bye~' -f $Matches[1]), ('{0} left without saying goodbye. Rude.' -f $Matches[1]))); Mood = 'normal' } }
+        '^Watched device (.+?) came online' { return @{ Text = ('Psst {{HOST}}! {0} just showed up. You asked me to tell you!' -f $Matches[1]); Mood = 'star' } }
+        '^Watched device (.+?) went offline' { return @{ Text = ('{0} went dark. Want me to send a search party? (I cannot. But I would.)' -f $Matches[1]); Mood = 'dizzy' } }
+        'Internet unreachable' { return @{ Text = (& $pick @('The internet just vanished! Not my fault. Probably.', 'Connection to the outside world: LOST. Panic level: moderate.', 'We are offline! Quick, act natural.')); Mood = 'dizzy' } }
+        'Router \(gateway\) stopped answering' { return @{ Text = 'The router stopped talking to me. Did someone unplug it? Again?'; Mood = 'dizzy' } }
+        'DNS lookups failing' { return @{ Text = 'DNS is down. Told you: it is always DNS.'; Mood = 'dizzy' } }
+        'back after' { return @{ Text = (& $pick @(('We are back online! {0}' -f $short), 'And we are back. I totally did not cry.', 'Connection restored. The packets are flowing again~')); Mood = 'happy' } }
+        'cable unplugged' { return @{ Text = 'Hey! Who pulled my cable?!'; Mood = 'dizzy' } }
+        'Wi-Fi turned off' { return @{ Text = 'Lights out... Wi-Fi is off. It is very dark in here.'; Mood = 'dizzy' } }
+        '(Ethernet|Wi-Fi) connected' { return @{ Text = 'Link up! I can breathe again.'; Mood = 'happy' } }
+        '^Network changed' { return @{ Text = 'New network, new neighbours. Rescanning everything!'; Mood = 'star' } }
+        'Wi-Fi changed from' { return @{ Text = 'We hopped to another Wi-Fi. Same LAN though, I checked.'; Mood = 'normal' } }
+        'roamed' { return @{ Text = 'Wheee, we just roamed to another access point.'; Mood = 'happy' } }
+        'Weak Wi-Fi' { return @{ Text = 'My signal bars are shrinking... move closer to the router, {HOST}?'; Mood = 'dizzy' } }
+        'ARP|spoof|Evil twin|hijack|interception|Rogue|MAC address changed' { return @{ Text = ('RED ALERT! Something smells like a hack: {0}' -f $short); Mood = 'dizzy' } }
+        'Duplicate IP' { return @{ Text = 'Two devices are fighting over one address. Grab popcorn.'; Mood = 'dizzy' } }
+        'IoT' { return @{ Text = 'Your smart gadgets are gossiping on the main network. I do not trust that kettle.'; Mood = 'normal' } }
+        '^Service (.+?) is down' { return @{ Text = ('{0} is down. Was it something I said?' -f $Matches[1]); Mood = 'dizzy' } }
+        '^Service (.+?) is back up' { return @{ Text = ('{0} is back. All is forgiven.' -f $Matches[1]); Mood = 'happy' } }
+        '^Service (.+?): certificate' { return @{ Text = ('Certificate drama: {0}' -f $short); Mood = 'dizzy' } }
+        '^Service (.+?): domain' { return @{ Text = ('Domain renewal reminder: {0}' -f $short); Mood = 'normal' } }
+        'WAN connection restarted' { return @{ Text = 'The router just rebooted its internet connection. Sneaky.'; Mood = 'dizzy' } }
+    }
+    if ($Level -eq 'bad' -or $Level -eq 'warn') { return @{ Text = ('Alert! {0}' -f $short); Mood = 'dizzy' } }
+    $null
+}
+
+# "Speed test done" line with the real numbers.
+function Get-NtAikoSpeedLine {
+    param($State)
+    try {
+        $res = $State.Speed.Sync.Result
+        $down = [double](Get-NtProp (Get-NtProp $res 'Down' $null) 'Mbps' -1)
+        $up = [double](Get-NtProp (Get-NtProp $res 'Up' $null) 'Mbps' -1)
+        if ($down -le 0) { return '' }
+        $grade = [string](Get-NtProp (Get-NtProp $res 'Bloat' $null) 'Grade' '-')
+        $c = 'Not bad.'
+        if ($down -ge 500) { $c = 'ZOOM ZOOM!' } elseif ($down -ge 100) { $c = 'Smooth.' } elseif ($down -lt 20) { $c = 'That is... cozy.' }
+        if ($grade -match '^[DF]') { $c += ' But the lag under load is awful, fix that bufferbloat!' }
+        ('Speed test done: {0:N0} down, {1:N0} up, bufferbloat {2}. {3}' -f $down, $up, $grade, $c)
+    } catch { '' }
 }
 
 # Fixed-size box. The caller places it (Location) and keeps it at the top right.
@@ -548,7 +601,20 @@ function Update-NtAssistant {
     $scanning = [bool](Get-NtProp $Context 'Scanning' $false)
     $testing = [bool](Get-NtProp $Context 'Testing' $false)
 
-    if ($tab -ne $a.LastTab) {
+    # live events first: the newest alert, if it is new
+    $reaction = $null
+    try {
+        $al = $State.Mon.Alerts
+        if ($null -ne $al -and $al.Count -gt 0 -and [DateTime]$al[0].Time -gt [DateTime]$a.LastAlertT) {
+            $a.LastAlertT = [DateTime]$al[0].Time
+            $reaction = Get-NtAikoReaction -Text ([string]$al[0].Text) -Level ([string]$al[0].Level)
+        }
+    } catch { }
+
+    if ($null -ne $reaction) {
+        Set-NtAssistantSay -State $State -Text ([string]$reaction.Text) -Mood ([string]$reaction.Mood) -HoldMs 10000
+        if ($tab -ne $a.LastTab) { $a.LastTab = $tab }
+    } elseif ($tab -ne $a.LastTab) {
         $first = ($a.LastTab -eq '')
         $a.LastTab = $tab
         if (-not $first) {
@@ -559,7 +625,9 @@ function Update-NtAssistant {
     } elseif ($testing -and -not $a.LastTest) {
         Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.Test $a.LastSay) -Mood 'star'
     } elseif ((-not $testing) -and $a.LastTest) {
-        Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.TestDone $a.LastSay) -Mood 'happy'
+        $line = Get-NtAikoSpeedLine $State
+        if ($line -eq '') { $line = Select-NtQuip $script:Quips.TestDone $a.LastSay }
+        Set-NtAssistantSay -State $State -Text $line -Mood 'happy'
     } elseif ($State.ScanNo -ne $a.LastScanNo -and $State.ScanNo -gt 0) {
         $a.LastScanNo = [int]$State.ScanNo
         $sum = [string]$State.Summary

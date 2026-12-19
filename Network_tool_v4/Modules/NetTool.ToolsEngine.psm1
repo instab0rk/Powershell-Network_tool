@@ -1243,6 +1243,108 @@ function Invoke-NtToolGamePing {
     Write-NtToolLine $Sync 'Measured as TCP handshake time (one round trip), which works even where ping is blocked. Add your own servers as host:port in the box.'
 }
 
+# ============================================================================ VPN leak test
+
+function Get-NtHttpText {
+    param([string]$Url, [int]$TimeoutMs = 6000)
+    try {
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.UserAgent = 'Mozilla/5.0 NetworkTool'
+        $resp = $req.GetResponse()
+        try { ((New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd()).Trim() } finally { $resp.Close() }
+    } catch { '' }
+}
+
+# Is traffic really going through the VPN? Compares the internet-facing IPv4 / IPv6 addresses and
+# the DNS resolvers that answer for you with your own ISP (taken from the router over UPnP).
+function Invoke-NtToolVpnLeak {
+    [CmdletBinding()]
+    param($Sync, [string]$IgdLocation = '')
+    Write-NtToolLine $Sync 'VPN LEAK TEST'
+    Write-NtToolLine $Sync ''
+    # 1. VPN adapters and the default route
+    $vpnRx = '(?i)tap-|wintun|wireguard|openvpn|vpn|nordlynx|pangp|anyconnect|fortinet|forticlient|tailscale|zerotier|proton|mullvad|expressvpn|surfshark|cisco|juniper|sonicwall|ppp|ikev2|l2tp|sstp'
+    $vpns = @()
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ([string]$nic.OperationalStatus -ne 'Up') { continue }
+            $t = [string]$nic.NetworkInterfaceType
+            if ($t -eq 'Ppp' -or ([string]$nic.Description -match $vpnRx -or [string]$nic.Name -match $vpnRx) -and $t -ne 'Loopback') { $vpns += ('{0} ({1})' -f $nic.Name, $nic.Description) }
+        }
+    } catch { }
+    $route = ''
+    try {
+        $r = @(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object { [int]$_.RouteMetric + [int]$_.InterfaceMetric })[0]
+        if ($null -ne $r) { $route = [string]$r.InterfaceAlias }
+    } catch { }
+    if ($vpns.Count -gt 0) { foreach ($v in $vpns) { Write-NtToolLine $Sync ('VPN adapter up : {0}' -f $v) } }
+    else { Write-NtToolLine $Sync 'VPN adapter up : none found (results below describe your normal connection)' }
+    if ($route -ne '') { Write-NtToolLine $Sync ('Default route  : via "{0}"' -f $route) }
+    Write-NtToolLine $Sync ''
+
+    # 2. home ISP (router WAN address, always outside the VPN)
+    $homeIp = ''
+    if ($IgdLocation -ne '') {
+        try { $ext = Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WAN(IP|PPP)Connection:\d' -Action 'GetExternalIPAddress'; if ($null -ne $ext) { $homeIp = [string]$ext['NewExternalIPAddress'] } } catch { }
+    }
+    # 3. exits and resolvers
+    Write-NtToolLine $Sync 'Asking public services which addresses they see...'
+    $v4 = Get-NtHttpText 'https://api.ipify.org'
+    $v6 = Get-NtHttpText 'https://api6.ipify.org'
+    if ($v6 -notmatch ':') { $v6 = '' }
+    if ($v4 -notmatch '^\d+\.\d+\.\d+\.\d+$') { $v4 = '' }
+    $resolvers = New-Object System.Collections.ArrayList
+    foreach ($q in @(@('whoami.akamai.net', 'A'), @('whoami.akamai.net', 'AAAA'), @('o-o.myaddr.l.google.com', 'TXT'))) {
+        try {
+            foreach ($a in @(Resolve-DnsName -Name $q[0] -Type $q[1] -ErrorAction Stop)) {
+                $ip = ''
+                if ($q[1] -eq 'TXT' -and $null -ne $a.Strings) { $ip = (@($a.Strings) -join '').Trim() }
+                elseif ($null -ne $a.PSObject.Properties['IPAddress']) { $ip = [string]$a.IPAddress }
+                if ($ip -match '^[0-9a-fA-F:.]+$' -and $ip -match '[.:]' -and -not $resolvers.Contains($ip)) { [void]$resolvers.Add($ip) }
+            }
+        } catch { }
+    }
+    $all = @(@($homeIp, $v4, $v6) + @($resolvers) | Where-Object { $_ -ne '' -and -not (Test-NtPrivateAddr $_) } | Select-Object -Unique)
+    $asn = Get-NtBulkAsn -IPs $all
+    $who = { param($ip) if ($ip -eq '') { return '-' }; if ($asn.ContainsKey($ip)) { $a = $asn[$ip]; return ('{0}  ({1} {2}, {3})' -f $ip, $a.Asn, $a.Org, $a.Cc) }; $ip }
+    $asOf = { param($ip) if ($ip -ne '' -and $asn.ContainsKey($ip)) { [string]$asn[$ip].Asn } else { '' } }
+    $homeAs = & $asOf $homeIp
+    $v4As = & $asOf $v4
+    $v6As = & $asOf $v6
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('Your ISP (router WAN) : {0}' -f $(if ($homeIp -ne '') { & $who $homeIp } else { 'unknown (router UPnP not available)' }))
+    Write-NtToolLine $Sync ('Internet sees IPv4    : {0}' -f $(if ($v4 -ne '') { & $who $v4 } else { 'no answer' }))
+    Write-NtToolLine $Sync ('Internet sees IPv6    : {0}' -f $(if ($v6 -ne '') { & $who $v6 } else { 'none (no IPv6 route out - cannot leak)' }))
+    foreach ($r in $resolvers) { Write-NtToolLine $Sync ('DNS resolver used     : {0}' -f (& $who $r)) }
+    if ($resolvers.Count -eq 0) { Write-NtToolLine $Sync 'DNS resolver used     : could not be determined' }
+    Write-NtToolLine $Sync ''
+
+    $publicDns = @('AS13335', 'AS15169', 'AS19281', 'AS36692', 'AS42', 'AS16509')     # Cloudflare, Google, Quad9, OpenDNS, PCH, AWS
+    $issues = New-Object System.Collections.ArrayList
+    if ($vpns.Count -gt 0) {
+        if ($homeAs -ne '' -and $v4As -eq $homeAs) { [void]$issues.Add('IPv4 traffic leaves through your own ISP, not the VPN (VPN not connected, or split tunnelling).') }
+        if ($v6 -ne '' -and (($homeAs -ne '' -and $v6As -eq $homeAs) -or ($v4As -ne '' -and $v6As -ne '' -and $v6As -ne $v4As))) { [void]$issues.Add('IPv6 LEAK: IPv6 traffic bypasses the VPN. Turn on the VPN''s IPv6 leak protection, or disable IPv6 on the adapter.') }
+        foreach ($r in $resolvers) {
+            $ra = & $asOf $r
+            if ($ra -eq '') { continue }
+            if ($homeAs -ne '' -and $ra -eq $homeAs) { [void]$issues.Add(('DNS LEAK: lookups go to your ISP''s resolver {0}. Turn on the VPN''s DNS leak protection / "use VPN DNS".' -f $r)) }
+            elseif ($homeAs -eq '' -and $v4As -ne '' -and $ra -ne $v4As -and $publicDns -notcontains $ra) { [void]$issues.Add(('Possible DNS leak: resolver {0} belongs to {1}, neither the VPN exit nor a public DNS service.' -f $r, $ra)) }
+        }
+        if ($issues.Count -eq 0) { Write-NtToolLine $Sync 'RESULT: NO LEAKS FOUND. Web traffic, IPv6 and DNS all leave through the VPN (or a public DNS reached through it).' }
+        else {
+            Write-NtToolLine $Sync ('RESULT: {0} PROBLEM(S)' -f $issues.Count)
+            foreach ($i in $issues) { Write-NtToolLine $Sync ('  ! ' + $i) }
+        }
+    } else {
+        Write-NtToolLine $Sync 'RESULT: no VPN is active, so there is nothing to leak. Connect your VPN and run the test again.'
+        if ($homeAs -ne '' -and $v4As -ne '' -and $v4As -ne $homeAs) { Write-NtToolLine $Sync ('  Note: the internet sees {0}, not your ISP - a VPN or proxy outside this PC (router VPN?) may be in use.' -f $v4As) }
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'Browser-only leaks (WebRTC) are not covered: test those in the browser itself.'
+}
+
 Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
     Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
-    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing
+    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing, Get-NtHttpText, Invoke-NtToolVpnLeak

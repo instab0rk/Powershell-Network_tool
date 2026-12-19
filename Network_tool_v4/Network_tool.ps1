@@ -853,6 +853,16 @@ try { Sync-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' 
 $mon.Health.Notify.Checked = [bool]$State.Settings.DesktopNotify
 $State.Mon.NotifyOn = [bool]$State.Settings.DesktopNotify
 
+$mon.Health.WatchSite.Add_Click({
+    try {
+        $site = [Microsoft.VisualBasic.Interaction]::InputBox('Website to watch (e.g. example.com). The tool warns before its HTTPS certificate or domain registration expires.', 'Watch a website', '')
+        if ([string]$site -eq '') { return }
+        $err = Add-NtSiteWatch -State $State -Site $site
+        if ($err -ne '') { [void][System.Windows.Forms.MessageBox]::Show($err, 'Watch a website'); return }
+        $script:LastHealth = [DateTime]::MinValue
+        $mon.Health.Canvas.Invalidate()
+    } catch { Write-GuiError 'Watch website' $_ }
+})
 $mon.Health.Report.Add_Click({ try { New-IspReportFile } catch { Write-GuiError 'ISP report' $_ } })
 
 # ---- monitoring tabs
@@ -1130,14 +1140,14 @@ $State.Info.Copy.Add_Click({
 $State.Info.Csv.Add_Click({
     try {
         $dlg = New-Object System.Windows.Forms.SaveFileDialog
-        $dlg.Filter = 'CSV file|*.csv'
-        $dlg.FileName = 'network-devices.csv'
+        $dlg.Filter = 'Network map (HTML)|*.html|Spreadsheet (CSV)|*.csv'
+        $dlg.FileName = ('network-inventory_{0}' -f (Get-Date).ToString('yyyy-MM-dd'))
         if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
-            @(Get-NtInfoRows -State $State) | Select-Object IP, Name, Vendor, Type, Mac, Ports, Upnp, Ping, Loss, Os |
-                Export-Csv -LiteralPath $dlg.FileName -NoTypeInformation -Encoding UTF8
-            $State.Summary = 'Saved ' + $dlg.FileName
+            $n = Export-NtInventory -State $State -Path $dlg.FileName
+            $State.Summary = ('Saved {0} devices to {1}' -f $n, $dlg.FileName)
+            if ($dlg.FileName -match '\.html$') { try { Start-Process $dlg.FileName } catch { } }
         }
-    } catch { Write-GuiError 'Export CSV' $_ }
+    } catch { Write-GuiError 'Export inventory' $_ }
 })
 
 # ---- PNG export of the current tab (Topology with live stats, LAN details, Speed + loss test)

@@ -174,7 +174,10 @@ function Get-NtNodeDetail {
         [void]$lines.Add(('  avg:  {0} ms  min: {1}  max: {2}' -f $sum.Avg, $min, $sum.Max))
         [void]$lines.Add(('  loss: {0} %' -f $sum.LossPct))
     }
-    try { foreach ($u in @(Get-NtUptimeLines -State $State -Device $d -Stat $stat)) { [void]$lines.Add([string]$u) } } catch { }
+    try {
+        $ul = Get-NtUptimeLines -State $State -Device $d -Stat $stat     # direct assignment (returns , array)
+        foreach ($u in @($ul)) { [void]$lines.Add([string]$u) }
+    } catch { }
     ($lines.ToArray() -join "`r`n")
 }
 
@@ -183,6 +186,7 @@ function Update-NtLayout {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][int]$Width)
 
+    $State.LayoutWidth = $Width
     $State.Nodes.Clear()
     $State.Lines.Clear()
     $State.Captions.Clear()

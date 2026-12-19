@@ -313,3 +313,11 @@ NETWORK CHANGES
   Inventory, labels and 30-day history are kept.
   Switching Wi-Fi between networks with the SAME addresses (router <-> extender)
   only triggers a rescan and refresh, since the LAN itself is the same.
+
+LINK STATUS (topology)
+  Top right of the topology shows every physical adapter, e.g.
+    LINK [Ethernet: cable not connected] [Wi-Fi: connected 866.7 Mbps]
+  Green = connected, amber = not connected / cable unplugged / Wi-Fi turned off /
+  adapter disabled. With nothing connected a red "NO NETWORK CONNECTION" box
+  explains why. Pulling or plugging a cable, and turning Wi-Fi off or on, also
+  raise alerts. Checked every 5 s (Get-NetAdapter + netsh wlan radio state).

@@ -80,6 +80,8 @@ function New-NtMonitorState {
         ChangeTick   = [DateTime]::MinValue
         LastSummary  = ''
         DupIP        = @{}
+        Links        = @()
+        LinksTime    = [DateTime]::MinValue
     }
 }
 
@@ -945,11 +947,187 @@ function Invoke-NtWifiSample {
     param([bool]$Networks = $false)
     $info = @{}
     try { $info = Get-NtWifiInfo } catch { }
+    $links = @()
+    $radio = ''
+    try {
+        $links = Get-NtLinkStatus          # returns , array: assign directly, never inside @( )
+        $links = @($links)
+        foreach ($l in $links) { if ([string]$l.Kind -eq 'Wi-Fi' -and [string]$l.State -eq 'radio off') { $radio = 'off' } }
+    } catch { }
     $nets = @()
     if ($Networks) {
         try { $nets = @(ConvertFrom-NtNetshNetworks -Lines @(& netsh.exe wlan show networks mode=bssid 2>$null)) } catch { }
     }
-    [pscustomobject]@{ Info = $info; Networks = $nets; Scanned = $Networks; Time = (Get-Date) }
+    [pscustomobject]@{ Info = $info; Networks = $nets; Scanned = $Networks; Time = (Get-Date); Links = $links; Radio = $radio }
+}
+
+# ============================================================================ physical links
+# Cable / Wi-Fi state of every physical adapter. Runs in the Wi-Fi worker (every 5 s).
+# State: connected | unplugged (Ethernet without link) | radio off | not connected (Wi-Fi on,
+# not joined) | disabled (adapter turned off in Windows)
+
+# Wi-Fi radio state from "netsh wlan show interfaces": 'off', 'on' or '' (unknown).
+function Get-NtWifiRadio {
+    [CmdletBinding()]
+    param([string[]]$Lines = @())
+    $text = ($Lines -join "`n")
+    # English, Norwegian, German, French, Spanish, Swedish, Danish wording for "Software Off" / "Hardware Off"
+    if ($text -match '(?i)(software|hardware|programvare|maskinvare|logiciel|mat\S*riel|programvara|maskinvara|programmel)\s+(off|av|aus|d\S*sactiv\S*|apagado|inaktiv\S*|fra)\b') { return 'off' }
+    if ($text -match '(?i)(software|programvare|logiciel|programvara)\s+(on|p\S|ein|activ\S*|encendido)\b') { return 'on' }
+    ''
+}
+
+# -Quick: .NET only (a few ms, safe on the GUI thread); the radio state then comes from -RadioState.
+# Full (Wi-Fi worker): also netsh for the radio state and Get-NetAdapter for disabled adapters.
+function Get-NtLinkStatus {
+    [CmdletBinding()]
+    param([switch]$Quick, [string]$RadioState = '')
+    $out = New-Object System.Collections.ArrayList
+    $radio = $RadioState
+    if (-not $Quick) {
+        $wlanLines = @()
+        try { $wlanLines = @(& netsh.exe wlan show interfaces 2>$null) } catch { }
+        $radio = Get-NtWifiRadio -Lines $wlanLines
+    }
+
+    # .NET view of the same adapters: reliable type (Wireless80211 / Ethernet / Wwan) and "Up"
+    $dotnet = @{}
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            $sp = ''
+            try { if ($nic.Speed -gt 0) { $sp = ('{0} Mbps' -f [long]($nic.Speed / 1000000)) } } catch { }
+            $dotnet[[string]$nic.Name] = @{ Type = [string]$nic.NetworkInterfaceType; Up = ([string]$nic.OperationalStatus -eq 'Up'); Desc = [string]$nic.Description; Speed = $sp }
+        }
+    } catch { }
+
+    $ads = @()
+    if (-not $Quick) { try { $ads = @(Get-NetAdapter -Physical -ErrorAction Stop) } catch { $ads = @() } }
+    foreach ($a in $ads) {
+        $desc = [string]$a.InterfaceDescription
+        $name = [string]$a.Name
+        $media = [string]$a.PhysicalMediaType
+        if ($desc -match '(?i)bluetooth' -or $media -match '(?i)bluetooth') { continue }
+        if ($desc -match '(?i)hyper-v|vmware|virtualbox|tap-|wan miniport|wi-fi direct|virtual') { continue }
+        $status = [string]$a.Status
+        if ($status -eq 'Not Present') { continue }
+        $nt = ''
+        $ntUp = $false
+        if ($dotnet.ContainsKey($name)) { $nt = [string]$dotnet[$name].Type; $ntUp = [bool]$dotnet[$name].Up }
+        $kind = 'Ethernet'
+        if ($nt -eq 'Wireless80211' -or $media -match '802\.11|Wireless' -or $desc -match '(?i)wi-?fi|wireless|wlan|802\.11') { $kind = 'Wi-Fi' }
+        elseif ($nt -match '(?i)wwan' -or $media -match '(?i)wwan|mobile' -or $desc -match '(?i)mobile broadband|\bwwan\b|\blte\b') { $kind = 'Mobile' }
+        $st = 'not connected'
+        if ($status -eq 'Up' -or $ntUp) { $st = 'connected' }
+        elseif ($status -eq 'Disabled' -or [string]$a.AdminStatus -eq 'Down') { $st = 'disabled' }
+        elseif ($kind -eq 'Ethernet') { $st = 'unplugged' }
+        elseif ($kind -eq 'Wi-Fi' -and $radio -eq 'off') { $st = 'radio off' }
+        [void]$out.Add([pscustomobject]@{ Kind = $kind; Name = $name; Desc = $desc; State = $st; Speed = [string]$a.LinkSpeed; Raw = ('status {0}, media {1}, .NET {2}' -f $status, $media, $nt) })
+    }
+
+    # a connected Wi-Fi / Ethernet adapter that Get-NetAdapter -Physical did not list (some USB and
+    # vendor drivers) must still count, or the banner would claim the network is down
+    if ($out.Count -gt 0) {
+        $listed = @{}
+        foreach ($o in $out) { $listed[[string]$o.Name] = $true }
+        foreach ($n in @($dotnet.Keys)) {
+            $e = $dotnet[$n]
+            if (-not $e.Up -or $listed.ContainsKey($n)) { continue }
+            $kind = ''
+            if ([string]$e.Type -eq 'Wireless80211') { $kind = 'Wi-Fi' } elseif ([string]$e.Type -match 'Ethernet') { $kind = 'Ethernet' }
+            if ($kind -eq '' -or [string]$e.Desc -match '(?i)hyper-v|vmware|virtualbox|tap-|bluetooth|wi-fi direct|virtual|loopback|vpn|wireguard|tailscale|zerotier') { continue }
+            [void]$out.Add([pscustomobject]@{ Kind = $kind; Name = $n; Desc = [string]$e.Desc; State = 'connected'; Speed = [string]$e.Speed; Raw = ('.NET {0} Up (not in Get-NetAdapter -Physical)' -f $e.Type) })
+        }
+    }
+
+    if ($out.Count -eq 0) {
+        # fallback without the NetAdapter module: .NET only sees enabled adapters
+        try {
+            foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                $t = [string]$nic.NetworkInterfaceType
+                $kind = ''
+                if ($t -eq 'Wireless80211') { $kind = 'Wi-Fi' } elseif ($t -match 'Ethernet') { $kind = 'Ethernet' } elseif ($t -match '(?i)wwan') { $kind = 'Mobile' }
+                if ($kind -eq '' -or [string]$nic.Description -match '(?i)virtual|hyper-v|vmware|virtualbox|bluetooth|tap-|wi-fi direct|vpn|wireguard|tailscale|zerotier|loopback|kernel debug') { continue }
+                $st = 'not connected'
+                if ([string]$nic.OperationalStatus -eq 'Up') { $st = 'connected' }
+                elseif ($kind -eq 'Ethernet') { $st = 'unplugged' }
+                elseif ($radio -eq 'off') { $st = 'radio off' }
+                $sp = ''
+                if ($nic.Speed -gt 0) { $sp = ('{0} Mbps' -f [long]($nic.Speed / 1000000)) }
+                [void]$out.Add([pscustomobject]@{ Kind = $kind; Name = [string]$nic.Name; Desc = [string]$nic.Description; State = $st; Speed = $sp; Raw = ('.NET {0} {1}' -f $t, $nic.OperationalStatus) })
+            }
+        } catch { }
+    }
+    , $out.ToArray()
+}
+
+# GUI thread, every 2 s: quick .NET view + what the worker found (disabled adapters, radio off).
+# Returns $true when the shown link state changed.
+function Update-NtLinks {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    if ($m.ContainsKey('LinksTick') -and ($now - [DateTime]$m.LinksTick).TotalSeconds -lt 2) { return $false }
+    $m.LinksTick = $now
+    $radio = ''
+    if ($m.ContainsKey('WifiRadio')) { $radio = [string]$m.WifiRadio }
+    $quick = New-Object System.Collections.ArrayList
+    $ql = Get-NtLinkStatus -Quick -RadioState $radio     # direct assignment (function returns , array)
+    foreach ($l in @($ql)) { if ($null -ne $l) { [void]$quick.Add($l) } }
+    $fresh = ($m.ContainsKey('LinksFullTime') -and ($now - [DateTime]$m.LinksFullTime).TotalSeconds -lt 60)
+    if ($fresh) {
+        $names = @{}
+        foreach ($l in $quick) { $names[[string]$l.Name] = $l }
+        foreach ($f in @($m.LinksFull)) {
+            if ($null -eq $f) { continue }
+            if (-not $names.ContainsKey([string]$f.Name)) {
+                if ([string]$f.State -ne 'connected') { [void]$quick.Add($f) }     # disabled adapters: .NET cannot see them
+            } elseif ([string]$names[[string]$f.Name].State -ne 'connected') {
+                $names[[string]$f.Name].Kind = $f.Kind                             # better type / reason from Get-NetAdapter
+                if ([string]$f.State -ne 'connected') { $names[[string]$f.Name].State = $f.State }
+            }
+        }
+    }
+    $before = [string]$m['LinksSig']
+    Merge-NtLinkStatus -State $State -Links $quick.ToArray()
+    return ([string]$m['LinksSig'] -ne $before)
+}
+
+# Alerts when a cable is pulled / plugged in or Wi-Fi is turned off / on.
+function Merge-NtLinkStatus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Links)
+    $m = $State.Mon
+    $new = @($Links | Where-Object { $null -ne $_ })
+    $old = @()
+    if ($m.ContainsKey('Links')) { $old = @($m.Links) }
+    # adapter list in the Log tab whenever it changes (helps when a link is shown wrongly)
+    $sig = (@($new | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.Kind, $_.State }) -join ';')
+    if ($sig -ne [string]$m['LinksSig']) {
+        $m.LinksSig = $sig
+        foreach ($l in $new) { Write-NtLog -Level Info -Message ('Adapter "{0}" = {1}, {2} ({3}; {4})' -f $l.Name, $l.Kind, $l.State, $l.Desc, $l.Raw) }
+    }
+    if ($old.Count -gt 0) {
+        foreach ($l in $new) {
+            if ([string]$l.Kind -eq 'Mobile') { continue }
+            $prev = @($old | Where-Object { $_.Name -eq $l.Name }) | Select-Object -First 1
+            if ($null -eq $prev -or [string]$prev.State -eq [string]$l.State) { continue }
+            # only connect / disconnect matters (not "not connected" -> "radio off" refinements)
+            if (([string]$prev.State -eq 'connected') -eq ([string]$l.State -eq 'connected')) { continue }
+            $txt = ''
+            $lvl = 'info'
+            switch ([string]$l.State) {
+                'unplugged'     { $txt = ('Ethernet cable unplugged ({0})' -f $l.Name); $lvl = 'warn' }
+                'radio off'     { $txt = ('Wi-Fi turned off ({0})' -f $l.Name); $lvl = 'warn' }
+                'disabled'      { $txt = ('{0} adapter disabled ({1})' -f $l.Kind, $l.Name); $lvl = 'warn' }
+                'not connected' { $txt = ('{0} disconnected ({1})' -f $l.Kind, $l.Name); $lvl = 'warn' }
+                'connected'     { $txt = ('{0} connected ({1}{2})' -f $l.Kind, $l.Name, $(if ($l.Speed) { ', ' + $l.Speed } else { '' })) }
+            }
+            if ($txt -ne '') { Add-NtAlert -State $State -Level $lvl -Text $txt }
+        }
+    }
+    $m.Links = $new
+    $m.LinksTime = Get-Date
 }
 
 # Parses "netsh wlan show networks mode=bssid". Works with English and most localized outputs
@@ -1017,6 +1195,12 @@ function Merge-NtWifiSample {
     param([Parameter(Mandatory)]$State, $Result)
     if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Info']) { return }
     $w = $State.Mon.Wifi
+    if ($null -ne $Result.PSObject.Properties['Links']) {
+        # full adapter list (incl. disabled adapters and radio state); Update-NtLinks merges it in
+        $State.Mon.LinksFull = @($Result.Links)
+        $State.Mon.WifiRadio = [string]$Result.Radio
+        $State.Mon.LinksFullTime = Get-Date
+    }
     $w.Info = $Result.Info
     $sum = Get-NtWifiSummary $Result.Info
     $w.Present = ($sum.SSID -ne '' -or $sum.Signal -ge 0)
@@ -1835,7 +2019,7 @@ function Initialize-NtMonitor {
     Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

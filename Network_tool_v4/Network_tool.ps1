@@ -120,12 +120,14 @@ $script:ChecksJob = $null
 $script:LastChecks = (Get-Date).AddSeconds(-240)       # first network checks about a minute after start
 $script:LastMtu = [DateTime]::MinValue
 $script:TrayHintShown = $false
+$script:NetSigInit = $false
 $script:NetSig = ''              # adapters / IPs / gateways last seen (network-change detection)
-$script:NetSigPending = ''
+$script:NetSigPending = '<none>'
 $script:NetSigSince = [DateTime]::MinValue
 $script:NetSigTick = [DateTime]::MinValue
 $script:LastSsid = ''
 $script:RescanNow = $false
+$script:LinkErrShown = $false
 $script:ReallyExit = $false
 
 # vendor lookup: loads oui.txt (full IEEE list) from the project folder when present
@@ -502,18 +504,19 @@ function Test-NetworkChange {
     if (((Get-Date) - $script:NetSigTick).TotalSeconds -lt 2) { return }
     $script:NetSigTick = Get-Date
     $sig = Get-NetSignature
-    if ($script:NetSig -eq '') { if ($sig -ne '') { $script:NetSig = $sig }; return }
-    if ($sig -ne $script:NetSig -and $sig -ne '') {
+    if (-not $script:NetSigInit) { $script:NetSigInit = $true; $script:NetSig = $sig; return }
+    # '' = no network at all: that is a change too (cable pulled, Wi-Fi off), and so is coming back
+    if ($sig -ne $script:NetSig) {
         if ($sig -ne $script:NetSigPending) { $script:NetSigPending = $sig; $script:NetSigSince = Get-Date; return }
         if (((Get-Date) - $script:NetSigSince).TotalSeconds -lt 3) { return }
         $old = $script:NetSig
         $script:NetSig = $sig
-        $script:NetSigPending = ''
+        $script:NetSigPending = '<none>'
         $script:LastSsid = ''
         Invoke-NetworkChanged -Old $old -New $sig -Full $true
         return
     }
-    $script:NetSigPending = ''
+    $script:NetSigPending = '<none>'
     # same addresses, other Wi-Fi (e.g. router <-> extender on the same LAN): refresh, keep history
     $ssid = ''
     try { $ssid = [string](Get-NtWifiSummary $State.Mon.Wifi.Info).SSID } catch { }
@@ -1120,6 +1123,11 @@ $timer.Interval = 250
 $timer.Add_Tick({
     try {
         try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
+        try {
+            if (Update-NtLinks -State $State) { $canvas.Invalidate() }
+        } catch {
+            if (-not $script:LinkErrShown) { $script:LinkErrShown = $true; Write-GuiError 'Link status' $_ }
+        }
         # discovery job and auto-scan
         if ($null -ne $script:ScanJob -and ((Get-Date) - [DateTime]$script:ScanJob.Started).TotalSeconds -gt 120) {
             # watchdog: a scan should take seconds; give up on a hung one and try again
@@ -1156,6 +1164,8 @@ $timer.Add_Tick({
         if ((([Environment]::TickCount -shr 9) -band 1) -eq 1) { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') + ' _' }
         else { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'resolver') $_ }
+    try {
         # name resolver job (also picks up retries and devices found by later scans)
         if ($null -ne $script:ResJob) {
             if (Test-NtWorkerDone $script:ResJob) {
@@ -1168,6 +1178,8 @@ $timer.Add_Tick({
             Start-Resolve
         }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'intel') $_ }
+    try {
         # port / UPnP probe worker (starts after scans, at most every 150 s)
         if ($null -ne $script:IntelJob) {
             if (Test-NtWorkerDone $script:IntelJob) {
@@ -1188,6 +1200,8 @@ $timer.Add_Tick({
             if ($State.HasData) { Update-Canvas }
         }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'live') $_ }
+    try {
         # live pings and throughput
         $changed = @(Update-NtLive -State $State) -contains $true
         if ($changed -and $tabs.SelectedTab -eq $pageTopo) {
@@ -1212,6 +1226,8 @@ $timer.Add_Tick({
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
         Update-NtToolsTab -State $State
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'graph/alerts') $_ }
+    try {
         # ---- ping graph, change log, phone alerts, daily summary
         $pgChanged = Update-NtPingGraph -State $State
         if ($pgChanged -and $tabs.SelectedTab -eq $pagePing) { $State.PGUi.Canvas.Invalidate() }
@@ -1229,6 +1245,8 @@ $timer.Add_Tick({
             }
         }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'history') $_ }
+    try {
         # ---- saved 30-day history (loaded once in the background at startup)
         if ($null -ne $script:HistJob -and (Test-NtWorkerDone $script:HistJob)) {
             $w = $script:HistJob
@@ -1236,6 +1254,8 @@ $timer.Add_Tick({
             Merge-NtHistoryLoad -State $State -Result (Complete-NtWorker $w)
         }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'monitoring') $_ }
+    try {
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
         Update-NtOutages -State $State
         Update-NtNicStats -State $State
@@ -1259,6 +1279,7 @@ $timer.Add_Tick({
                 $w = $script:WifiJob
                 $script:WifiJob = $null
                 Merge-NtWifiSample -State $State -Result (Complete-NtWorker $w)
+                if ($tabs.SelectedTab -eq $pageTopo) { $canvas.Invalidate() }
             }
         } else { Start-Wifi $false }
         $pathChanged = Update-NtPath -State $State
@@ -1277,6 +1298,8 @@ $timer.Add_Tick({
         if ($sel -eq $pageHealth -and $everySecond) { $mon.Health.Canvas.Invalidate() }
         if ($sel -eq $pageWifi -and $everySecond) { $mon.Wifi.Canvas.Invalidate() }
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'schedule') $_ }
+    try {
         # ---- scheduled speed + loss test (first run SpeedTestHours after launch, then every SpeedTestHours)
         $State.Mon.NextSpeed = $State.Sched.NextAutoSpeed
         if ((Get-Date) -ge $State.Sched.NextAutoSpeed -and -not (Test-NtSpeedRunning $State)) {
@@ -1292,6 +1315,8 @@ $timer.Add_Tick({
         }
         $lblNextSpeed.Text = ('Next automatic test: {0} (every {1} h)' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm'), $State.Settings.SpeedTestHours)
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'speed tab') $_ }
+    try {
         # speed + loss test tab, then re-evaluate whether scanning must stay paused
         Update-NtSpeedTab -State $State
         $speedRunning = Test-NtSpeedRunning $State
@@ -1304,9 +1329,13 @@ $timer.Add_Tick({
         $script:SpeedWasRunning = $speedRunning
         Sync-Paused
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'web tabs') $_ }
+    try {
         # Edge tabs: finish the component download
         Update-NtWebTabs -State $State
 
+    } catch { Write-GuiError ('Timer ({0})' -f 'log tab') $_ }
+    try {
         # log tab
         if ($tabs.SelectedTab -eq $pageLog) {
             $lv = Get-NtLogVersion

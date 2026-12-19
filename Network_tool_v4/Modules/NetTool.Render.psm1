@@ -57,6 +57,104 @@ function New-NtRectF {
 
 # ---------------------------------------------------------------------------- topology
 
+# Text for the topology banner, plus an overall level: ok | warn | bad | none
+function Get-NtLinkSummary {
+    [CmdletBinding()]
+    param($Links)
+    $r = @{ Level = 'none'; Parts = @(); Headline = ''; Lines = @() }
+    $all = @($Links | Where-Object { $null -ne $_ })
+    if ($all.Count -eq 0) { return $r }
+    $up = @($all | Where-Object { $_.State -eq 'connected' })
+    # show what matters: every connected link; for a type with nothing connected, one line saying why.
+    # Unused extras (a second Wi-Fi radio, an idle mobile-broadband modem) are left out.
+    $list = @()
+    foreach ($kind in 'Ethernet', 'Wi-Fi', 'Mobile', 'Network') {
+        $ofKind = @($all | Where-Object { [string]$_.Kind -eq $kind })
+        if ($ofKind.Count -eq 0) { continue }
+        $con = @($ofKind | Where-Object { $_.State -eq 'connected' })
+        if ($con.Count -gt 0) { $list += $con }
+        elseif ($kind -ne 'Mobile') { $list += $ofKind[0] }
+    }
+    $parts = @()
+    $lines = @()
+    foreach ($l in $list) {
+        $label = [string]$l.Kind
+        if (@($list | Where-Object { [string]$_.Kind -eq [string]$l.Kind }).Count -gt 1) { $label = ('{0} ({1})' -f $l.Kind, $l.Name) }
+        $txt = ''
+        switch ([string]$l.State) {
+            'connected'     { $txt = 'connected'; if ([string]$l.Speed -ne '') { $txt = ('connected {0}' -f $l.Speed) } }
+            'unplugged'     { $txt = 'cable not connected' }
+            'radio off'     { $txt = 'turned off' }
+            'disabled'      { $txt = 'adapter disabled' }
+            default         { $txt = 'not connected' }
+        }
+        if ([string]$l.Kind -eq 'Network') { $label = 'Adapters'; $txt = 'no Wi-Fi or Ethernet adapter is enabled' }
+        $lvl = 'ok'
+        if ([string]$l.State -ne 'connected') { $lvl = 'warn' }
+        $parts += ,@(('{0}: {1}' -f $label, $txt), $lvl)
+        $lines += ('{0}: {1}' -f $label, $txt)
+    }
+    $r.Parts = $parts
+    $r.Lines = $lines
+    if ($up.Count -gt 0) { $r.Level = 'ok' } else { $r.Level = 'bad'; $r.Headline = 'NO NETWORK CONNECTION' }
+    $r
+}
+
+# Cable / Wi-Fi state, top right of the topology; a big warning box when nothing is connected.
+function Invoke-NtDrawLinkBanner {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [int]$Y = 3, [int]$BoxY = 150)
+    $g = $Graphics
+    $links = @()
+    if ($null -ne $State.Mon -and $State.Mon -is [hashtable] -and $State.Mon.ContainsKey('Links')) { $links = @($State.Mon.Links) }
+    if ($links.Count -eq 0) {
+        # checked, and Windows reports no enabled Wi-Fi / Ethernet adapter at all
+        if ($null -ne $State.Mon -and $State.Mon -is [hashtable] -and $State.Mon.ContainsKey('LinksTick') -and @($State.Topology.Subnets).Count -eq 0) {
+            $links = @([pscustomobject]@{ Kind = 'Network'; Name = ''; Desc = ''; State = 'disabled'; Speed = '' })
+        } else { return }
+    }
+    $sum = Get-NtLinkSummary $links
+    $w = [single]$g.VisibleClipBounds.Width
+    if ($null -ne $State.LayoutWidth -and [int]$State.LayoutWidth -gt 0) { $w = [single]$State.LayoutWidth }
+    $x = $w - 8
+    $parts = @($sum.Parts)
+    if ($parts.Count -eq 0) { return }
+    for ($i = $parts.Count - 1; $i -ge 0; $i--) {
+        $txt = [string]$parts[$i][0]
+        $br = $script:Brush['Ok']
+        if ([string]$parts[$i][1] -ne 'ok') { $br = $script:Brush['Gw'] }
+        if ($sum.Level -eq 'bad') { $br = $script:Brush['Bad'] }
+        $sz = $g.MeasureString(('[{0}]' -f $txt), $script:Font['Small'])
+        $x -= $sz.Width
+        $g.DrawString(('[{0}]' -f $txt), $script:Font['Small'], $br, $x, [single]$Y)
+        $x -= 4
+    }
+    $g.DrawString('LINK', $script:Font['Small'], $script:Brush['Sub'], ($x - 34), [single]$Y)
+
+    if ($sum.Level -eq 'bad') {
+        $bw = [int][Math]::Min(560, $w - 40)
+        $lines = @($sum.Lines)
+        $bh = 70 + 20 * $lines.Count
+        $bx = [int](($w - $bw) / 2)
+        $by = $BoxY
+        $rect = [System.Drawing.Rectangle]::new($bx, $by, $bw, $bh)
+        $g.FillRectangle($script:Brush['Back'], $rect)
+        $pen = New-Object System.Drawing.Pen($script:Col['Bad'], 2)
+        try {
+            $g.DrawRectangle($pen, $rect)
+            $g.DrawRectangle($pen, ($bx + 4), ($by + 4), ($bw - 8), ($bh - 8))
+        } finally { $pen.Dispose() }
+        $g.DrawString('!! NO NETWORK CONNECTION !!', $script:Font['Bold'], $script:Brush['Bad'], (New-NtRectF $bx ($by + 14) $bw 20), $script:SfCenter)
+        $yy = $by + 40
+        foreach ($l in $lines) {
+            $g.DrawString(('> ' + [string]$l), $script:Font['Norm'], $script:Brush['Text'], (New-NtRectF $bx $yy $bw 18), $script:SfCenter)
+            $yy += 20
+        }
+        $hint = 'Plug in the network cable or turn Wi-Fi on (Windows: Win+A, or the Wi-Fi key / airplane mode).'
+        $g.DrawString($hint, $script:Font['Small'], $script:Brush['Sub'], (New-NtRectF ($bx + 8) ($yy + 4) ($bw - 16) 18), $script:SfCenter)
+    }
+}
+
 function Invoke-NtDrawTopology {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
@@ -85,6 +183,7 @@ function Invoke-NtDrawTopology {
                 $y0 += 18
             }
         }
+        try { Invoke-NtDrawLinkBanner -State $State -Graphics $g -Y 3 -BoxY ([int]$y0 + 20) } catch { }
         Invoke-NtDrawScanlines -Graphics $g
         return
     }
@@ -159,6 +258,9 @@ function Invoke-NtDrawTopology {
             } finally { $pen.Dispose() }
         }
     } finally { $linePen.Dispose() }
+    try { Invoke-NtDrawLinkBanner -State $State -Graphics $g -Y 3 } catch {
+        if (-not $script:BannerErr) { $script:BannerErr = $true; Write-NtLog -Level Error -Message ('Link banner: {0}' -f $_.Exception.Message) }
+    }
     Invoke-NtDrawScanlines -Graphics $g
 }
 
@@ -298,5 +400,5 @@ function Invoke-NtDrawStats {
     Invoke-NtDrawScanlines -Graphics $g
 }
 
-Export-ModuleMember -Function Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+Export-ModuleMember -Function Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

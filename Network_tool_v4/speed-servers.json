@@ -1,0 +1,10 @@
+[
+  { "name": "Cloudflare",          "down": "https://speed.cloudflare.com/__down?bytes=100000000", "up": "https://speed.cloudflare.com/__up" },
+  { "name": "Tele2 (Sweden)",      "down": "http://speedtest.tele2.net/100MB.zip",                "up": "http://speedtest.tele2.net/upload.php" },
+  { "name": "Hetzner Helsinki",    "down": "https://hel1-speed.hetzner.com/100MB.bin" },
+  { "name": "Hetzner Falkenstein", "down": "https://fsn1-speed.hetzner.com/100MB.bin" },
+  { "name": "Hetzner Nuremberg",   "down": "https://nbg1-speed.hetzner.com/100MB.bin" },
+  { "name": "OVH",                 "down": "http://proof.ovh.net/files/100Mb.dat" },
+  { "name": "Vultr Frankfurt",     "down": "https://fra-de-ping.vultr.com/vultr.com.100MB.bin" },
+  { "name": "ThinkBroadband",      "down": "http://ipv4.download.thinkbroadband.com/100MB.zip" }
+]

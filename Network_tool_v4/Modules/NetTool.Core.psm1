@@ -1,0 +1,262 @@
+# NetTool.Core
+# Dependency-free helpers: logging, background workers, null-safe accessors, IPv4 math, formatting.
+# ASCII only on purpose (Windows PowerShell 5.1 misreads non-ASCII characters in BOM-less files).
+#
+# Conventions used by every module:
+#  - A function that returns a collection emits the items. Callers wrap the call in @( ... ),
+#    which is always an array: empty when nothing came back, never $null.
+#  - Data objects come from the New-Nt* factories in NetTool.Models. Every property has a
+#    non-null default, so reading a property never produces $null.
+#  - Anything that may legitimately be $null (Selected node, Hover, a missing cache entry) is
+#    tested with  if ($null -ne $x)  or read through Get-NtProp.
+#  - Event handlers and background workers never let an exception escape: they log it instead.
+
+# ---------------------------------------------------------------------------- logging
+
+function New-NtLogSink {
+    [hashtable]::Synchronized(@{
+        Lines = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+        Ver   = 0
+    })
+}
+
+$script:LogSink = New-NtLogSink
+
+# Workers run in their own runspace and have their own copy of this module. The GUI hands them
+# its sink so their log lines show up in the Log tab.
+function Set-NtLogSink {
+    [CmdletBinding()]
+    param($Sink)
+    if ($null -ne $Sink) { $script:LogSink = $Sink }
+}
+
+function Get-NtLogSink { $script:LogSink }
+
+function Write-NtLog {
+    [CmdletBinding()]
+    param(
+        [Parameter(Position = 0)][string]$Message = '',
+        [ValidateSet('Info', 'Warn', 'Error')][string]$Level = 'Info'
+    )
+    try {
+        $sink = $script:LogSink
+        $line = '{0} [{1}] {2}' -f (Get-Date -Format 'HH:mm:ss'), $Level.ToUpper(), $Message
+        [void]$sink.Lines.Add($line)
+        if ($sink.Lines.Count -gt 400) { $sink.Lines.RemoveRange(0, 100) }
+        $sink.Ver = [int]$sink.Ver + 1
+    } catch { }
+}
+
+function Get-NtLog { $script:LogSink.Lines.ToArray() }
+
+function Get-NtLogVersion { [int]$script:LogSink.Ver }
+
+# ---------------------------------------------------------------------------- safe invocation
+
+# Runs a scriptblock; on any error logs it and returns $Default instead of throwing.
+function Invoke-NtSafe {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][scriptblock]$Action,
+        $Default = $null,
+        [string]$Context = 'operation'
+    )
+    try {
+        & $Action
+    } catch {
+        Write-NtLog -Level Error -Message ('{0}: {1}' -f $Context, $_.Exception.Message)
+        $Default
+    }
+}
+
+# ---------------------------------------------------------------------------- background workers
+
+function New-NtRunspace {
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.ApartmentState = 'MTA'
+    $rs.Open()
+    $rs
+}
+
+function Get-NtCoreModulePath { Join-Path $PSScriptRoot 'NetTool.Core.psm1' }
+
+$script:WorkerBootstrap = {
+    param($Mods, $Cmd, $CmdArgs, $Sink)
+    $ErrorActionPreference = 'Continue'
+    foreach ($m in $Mods) { Import-Module -Name $m -DisableNameChecking -ErrorAction Stop }
+    if ($null -ne $Sink) { Set-NtLogSink -Sink $Sink }
+    try {
+        & $Cmd @CmdArgs
+    } catch {
+        Write-NtLog -Level Error -Message ('{0}: {1}' -f $Cmd, $_.Exception.Message)
+        $null
+    }
+}
+
+# Starts a command from the given modules in a runspace. Returns a worker object, or $null if
+# it could not be started. Poll it with Test-NtWorkerDone and collect with Complete-NtWorker.
+function Start-NtWorker {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Runspace,
+        [Parameter(Mandatory)][string[]]$Modules,
+        [Parameter(Mandatory)][string]$Command,
+        [hashtable]$Arguments = @{}
+    )
+    try {
+        $ps = [powershell]::Create()
+        $ps.Runspace = $Runspace
+        [void]$ps.AddScript($script:WorkerBootstrap.ToString())
+        [void]$ps.AddArgument($Modules)
+        [void]$ps.AddArgument($Command)
+        [void]$ps.AddArgument($Arguments)
+        [void]$ps.AddArgument($script:LogSink)
+        [pscustomobject]@{
+            PS      = $ps
+            Handle  = $ps.BeginInvoke()
+            Started = Get-Date
+            Command = $Command
+        }
+    } catch {
+        Write-NtLog -Level Error -Message ('Could not start worker {0}: {1}' -f $Command, $_.Exception.Message)
+        $null
+    }
+}
+
+function Test-NtWorkerDone {
+    [CmdletBinding()]
+    param($Worker)
+    ($null -ne $Worker) -and $Worker.Handle.IsCompleted
+}
+
+# Returns the worker's last output object, or $null if it failed. Always disposes the worker.
+function Complete-NtWorker {
+    [CmdletBinding()]
+    param($Worker)
+    if ($null -eq $Worker) { return $null }
+    $result = $null
+    try {
+        $out = $Worker.PS.EndInvoke($Worker.Handle)
+        $shown = 0
+        foreach ($err in $Worker.PS.Streams.Error) {
+            if ($shown -ge 3) { break }
+            Write-NtLog -Level Warn -Message ('{0}: {1}' -f $Worker.Command, $err.ToString())
+            $shown++
+        }
+        if ($null -ne $out -and $out.Count -gt 0) { $result = $out[$out.Count - 1] }
+    } catch {
+        Write-NtLog -Level Error -Message ('{0} failed: {1}' -f $Worker.Command, $_.Exception.Message)
+    } finally {
+        try { $Worker.PS.Dispose() } catch { }
+    }
+    $result
+}
+
+function Stop-NtWorker {
+    [CmdletBinding()]
+    param($Worker)
+    if ($null -eq $Worker) { return }
+    try { [void]$Worker.PS.BeginStop($null, $null) } catch { }
+}
+
+function Set-NtSyncStatus {
+    [CmdletBinding()]
+    param($Sync, [string]$Text)
+    if ($null -ne $Sync) { try { $Sync.Status = $Text } catch { } }
+}
+
+# ---------------------------------------------------------------------------- null-safe accessors
+
+# Reads a property or dictionary key. Never throws and never returns $null: a missing member
+# or a $null value gives $Default. Wrap array results in @( ) at the call site.
+function Get-NtProp {
+    [CmdletBinding()]
+    param($InputObject, [string]$Name, $Default = $null)
+    if ($null -eq $InputObject -or [string]::IsNullOrEmpty($Name)) { return $Default }
+    $value = $null
+    if ($InputObject -is [System.Collections.IDictionary]) {
+        if ($InputObject.Contains($Name)) { $value = $InputObject[$Name] }
+    } else {
+        $prop = $InputObject.PSObject.Properties[$Name]
+        if ($null -ne $prop) { $value = $prop.Value }
+    }
+    if ($null -eq $value) { return $Default }
+    $value
+}
+
+function ConvertTo-NtInt {
+    [CmdletBinding()]
+    param($Value, [int]$Default = 0)
+    try {
+        if ($null -eq $Value -or "$Value" -eq '') { return $Default }
+        [int][Math]::Round([double]$Value)
+    } catch {
+        $Default
+    }
+}
+
+function ConvertTo-NtString {
+    [CmdletBinding()]
+    param($Value, [string]$Default = '')
+    if ($null -eq $Value) { return $Default }
+    [string]$Value
+}
+
+# ---------------------------------------------------------------------------- IPv4 math
+
+function Test-NtIPv4 {
+    [CmdletBinding()]
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($Text -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { return $false }
+    foreach ($octet in $Text.Split('.')) { if ([int]$octet -gt 255) { return $false } }
+    $true
+}
+
+function ConvertTo-NtIPLong {
+    [CmdletBinding()]
+    param([string]$IP)
+    if (-not (Test-NtIPv4 $IP)) { return [long]-1 }
+    $o = $IP.Split('.')
+    ([long]$o[0] -shl 24) + ([long]$o[1] -shl 16) + ([long]$o[2] -shl 8) + [long]$o[3]
+}
+
+function ConvertFrom-NtIPLong {
+    [CmdletBinding()]
+    param([long]$Value)
+    '{0}.{1}.{2}.{3}' -f (($Value -shr 24) -band 255), (($Value -shr 16) -band 255), (($Value -shr 8) -band 255), ($Value -band 255)
+}
+
+# ---------------------------------------------------------------------------- formatting
+
+function Format-NtRate {
+    [CmdletBinding()]
+    param($BytesPerSecond)
+    $b = 0.0
+    try { $b = [double]$BytesPerSecond } catch { $b = 0.0 }
+    if ($b -ge 1MB) { return ('{0:N1} MB/s' -f ($b / 1MB)) }
+    if ($b -ge 1KB) { return ('{0:N0} KB/s' -f ($b / 1KB)) }
+    '{0:N0} B/s' -f $b
+}
+
+function Get-NtOsHint {
+    [CmdletBinding()]
+    param([int]$Ttl = 0)
+    if ($Ttl -le 0)   { return 'unknown' }
+    if ($Ttl -le 64)  { return "Linux / macOS / iOS / Android (TTL $Ttl)" }
+    if ($Ttl -le 128) { return "Windows (TTL $Ttl)" }
+    "Network device (TTL $Ttl)"
+}
+
+# A set "locally administered" bit means a randomized MAC (typical for phones and tablets).
+function Test-NtPrivateMac {
+    [CmdletBinding()]
+    param([string]$Mac)
+    if ([string]::IsNullOrEmpty($Mac) -or $Mac.Length -lt 2) { return $false }
+    $Mac.Substring(1, 1).ToUpper() -in '2', '6', 'A', 'E'
+}
+
+Export-ModuleMember -Function New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
+    Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
+    Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
+    ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

@@ -36,7 +36,10 @@ $script:ToolList = @(
     @('subnet', 'Subnet calculator'),
     @('perf', 'LAN speed test'),
     @('walk', 'Wi-Fi walk test'),
-    @('capture', 'Packet capture')
+    @('capture', 'Packet capture'),
+    @('conns', 'Connections (this PC)'),
+    @('listen', 'Open ports (this PC)'),
+    @('fixit', 'Fix-it')
 )
 
 # ============================================================================ small control helpers
@@ -349,6 +352,31 @@ function Invoke-NtToolAction {
             if ($loc -eq '') { $loc = 'Spot ' + ($script:WalkRows.Count + 1) }
             Start-NtToolJob 'walk' $Key 'Invoke-NtToolWalk' @{ Location = $loc; Gateway = [string]$st.GwIP; Probe = [string]$st.ProbeHost }
         }
+        'conns' {
+            $ui.Out.Clear()
+            $wait = ([string]$ui.Mode.SelectedItem -like '*closing*')
+            Start-NtToolJob 'conns' $Key 'Invoke-NtToolConnections' @{ IncludeWaiting = $wait; Filter = ([string]$ui.Filter.Text).Trim() }
+        }
+        'listen' {
+            $ui.Out.Clear()
+            Start-NtToolJob 'listen' $Key 'Invoke-NtToolListening' @{}
+        }
+        'fixit' {
+            if ($Action -eq 'admin') {
+                if ($null -ne $st.Tools -and $null -ne $st.Tools.OnRestartAdmin) { & $st.Tools.OnRestartAdmin }
+                return
+            }
+            $warn = @{
+                release = 'Release and renew the IP address? The network connection drops for a few seconds.'
+                adapter = ('Restart the adapter "{0}"? The connection drops for 5-20 seconds.' -f ([string]$ui.Adapter.Text))
+                winsock = 'Reset Winsock and the TCP/IP stack? This fixes broken network settings left by old VPN/security software, but Windows must be RESTARTED afterwards and static IP settings must be entered again.'
+            }
+            if ($warn.ContainsKey($Action)) {
+                $ans = [System.Windows.Forms.MessageBox]::Show([string]$warn[$Action], 'Network tool - Fix-it', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { Add-NtToolOutput $Key 'Cancelled.'; return }
+            }
+            Start-NtToolJob ('fix-' + $Action) $Key 'Invoke-NtToolFix' @{ Action = $Action; Adapter = ([string]$ui.Adapter.Text) }
+        }
         'capture' {
             switch ($Action) {
                 'stop' { Stop-NtToolJob 'capture' }
@@ -522,6 +550,26 @@ function New-NtToolsTab {
     $u.Bars[1].Controls.AddRange(@($u.AdminLabel, (New-NtTButton 'Restart as administrator' 'capture' 'admin'), (New-NtTButton 'Open captures folder' 'capture' 'folder')))
     $script:UI['capture'] = $u
 
+    # ---- Connections of this PC
+    $u = New-NtToolPanel 'conns' 'Connections (this PC)' 'Which programs on this PC are talking to which servers right now, with the server''s name, network owner (ASN) and country. Data rates per program are not available without admin tracing.'
+    $u.Mode = New-NtTCombo -Items @('Active connections', 'Include closing / waiting') -Width 200
+    $u.Filter = New-NtTBox '' 180
+    $u.Bar.Controls.AddRange(@($u.Mode, (New-NtTLabel 'Filter (program or IP)'), $u.Filter, (New-NtTButton 'Refresh' 'conns' 'run')))
+    $script:UI['conns'] = $u
+
+    # ---- Listening ports of this PC
+    $u = New-NtToolPanel 'listen' 'Open ports (this PC)' 'What this PC offers to the network: every listening port with its program, whether other devices can reach it, and what the firewall says. Sensitive services open to the LAN are flagged.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check this PC' 'listen' 'run')))
+    $script:UI['listen'] = $u
+
+    # ---- Fix-it
+    $u = New-NtToolPanel 'fixit' 'Fix-it' 'Standard Windows network repairs, from harmless to drastic. Start with "Quick diagnosis". Actions that drop the connection ask first; some need administrator rights.' 2
+    $u.Bars[0].Controls.AddRange(@((New-NtTButton 'Quick diagnosis' 'fixit' 'diag'), (New-NtTButton 'Flush DNS cache' 'fixit' 'flushdns'), (New-NtTButton 'Renew IP address' 'fixit' 'renew'), (New-NtTButton 'Release + renew' 'fixit' 'release')))
+    $u.Adapter = New-NtTCombo -Width 220
+    $u.AdminLabel = New-NtTLabel ''
+    $u.Bars[1].Controls.AddRange(@((New-NtTLabel 'Adapter'), $u.Adapter, (New-NtTButton 'Restart adapter' 'fixit' 'adapter'), (New-NtTButton 'Reset Winsock + TCP/IP' 'fixit' 'winsock'), (New-NtTButton 'Restart as administrator' 'fixit' 'admin'), $u.AdminLabel))
+    $script:UI['fixit'] = $u
+
     foreach ($t in $script:ToolList) {
         $p = $script:UI[[string]$t[0]].Panel
         $p.Visible = $false
@@ -550,6 +598,20 @@ function Show-NtToolPanel {
         'ports' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
         'dns'   { Set-NtComboItems $ui.Server (Get-NtDnsChoices) }
         'perf'  { if ($ui.Server.Items.Count -eq 0) { Set-NtComboItems $ui.Server (Get-NtToolDevices) } }
+        'fixit' {
+            $names = New-Object System.Collections.ArrayList
+            try {
+                foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+                    $t = [string]$nic.NetworkInterfaceType
+                    if ($t -ne 'Wireless80211' -and $t -notmatch 'Ethernet') { continue }
+                    if ([string]$nic.Description -match '(?i)virtual|hyper-v|vmware|virtualbox|bluetooth|tap-|wi-fi direct|loopback') { continue }
+                    [void]$names.Add([string]$nic.Name)
+                }
+            } catch { }
+            if ($ui.Adapter.Items.Count -ne $names.Count) { Set-NtComboItems $ui.Adapter ([string[]]$names.ToArray()) }
+            if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'admin: yes' } else { $ui.AdminLabel.Text = 'admin: NO (some fixes need it)' }
+        }
+        'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
         'capture' {
             if ($ui.IP.Items.Count -eq 0) { Set-NtComboItems $ui.IP (Get-NtToolDevices) }
             if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'Running as administrator: yes' } else { $ui.AdminLabel.Text = 'Running as administrator: NO - capture needs it' }
@@ -632,7 +694,7 @@ function Get-NtToolOutput {
 function Set-NtToolInputStyle {
     [CmdletBinding()]
     param()
-    $fill = [System.Drawing.ColorTranslator]::FromHtml('#0b3d1a')
+    $fill = Get-NtColor 'Input'
     foreach ($c in $script:Inputs) {
         try {
             $c.BackColor = $fill

@@ -379,6 +379,49 @@ function Get-NtBloatGrade {
     'F'
 }
 
+# What the measured connection is good for. Returns an array of @{ Use; Level (good|fair|poor); Why }.
+# Rules of thumb (vendor guidance for calls / streaming, common gaming thresholds).
+function Get-NtQualityVerdicts {
+    [CmdletBinding()]
+    param($Result)
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $Result) { return , $out.ToArray() }
+    $num = { param($v, $def); if ($null -eq $v) { return $def }; try { [double]$v } catch { $def } }
+    $down = & $num (Get-NtProp (Get-NtProp $Result 'Down' $null) 'Mbps' $null) -1
+    $up = & $num (Get-NtProp (Get-NtProp $Result 'Up' $null) 'Mbps' $null) -1
+    $idle = & $num (Get-NtProp (Get-NtProp $Result 'Idle' $null) 'Avg' $null) -1
+    $lossObj = Get-NtProp (Get-NtProp $Result 'Loss' $null) 'Internet' $null
+    $loss = & $num (Get-NtProp $lossObj 'LossPct' $null) -1
+    $jit = & $num (Get-NtProp $lossObj 'Jitter' $null) -1
+    if ($jit -lt 0) { $jit = & $num (Get-NtProp (Get-NtProp $Result 'Idle' $null) 'Jitter' $null) -1 }
+    $bloat = & $num (Get-NtProp (Get-NtProp $Result 'Bloat' $null) 'IncreaseMs' $null) -1
+    $loaded = & $num (Get-NtProp (Get-NtProp $Result 'Bloat' $null) 'LoadedMs' $null) -1
+    if ($down -lt 0 -and $idle -lt 0) { return , $out.ToArray() }
+    $lossKnown = ($loss -ge 0)
+    if (-not $lossKnown) { $loss = 0 }
+    if ($jit -lt 0) { $jit = 0 }
+
+    $add = {
+        param($use, $good, $fair, $why)
+        $lvl = 'poor'
+        if ($good) { $lvl = 'good' } elseif ($fair) { $lvl = 'fair' }
+        [void]$out.Add([pscustomobject]@{ Use = $use; Level = $lvl; Why = $why })
+    }
+    $worstLat = [Math]::Max($idle, $loaded)
+    & $add 'Video calls' ($down -ge 4 -and $up -ge 3 -and $worstLat -lt 150 -and $jit -lt 30 -and $loss -lt 1) `
+        ($down -ge 1.5 -and $up -ge 1 -and $worstLat -lt 300 -and $jit -lt 50 -and $loss -lt 3) `
+        ('{0:N0}/{1:N0} Mbps, {2:N0} ms worst latency, {3:N1} ms jitter, {4:N1} % loss' -f $down, $up, $worstLat, $jit, $loss)
+    $bl = $bloat; if ($bl -lt 0) { $bl = 0 }
+    & $add 'Online gaming' ($idle -ge 0 -and $idle -lt 40 -and $jit -lt 10 -and $loss -lt 0.5 -and $bl -lt 30) `
+        ($idle -ge 0 -and $idle -lt 80 -and $jit -lt 25 -and $loss -lt 2 -and $bl -lt 100) `
+        ('ping {0:N0} ms, jitter {1:N1} ms, +{2:N0} ms under load, {3:N1} % loss' -f $idle, $jit, $bl, $loss)
+    & $add '4K streaming' ($down -ge 25 -and $loss -lt 2) ($down -ge 15 -and $loss -lt 5) ('{0:N0} Mbps down (4K needs about 25)' -f $down)
+    & $add 'HD streaming' ($down -ge 8 -and $loss -lt 2) ($down -ge 5) ('{0:N0} Mbps down (HD needs about 5-8)' -f $down)
+    & $add 'Browsing' ($down -ge 10 -and $idle -lt 100) ($down -ge 3 -and $idle -lt 250) ('{0:N0} Mbps, {1:N0} ms ping' -f $down, $idle)
+    & $add 'Uploads / backup' ($up -ge 20) ($up -ge 5) ('{0:N0} Mbps up' -f $up)
+    , $out.ToArray()
+}
+
 # One ICMP echo. Returns the round trip in ms, or -1 when there was no reply.
 function Send-NtPing {
     [CmdletBinding()]
@@ -610,15 +653,29 @@ function Invoke-NtSpeedSuite {
         $result.Up = $u
         if ($Sync.Cancel) { $Sync.Stage = 'cancelled'; $Sync.Message = 'Cancelled'; return $false }
 
-        # bufferbloat: how much latency rises while the line is full
+        # bufferbloat: how much latency rises while the line is full (download and upload separately;
+        # the overall grade is the worse of the two)
         $idleAvg = [double]$result.Idle.Avg
-        $worst = 0.0
-        foreach ($p in @($d, $u)) {
-            if ($p.Loaded.Received -gt 0 -and [double]$p.Loaded.Avg -gt $worst) { $worst = [double]$p.Loaded.Avg }
-        }
-        if ($worst -gt 0 -and $result.Idle.Received -gt 0) {
-            $inc = [Math]::Max(0.0, $worst - $idleAvg)
-            $result.Bloat = @{ IncreaseMs = [Math]::Round($inc, 1); LoadedMs = [Math]::Round($worst, 1); Grade = (Get-NtBloatGrade $inc) }
+        if ($result.Idle.Received -gt 0) {
+            $bl = @{ IdleMs = [Math]::Round($idleAvg, 1); DownMs = -1.0; UpMs = -1.0; DownInc = -1.0; UpInc = -1.0; DownGrade = ''; UpGrade = ''
+                     IncreaseMs = 0.0; LoadedMs = 0.0; Grade = '' }
+            if ($d.Loaded.Received -gt 0) {
+                $bl.DownMs = [Math]::Round([double]$d.Loaded.Avg, 1)
+                $bl.DownInc = [Math]::Round([Math]::Max(0.0, [double]$d.Loaded.Avg - $idleAvg), 1)
+                $bl.DownGrade = Get-NtBloatGrade $bl.DownInc
+            }
+            if ($u.Loaded.Received -gt 0) {
+                $bl.UpMs = [Math]::Round([double]$u.Loaded.Avg, 1)
+                $bl.UpInc = [Math]::Round([Math]::Max(0.0, [double]$u.Loaded.Avg - $idleAvg), 1)
+                $bl.UpGrade = Get-NtBloatGrade $bl.UpInc
+            }
+            $inc = [Math]::Max([double]$bl.DownInc, [double]$bl.UpInc)
+            if ($inc -ge 0) {
+                $bl.IncreaseMs = $inc
+                $bl.LoadedMs = [Math]::Max([double]$bl.DownMs, [double]$bl.UpMs)
+                $bl.Grade = Get-NtBloatGrade $inc
+                $result.Bloat = $bl
+            }
         }
 
         # 4. packet loss and jitter: internet host and (when known) the gateway, side by side
@@ -645,5 +702,5 @@ function Invoke-NtSpeedSuite {
 }
 
 Export-ModuleMember -Function Initialize-NtSpeedEngine, Get-NtSpeedServers, Get-NtWorkingServers, New-NtSpeedSync,
-    Get-NtLatencyStats, Get-NtBloatGrade, Send-NtPing, Invoke-NtPingSeries, Invoke-NtTransferPhase,
+    Get-NtLatencyStats, Get-NtBloatGrade, Get-NtQualityVerdicts, Send-NtPing, Invoke-NtPingSeries, Invoke-NtTransferPhase,
     Invoke-NtTransferWithFallback, Invoke-NtSpeedSuite

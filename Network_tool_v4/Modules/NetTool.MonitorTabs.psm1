@@ -530,6 +530,168 @@ function Invoke-NtDrawPath {
 
 # ============================================================================ Wi-Fi tab drawing
 
+# ---------------------------------------------------------------------------- Wi-Fi channel planner
+
+# Which of the nearby networks are "yours": same SSID as now, or the same name with an extender
+# suffix (_EXT, -EXT, _5G, -2.4 ...), or a known access point for your SSID.
+function Get-NtOwnNetworks {
+    param($State, $Nets, $Sum)
+    $own = @()
+    if ([string]$Sum.SSID -eq '') { return $own }
+    $base = ([string]$Sum.SSID) -replace '(?i)[ _\-.]*(ext|extender|rpt|repeater|5g|5ghz|2\.4g?|2g|24g?|plus|mesh)$', ''
+    $base = $base -replace '^(?i)(5\.0|2\.4)[ _\-.]*', ''
+    foreach ($n in @($Nets)) {
+        $sid = [string]$n.SSID
+        $nb = ($sid -replace '(?i)[ _\-.]*(ext|extender|rpt|repeater|5g|5ghz|2\.4g?|2g|24g?|plus|mesh)$', '') -replace '^(?i)(5\.0|2\.4)[ _\-.]*', ''
+        if ($sid -eq [string]$Sum.SSID -or ($base.Length -ge 3 -and $nb -eq $base)) { $own += $n }
+    }
+    $own
+}
+
+function Invoke-NtDrawChannelBars {
+    param([System.Drawing.Graphics]$G, [int[]]$Channels, [hashtable]$Load, [int[]]$Mine, [int[]]$Best, [int]$X, [int]$Y, [int]$W)
+    $maxL = 0.5
+    foreach ($c in $Channels) { if ([double]$Load[$c] -gt $maxL) { $maxL = [double]$Load[$c] } }
+    $n = $Channels.Count
+    $bw = [int][Math]::Max(10, [Math]::Min(44, ($W - 20) / $n - 4))
+    $baseY = $Y + 64
+    for ($i = 0; $i -lt $n; $i++) {
+        $c = $Channels[$i]
+        $hgt = [int](58 * [double]$Load[$c] / $maxL)
+        $col = 'Line'
+        if ($Best -contains $c) { $col = 'Ok' }
+        if ($Mine -contains $c) { $col = 'Pc' }
+        $bx = $X + $i * ($bw + 4)
+        $G.FillRectangle((Get-NtMBrush $col), $bx, $baseY - $hgt, $bw, [Math]::Max(1, $hgt))
+        Invoke-NtText $G ([string]$c) $bx ($baseY + 2) 'Sub' 'S'
+    }
+    $baseY + 20
+}
+
+# Crowding per channel on both bands, where your router / extender sit, and which channels to use.
+function Invoke-NtDrawChannelPlanner {
+    param([System.Drawing.Graphics]$G, $State, $Nets, $Sum, [int]$Top, [int]$W)
+    $y = Invoke-NtSection $G 'CHANNEL PLANNER  (cyan = your network, green = recommended)' $Top $W
+    $netList = @($Nets)
+    if ($netList.Count -eq 0) {
+        Invoke-NtText $G 'Press "Scan networks" (or keep this tab open for a minute) to see how crowded each channel is.' 12 $y 'Sub'
+        return ($y + 28)
+    }
+    $own = @(Get-NtOwnNetworks -State $State -Nets $netList -Sum $Sum)
+    $ownB = @{}
+    foreach ($o in $own) { $ownB[[string]$o.BSSID] = $true }
+    $others = @($netList | Where-Object { -not $ownB.ContainsKey([string]$_.BSSID) })
+
+    # --- 2.4 GHz: a 20 MHz network spills over +-2 channels; only 1/6/11 do not overlap
+    $l24 = @{}
+    foreach ($c in 1..13) { $l24[$c] = 0.0 }
+    foreach ($n in $others) {
+        $c = [int]$n.Channel
+        if ($c -lt 1 -or $c -gt 14) { continue }
+        foreach ($k in ($c - 2)..($c + 2)) { if ($l24.ContainsKey($k)) { $l24[$k] += [double]$n.Signal / 100.0 } }
+    }
+    $mine24 = @($own | Where-Object { [int]$_.Channel -ge 1 -and [int]$_.Channel -le 14 } | ForEach-Object { [int]$_.Channel })
+    $best24 = 1
+    foreach ($c in 1, 6, 11) { if ($l24[$c] -lt $l24[$best24]) { $best24 = $c } }
+    Invoke-NtText $G '2.4 GHz' 12 $y 'Text' 'B'
+    $y = Invoke-NtDrawChannelBars -G $G -Channels @(1..13) -Load $l24 -Mine $mine24 -Best @($best24) -X 80 -Y $y -W ([Math]::Min(700, $W - 100))
+
+    # --- 5 GHz: count 80 MHz blocks (most routers use 80 MHz there)
+    $ch5 = @(36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165)
+    $l5 = @{}
+    foreach ($c in $ch5) { $l5[$c] = 0.0 }
+    $blockOf = { param([int]$c) if ($c -ge 149) { return 149 + 16 * [int][Math]::Floor(($c - 149) / 16) }; 36 + 16 * [int][Math]::Floor(($c - 36) / 16) }
+    foreach ($n in $others) {
+        $c = [int]$n.Channel
+        if ($c -le 14) { continue }
+        $b0 = & $blockOf $c
+        foreach ($k in $b0, ($b0 + 4), ($b0 + 8), ($b0 + 12)) { if ($l5.ContainsKey($k)) { $l5[$k] += [double]$n.Signal / 100.0 } }
+    }
+    $mine5 = @($own | Where-Object { [int]$_.Channel -gt 14 } | ForEach-Object { [int]$_.Channel })
+    $blocks = @(@{ Start = 36; Name = '36-48'; Dfs = $false }, @{ Start = 52; Name = '52-64 (DFS)'; Dfs = $true }, @{ Start = 100; Name = '100-112 (DFS)'; Dfs = $true }, @{ Start = 116; Name = '116-128 (DFS)'; Dfs = $true }, @{ Start = 132; Name = '132-144 (DFS)'; Dfs = $true }, @{ Start = 149; Name = '149-161'; Dfs = $false })
+    $bestBlock = $null
+    foreach ($bl in $blocks) {
+        $load = [double]$l5[[int]$bl.Start]
+        if ($bl.Dfs) { $load += 0.3 }                                     # small penalty: radar checks can move you
+        if ($null -eq $bestBlock -or $load -lt $bestBlock.L) { $bestBlock = @{ B = $bl; L = $load } }
+    }
+    $best5 = @(); if ($null -ne $bestBlock) { $s0 = [int]$bestBlock.B.Start; $best5 = @($s0, ($s0 + 4), ($s0 + 8), ($s0 + 12)) }
+    Invoke-NtText $G '5 GHz' 12 $y 'Text' 'B'
+    $y = Invoke-NtDrawChannelBars -G $G -Channels $ch5 -Load $l5 -Mine $mine5 -Best $best5 -X 80 -Y $y -W ([Math]::Min(1100, $W - 100))
+
+    # --- advice
+    $tips = New-Object System.Collections.ArrayList
+    foreach ($o in $own) {
+        $c = [int]$o.Channel
+        $band = '5 GHz'; if ($c -le 14) { $band = '2.4 GHz' }
+        $crowd = 0
+        if ($c -le 14) { $crowd = @($others | Where-Object { [int]$_.Channel -ge 1 -and [int]$_.Channel -le 14 -and [Math]::Abs([int]$_.Channel - $c) -le 4 }).Count }
+        else { $b0 = & $blockOf $c; $crowd = @($others | Where-Object { [int]$_.Channel -gt 14 -and (& $blockOf ([int]$_.Channel)) -eq $b0 }).Count }
+        [void]$tips.Add(('"{0}" ({1}, {2}%) is on {3} channel {4}: {5} other network(s) overlap.' -f $o.SSID, $o.BSSID, $o.Signal, $band, $c, $crowd))
+    }
+    if ($mine24.Count -gt 0 -and -not ($mine24 -contains $best24)) { [void]$tips.Add(('2.4 GHz: switch to channel {0} (least crowded of 1/6/11). Never use 2-5 or 7-10: they overlap two of the main channels.' -f $best24)) }
+    elseif ($mine24.Count -gt 0) { [void]$tips.Add(('2.4 GHz: channel {0} is already the best choice.' -f $best24)) }
+    else { [void]$tips.Add(('2.4 GHz: best channel here is {0}.' -f $best24)) }
+    if ($null -ne $bestBlock) {
+        $in = @($mine5 | Where-Object { (& $blockOf $_) -eq [int]$bestBlock.B.Start }).Count -gt 0
+        if ($mine5.Count -gt 0 -and -not $in) { [void]$tips.Add(('5 GHz: move to channels {0} (least crowded 80 MHz block).' -f $bestBlock.B.Name)) }
+        elseif ($mine5.Count -gt 0) { [void]$tips.Add(('5 GHz: your block {0} is already the least crowded.' -f $bestBlock.B.Name)) }
+        else { [void]$tips.Add(('5 GHz: least crowded 80 MHz block here is {0}.' -f $bestBlock.B.Name)) }
+    }
+    $sameCh = @($own | Group-Object -Property Channel | Where-Object { $_.Count -gt 1 })
+    if ($sameCh.Count -gt 0 -and @($own | Select-Object -ExpandProperty SSID -Unique).Count -gt 1) {
+        [void]$tips.Add('Your router and extender share a channel: an extender on one radio halves the speed (it hears and repeats on the same channel). If it allows, link it on 5 GHz and serve devices on the other band, or use a cable/mesh backhaul.')
+    }
+    [void]$tips.Add('DFS channels (52-144) are often empty but the router must listen for radar first and may jump channel; 36-48 is the safe default in Europe.')
+    foreach ($t in $tips) { $y = Invoke-NtPara $G ('- ' + $t) 12 $y ($W - 24) 'Sub' 'S' }
+    $y + 8
+}
+
+# ---------------------------------------------------------------------------- access point comparison
+
+function Invoke-NtDrawApComparison {
+    param([System.Drawing.Graphics]$G, $State, [int]$Top, [int]$W)
+    $y = Invoke-NtSection $G 'ACCESS POINT COMPARISON  (router vs extender, from everyday use)' $Top $W
+    $list = Get-NtApComparison -State $State
+    $list = @($list)
+    if ($list.Count -eq 0) {
+        $y = Invoke-NtPara $G 'Nothing measured yet. The tool records signal, link rate, ping and loss for every access point you are connected to (and speed tests run there). Use the PC on the router''s Wi-Fi for a while, then on the extender''s, and the table shows which one is really better.' 12 $y ($W - 24) 'Sub'
+        return ($y + 8)
+    }
+    $fmt = { param($v, $f, $u) if ([double]$v -lt 0) { '-' } else { ([double]$v).ToString($f) + $u } }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($r in $list) {
+        $col = 'Text'
+        if ($r.Current) { $col = 'Pc' }
+        if ($r.GwLoss -ge 2) { $col = 'Gw' }
+        $sp = '-'
+        if ($r.Down -ge 0) { $sp = ('{0:N0} / {1:N0} ({2})' -f $r.Down, [Math]::Max(0, $r.Up), $r.Tests) }
+        $nm = $r.Ssid
+        if ($r.Current) { $nm = '> ' + $nm }
+        [void]$rows.Add(@{ Cells = @($nm, $r.Bssid, ('{0} ch{1}' -f $r.Band, $r.Channel), ('{0} min' -f $r.Minutes), (& $fmt $r.Signal 'N0' ' %'), (& $fmt $r.Rx 'N0' ''), (& $fmt $r.GwMs 'N1' ' ms'), (& $fmt $r.GwLoss 'N2' ' %'), (& $fmt $r.NetMs 'N0' ' ms'), (& $fmt $r.NetLoss 'N2' ' %'), $sp); Color = $col })
+    }
+    $y = Invoke-NtTable $G 12 $y @(@('Network', 150), @('BSSID', 140), @('Band', 100), @('Time', 70), @('Signal', 60), @('Link Mbit', 75), @('Router ms', 80), @('Router loss', 85), @('Inet ms', 70), @('Inet loss', 75), @('Speed down/up (tests)', 170)) $rows.ToArray() $W
+    # verdict: compare the two most used access points
+    $topTwo = @($list | Where-Object { $_.Minutes -ge 5 } | Sort-Object -Property Minutes -Descending | Select-Object -First 2)
+    if ($topTwo.Count -eq 2) {
+        $a = $topTwo[0]; $b = $topTwo[1]
+        $better = $a; $worse = $b
+        $score = { param($r) $s = 0.0; if ($r.GwLoss -ge 0) { $s += $r.GwLoss * 10 }; if ($r.GwMs -ge 0) { $s += $r.GwMs }; if ($r.Down -gt 0) { $s -= $r.Down / 20.0 }; $s }
+        if ((& $score $b) -lt (& $score $a)) { $better = $b; $worse = $a }
+        $parts = @()
+        if ($worse.GwLoss -ge 0 -and $better.GwLoss -ge 0) { $parts += ('{0:N2} vs {1:N2} % loss to the router' -f $worse.GwLoss, $better.GwLoss) }
+        if ($worse.GwMs -ge 0 -and $better.GwMs -ge 0) { $parts += ('{0:N1} vs {1:N1} ms router ping' -f $worse.GwMs, $better.GwMs) }
+        if ($worse.Down -gt 0 -and $better.Down -gt 0) { $parts += ('{0:N0} vs {1:N0} Mbps download' -f $worse.Down, $better.Down) }
+        $txt = ('Verdict: "{0}" ({1}) is better than "{2}" ({3}): {4}.' -f $better.Ssid, $better.Bssid, $worse.Ssid, $worse.Bssid, ($parts -join ', '))
+        if ($worse.GwLoss -ge 1 -and $better.GwLoss -lt 0.5) { $txt += ' The loss comes from the weaker link: move the extender closer to the router (where the PC still gets 50-70 % signal from the router) or connect it with a cable.' }
+        if ($better.Down -le 0 -or $worse.Down -le 0) { $txt += ' Run a speed test on each to compare speed too.' }
+        $y = Invoke-NtPara $G $txt 12 ($y + 4) ($W - 24) 'Text'
+    } else {
+        $y = Invoke-NtPara $G 'Use each access point for at least 5 minutes (and run a speed test on each) for a verdict.' 12 ($y + 4) ($W - 24) 'Sub' 'S'
+    }
+    $y + 8
+}
+
 function Invoke-NtDrawWifi {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [int]$Width)
@@ -596,35 +758,8 @@ function Invoke-NtDrawWifi {
     $y = Invoke-NtTable $g 12 $y @(@('SSID', 200), @('BSSID', 150), @('Signal', 70), @('Ch', 40), @('Band', 70), @('Radio', 90), @('Security', 150)) $rows.ToArray() $W
     $y += 12
 
-    $y = Invoke-NtSection $g 'CHANNEL CROWDING  2.4 GHz (overlap counted)' $y $W
-    $load = @{}
-    foreach ($ch in 1..13) { $load[$ch] = 0.0 }
-    foreach ($n in $nets) {
-        $c = [int]$n.Channel
-        if ($c -lt 1 -or $c -gt 14) { continue }
-        foreach ($k in ($c - 2)..($c + 2)) { if ($load.ContainsKey($k)) { $load[$k] += [double]$n.Signal / 100.0 } }
-    }
-    $maxL = 1.0
-    foreach ($v in $load.Values) { if ($v -gt $maxL) { $maxL = $v } }
-    $bw = [int][Math]::Min(48, ($W - 60) / 13)
-    $baseY = $y + 70
-    foreach ($ch in 1..13) {
-        $hgt = [int](60 * $load[$ch] / $maxL)
-        $col = 'Line'
-        if ($ch -eq $sum.Channel) { $col = 'Pc' }
-        $x = 20 + ($ch - 1) * ($bw + 4)
-        $g.FillRectangle((Get-NtMBrush $col), $x, $baseY - $hgt, $bw, [Math]::Max(1, $hgt))
-        Invoke-NtText $g ([string]$ch) ($x + 4) ($baseY + 2) 'Sub' 'S'
-    }
-    $bestCh = 1
-    foreach ($ch in 1, 6, 11) { if ($load[$ch] -lt $load[$bestCh]) { $bestCh = $ch } }
-    $y = $baseY + 20
-    if ($nets.Count -gt 0) {
-        $y = Invoke-NtPara $g ('Least crowded of the non-overlapping channels 1/6/11: channel {0}. Your connection is shown in cyan.' -f $bestCh) 12 $y ($W - 24) 'Sub' 'S'
-        $five = @($nets | Where-Object { [int]$_.Channel -gt 14 } | Group-Object -Property Channel | Sort-Object -Property Count -Descending | ForEach-Object { ('ch {0}: {1}' -f $_.Name, $_.Count) })
-        if ($five.Count -gt 0) { $y = Invoke-NtPara $g ('5 GHz networks per channel: ' + ($five -join ', ')) 12 $y ($W - 24) 'Sub' 'S' }
-    }
-    $y += 8
+    $y = Invoke-NtDrawChannelPlanner -G $g -State $State -Nets $nets -Sum $sum -Top $y -W $W
+    $y = Invoke-NtDrawApComparison -G $g -State $State -Top $y -W $W
 
     # adapters
     $y = Invoke-NtSection $g 'ADAPTERS  (errors and discards since the tool started)' $y $W
@@ -890,11 +1025,12 @@ function New-NtMonitorTabs {
     $bar = New-NtToolbar
     $btnScanW = New-NtButton 'Scan networks' 120
     $btnTrust = New-NtButton 'Trust current access points' 200
-    $bar.Controls.AddRange(@($btnScanW, $btnTrust))
+    $btnApReset = New-NtButton 'Reset AP comparison' 160
+    $bar.Controls.AddRange(@($btnScanW, $btnTrust, $btnApReset))
     $sc = New-NtScrollCanvas
     $page.Controls.Add($sc.Scroll)
     $page.Controls.Add($bar)
-    $ui.Wifi = @{ Page = $page; ScanNets = $btnScanW; Trust = $btnTrust; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
+    $ui.Wifi = @{ Page = $page; ScanNets = $btnScanW; Trust = $btnTrust; ApReset = $btnApReset; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
 
     $ui
 }

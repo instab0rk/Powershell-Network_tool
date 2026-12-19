@@ -52,7 +52,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' -and 
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -94,6 +94,7 @@ if ($PSBoundParameters.ContainsKey('SpeedTestHours')) { $overrides['SpeedTestHou
 if ([double]$State.Settings.SpeedTestHours -le 0) { $State.Settings.SpeedTestHours = 24 }
 if ([int]$State.Settings.ScanInterval -lt 10) { $State.Settings.ScanInterval = 30 }
 $State.ProbeHost = [string]$State.Settings.ProbeHost
+try { Initialize-NtPresence -State $State } catch { Write-NtLog -Level Warn -Message ('Device timeline: {0}' -f $_.Exception.Message) }
 $State.Hooks = @{}
 $State.Sched = @{ NextAutoSpeed = (Get-Date).AddHours([double]$State.Settings.SpeedTestHours); AppliedHours = [double]$State.Settings.SpeedTestHours }
 $libDir = $WebView2Dir
@@ -252,6 +253,7 @@ $pageWifi = $mon.Wifi.Page
 # ping graph and settings tabs
 $pagePing = New-NtPingGraphTab -State $State -Spec ([string]$State.Settings.PingTargets)
 $pageSettings = New-NtSettingsTab -State $State
+$pagePres = New-NtPresenceTab -State $State
 
 # tools tab: Wake-on-LAN, port scan, DNS, IP info, subnet calc, LAN speed, walk test, capture
 $pageTools = New-NtToolsTab -State $State
@@ -277,7 +279,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pageHealth, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
 
 $form.Controls.AddRange(@($tabs, $status))              # Fill control first; the header is added after theming
 
@@ -298,7 +300,7 @@ Set-NtThemeControl -Control $form
 Set-NtThemeControl -Control $top
 $form.BackColor = $cBack
 # input fields need to stand out from the toolbar: dark-green fill, bright text
-$inputBack = [System.Drawing.ColorTranslator]::FromHtml('#0b3d1a')
+$inputBack = (Get-NtPalette)['Input']
 $mon.Path.Target.BackColor = $inputBack
 $mon.Path.Target.ForeColor = $cText
 $mon.Path.Target.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard
@@ -709,6 +711,22 @@ $miCloseTray.CheckOnClick = $true
 $miCloseTray.Checked = [bool]$State.Settings.CloseToTray
 [void]$trayMenu.Items.Add($miCloseTray)
 $miCloseTray.Add_CheckedChanged({ try { $State.Settings.CloseToTray = [bool]$miCloseTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
+$miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('Colour theme')
+foreach ($tn in (Get-NtThemeNames)) {
+    $mi = New-Object System.Windows.Forms.ToolStripMenuItem($tn)
+    $mi.Tag = $tn
+    $mi.Checked = ($tn -eq (Get-NtThemeName))
+    $mi.Add_Click({
+        param($sender, $e)
+        try {
+            $State.Settings['Theme'] = [string]$sender.Tag
+            & $State.Hooks.SaveSettings
+            & $State.Hooks.ApplySettings
+        } catch { Write-GuiError 'Theme' $_ }
+    })
+    [void]$miTheme.DropDownItems.Add($mi)
+}
+[void]$trayMenu.Items.Add($miTheme)
 [void]$trayMenu.Items.Add('-')
 $miExit = $trayMenu.Items.Add('Exit')
 $notify.ContextMenuStrip = $trayMenu
@@ -757,6 +775,24 @@ $State.Hooks.ApplySettings = {
     $State.PGUi.Box.Text = [string]$set.PingTargets
     Set-NtPingTargets -State $State -Spec ([string]$set.PingTargets)
     Write-NtLog 'Settings applied'
+    # a new colour theme needs a fresh start (every module caches its colours)
+    $want = ([string]$set.Theme).ToLower()
+    if ($want -ne '' -and $want -ne (Get-NtThemeName)) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(('Restart the network tool now to switch to the {0} theme?' -f $want), 'Colour theme', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { & $State.Hooks.Restart }
+    }
+}
+$State.Hooks.Restart = {
+    try {
+        $scriptPath = $PSCommandPath
+        if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
+        try { Save-NtPresence -State $State } catch { }
+        try { Save-NtApStats -State $State } catch { }
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
+        $script:ReallyExit = $true
+        $miCloseTray.Checked = $false
+        $form.Close()
+    } catch { Write-GuiError 'Restart' $_ }
 }
 $State.Hooks.TestRemote = {
     param([string]$Which)
@@ -853,6 +889,13 @@ $mon.Health.Notify.Add_CheckedChanged({
         }
     } catch { }
 })
+$mon.Wifi.ApReset.Add_Click({
+    try {
+        $ans = [System.Windows.Forms.MessageBox]::Show('Forget the measured access point statistics and start over?', 'Network tool', [System.Windows.Forms.MessageBoxButtons]::YesNo)
+        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { Reset-NtApStats -State $State; $mon.Wifi.Canvas.Invalidate() }
+    } catch { Write-GuiError 'Reset AP stats' $_ }
+})
+
 $mon.Wifi.Trust.Add_Click({
     try {
         $n = Set-NtTrustCurrentAps -State $State
@@ -1045,6 +1088,7 @@ function Get-ExportTarget {
     if ($sel -eq $pagePath)  { return 'Path' }
     if ($sel -eq $pageWifi)  { return 'Wifi' }
     if ($sel -eq $pagePing)  { return 'Ping graph' }
+    if ($sel -eq $pagePres)  { return 'Device timeline' }
     ''
 }
 
@@ -1094,6 +1138,7 @@ $btnExport.Add_Click({
             'Path'        { $dlg.FileName = 'network-path_' + $stamp + '.png' }
             'Wifi'        { $dlg.FileName = 'wifi_' + $stamp + '.png' }
             'Ping graph'  { $dlg.FileName = 'ping-graph_' + $stamp + '.png' }
+            'Device timeline' { $dlg.FileName = 'device-timeline_' + $stamp + '.png' }
         }
         if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
         $bmp = $null
@@ -1103,6 +1148,7 @@ $btnExport.Add_Click({
             'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, $mon.Health.Canvas.Width)) }
             'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, $mon.Path.Canvas.Width)) }
             'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, $State.PGUi.Canvas.Width)) }
+            'Device timeline' { $bmp = New-NtPresenceBitmap -State $State -Width ([Math]::Max(1000, $State.PresUi.Canvas.Width)) }
             'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, $mon.Wifi.Canvas.Width)) }
             'Speed test'  {
                 $sc = $State.Speed.Canvas
@@ -1257,6 +1303,7 @@ $timer.Add_Tick({
     } catch { Write-GuiError ('Timer ({0})' -f 'monitoring') $_ }
     try {
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
+        if (Update-NtPresence -State $State) { if ($tabs.SelectedTab -eq $pagePres) { $State.PresUi.Canvas.Invalidate() } }
         Update-NtOutages -State $State
         Update-NtNicStats -State $State
         if ($null -ne $script:HealthJob) {
@@ -1323,6 +1370,7 @@ $timer.Add_Tick({
         if ($script:SpeedWasRunning -and -not $speedRunning) {
             if ([string]$State.Speed.Sync.Stage -eq 'done') {
                 Add-NtSpeedHistory -State $State -Result $State.Speed.Sync.Result -Trigger $script:SpeedTrigger
+                try { Add-NtApSpeed -State $State -Result $State.Speed.Sync.Result } catch { }
             }
             $script:SpeedTrigger = 'Manual'
         }
@@ -1390,6 +1438,8 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:ChecksJob
         try { Stop-NtAllToolJobs } catch { }
         try { Stop-NtPingGraph -State $State } catch { }
+        try { Save-NtPresence -State $State } catch { }
+        try { Save-NtApStats -State $State } catch { }
         try { Stop-NtPath -State $State } catch { }
         try { Save-NtInventory -State $State } catch { }
         try { $notify.Visible = $false; $notify.Dispose() } catch { }

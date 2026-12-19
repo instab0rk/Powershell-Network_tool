@@ -40,6 +40,7 @@ function Get-NtDefaultSettings {
         RemoteMinLevel   = 'warn'
         DailySummary     = $true
         DailySummaryTime = '08:00'
+        Theme            = 'green'
     }
 }
 
@@ -103,6 +104,7 @@ $script:Spec = @(
     @{ Key = 'SubscribedUp'; Label = 'Subscribed upload speed (Mbit/s, 0 = unknown)'; Type = 'num'; Min = 0; Max = 100000 },
     @{ Key = 'PingTargets'; Label = 'Ping graph targets (comma separated; "router" = your router)'; Type = 'text'; Width = 420 },
     @{ Section = 'WINDOW' },
+    @{ Key = 'Theme'; Label = 'Colour theme (CRT phosphor; the tool restarts to apply it)'; Type = 'choice'; Items = @('green', 'amber', 'blue', 'white') },
     @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },
     @{ Key = 'StartWithWindows'; Label = 'Start with Windows (minimized to the tray)'; Type = 'bool' },
@@ -328,7 +330,7 @@ function Invoke-NtSettingsAction {
 function Set-NtSettingsInputStyle {
     [CmdletBinding()]
     param()
-    $fill = [System.Drawing.ColorTranslator]::FromHtml('#0b3d1a')
+    $fill = Get-NtColor 'Input'
     foreach ($c in $script:SetInputs) {
         try {
             $c.BackColor = $fill

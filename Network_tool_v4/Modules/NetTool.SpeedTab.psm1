@@ -148,6 +148,166 @@ function Get-SpJitterColor {
     'Bad'
 }
 
+# Box with a heading; returns the inner content top.
+function Invoke-NtSpBox {
+    param([System.Drawing.Graphics]$G, [System.Drawing.Rectangle]$Rect, [string]$Title)
+    $nodeBrush = New-Object System.Drawing.SolidBrush((Get-NtColor 'Node'))
+    $textBrush = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
+    $pen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+    try {
+        $G.FillRectangle($nodeBrush, $Rect)
+        $G.DrawRectangle($pen, $Rect)
+        $G.DrawString($Title, $script:Fonts['Head'], $textBrush, [single]($Rect.X + 10), [single]($Rect.Y + 6))
+    } finally { $nodeBrush.Dispose(); $textBrush.Dispose(); $pen.Dispose() }
+    $Rect.Y + 28
+}
+
+function Invoke-NtSpText {
+    param([System.Drawing.Graphics]$G, [string]$Text, [string]$ColorName, [int]$X, [int]$Y, [int]$W, [bool]$Bold = $false)
+    $br = New-Object System.Drawing.SolidBrush((Get-NtColor $ColorName))
+    $font = $script:Fonts['Sub']
+    if ($Bold) { $font = $script:Fonts['Head'] }
+    try { $G.DrawString($Text, $font, $br, [System.Drawing.RectangleF]::new([single]$X, [single]$Y, [single]$W, [single]18), $script:SpSf) } finally { $br.Dispose() }
+}
+
+function Get-SpGradeColor {
+    param([string]$Grade)
+    switch -Regex ($Grade) { '^A' { return 'Ok' } '^B' { return 'Ok' } '^C' { return 'Gw' } '^[DF]' { return 'Bad' } }
+    'Sub'
+}
+
+# Plan (subscription) check: this test and the saved history (last 30 days).
+function Get-NtPlanCheck {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    $r = @{ Known = $false; Lines = @() }
+    $set = $State.Settings
+    $pd = 0.0; $pu = 0.0
+    if ($null -ne $set) {
+        try { $pd = [double]$set['SubscribedDown'] } catch { }
+        try { $pu = [double]$set['SubscribedUp'] } catch { }
+    }
+    if ($pd -le 0 -and $pu -le 0) { $r.Lines = @(@('Set your plan speed under Settings ->', 'Sub'), @('"Subscribed download / upload speed"', 'Sub'), @('to compare every test with it.', 'Sub')); return $r }
+    $r.Known = $true
+    $lines = @()
+    $lines += ,@(('Plan: {0:N0} / {1:N0} Mbps' -f $pd, $pu), 'Text')
+    $dm = Get-SpValue $Result @('Down', 'Mbps')
+    $um = Get-SpValue $Result @('Up', 'Mbps')
+    if ($null -ne $dm -and $pd -gt 0) {
+        $pct = 100.0 * [double]$dm / $pd
+        $col = 'Ok'; if ($pct -lt 80) { $col = 'Gw' }; if ($pct -lt 50) { $col = 'Bad' }
+        $lines += ,@(('This test down: {0:N0} % of plan' -f $pct), $col)
+    }
+    if ($null -ne $um -and $pu -gt 0) {
+        $pct = 100.0 * [double]$um / $pu
+        $col = 'Ok'; if ($pct -lt 80) { $col = 'Gw' }; if ($pct -lt 50) { $col = 'Bad' }
+        $lines += ,@(('This test up:   {0:N0} % of plan' -f $pct), $col)
+    }
+    # history: share of tests that reached 80 % of the plan
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $since = (Get-Date).AddDays(-30)
+    $n = 0; $okD = 0; $okU = 0; $sumD = 0.0
+    foreach ($h in @($State.Mon.SpeedHist)) {
+        if ($null -eq $h) { continue }
+        $t = [DateTime]::MinValue
+        if (-not [DateTime]::TryParseExact([string]$h.Time, 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
+        if ($t -lt $since) { continue }
+        $d = 0.0; $u = 0.0
+        [void][double]::TryParse([string]$h.DownMbps, [Globalization.NumberStyles]::Float, $inv, [ref]$d)
+        [void][double]::TryParse([string]$h.UpMbps, [Globalization.NumberStyles]::Float, $inv, [ref]$u)
+        if ($d -le 0) { continue }
+        $n++
+        $sumD += $d
+        if ($pd -gt 0 -and $d -ge 0.8 * $pd) { $okD++ }
+        if ($pu -gt 0 -and $u -ge 0.8 * $pu) { $okU++ }
+    }
+    if ($n -gt 0) {
+        $pctD = 100.0 * $okD / $n
+        $col = 'Ok'; if ($pctD -lt 80) { $col = 'Gw' }; if ($pctD -lt 50) { $col = 'Bad' }
+        $lines += ,@(('30 days: {0} tests, avg {1:N0} Mbps down' -f $n, ($sumD / $n)), 'Text')
+        $txt = ('{0} of {1} reached 80 % of plan (down)' -f $okD, $n)
+        if ($pu -gt 0) { $txt += (', {0} (up)' -f $okU) }
+        $lines += ,@($txt, $col)
+    } else {
+        $lines += ,@('No saved tests in the last 30 days yet.', 'Sub')
+    }
+    $r.Lines = $lines
+    $r
+}
+
+# Quality verdicts, bufferbloat bars and plan check, in one row of three boxes.
+function Invoke-NtDrawSpeedExtras {
+    param([System.Drawing.Graphics]$G, $State, $Res, [System.Drawing.Rectangle]$Rect)
+    $gap = 12
+    $w3 = [int](($Rect.Width - 2 * $gap) / 3)
+    $r1 = [System.Drawing.Rectangle]::new($Rect.X, $Rect.Y, $w3, $Rect.Height)
+    $r2 = [System.Drawing.Rectangle]::new($Rect.X + $w3 + $gap, $Rect.Y, $w3, $Rect.Height)
+    $r3 = [System.Drawing.Rectangle]::new($Rect.X + 2 * ($w3 + $gap), $Rect.Y, $w3, $Rect.Height)
+
+    # 1. good enough for...
+    $y = Invoke-NtSpBox $G $r1 'GOOD ENOUGH FOR...'
+    $qv = Get-NtQualityVerdicts $Res
+    if (@($qv).Count -eq 0) {
+        Invoke-NtSpText $G 'Run a test to see what the line is good for.' 'Sub' ($r1.X + 10) $y ($r1.Width - 20)
+    } else {
+        foreach ($q in @($qv)) {
+            if ($y -gt $r1.Bottom - 18) { break }
+            $col = 'Ok'; if ($q.Level -eq 'fair') { $col = 'Gw' } elseif ($q.Level -eq 'poor') { $col = 'Bad' }
+            Invoke-NtSpText $G ([string]$q.Use) 'Text' ($r1.X + 10) $y 130
+            Invoke-NtSpText $G (([string]$q.Level).ToUpper()) $col ($r1.X + 140) $y 50 $true
+            Invoke-NtSpText $G ([string]$q.Why) 'Sub' ($r1.X + 192) $y ($r1.Width - 200)
+            $y += 18
+        }
+    }
+
+    # 2. bufferbloat
+    $y = Invoke-NtSpBox $G $r2 'BUFFERBLOAT (latency when the line is full)'
+    $bl = Get-SpValue $Res @('Bloat')
+    if ($null -eq $bl) {
+        Invoke-NtSpText $G 'Measured during the download and upload phases.' 'Sub' ($r2.X + 10) $y ($r2.Width - 20)
+        Invoke-NtSpText $G 'A/A+ = calls and games stay smooth while someone downloads.' 'Sub' ($r2.X + 10) ($y + 18) ($r2.Width - 20)
+    } else {
+        $grade = [string]$bl.Grade
+        $gb = New-Object System.Drawing.SolidBrush((Get-NtColor (Get-SpGradeColor $grade)))
+        try { $G.DrawString($grade, $script:Fonts['Big'], $gb, [single]($r2.Right - 62), [single]($r2.Y + 30)) } finally { $gb.Dispose() }
+        $idle = [double](Get-NtProp $bl 'IdleMs' 0)
+        $rows = @(@('Idle', $idle, ''), @('Download', [double](Get-NtProp $bl 'DownMs' -1), [string](Get-NtProp $bl 'DownGrade' '')), @('Upload', [double](Get-NtProp $bl 'UpMs' -1), [string](Get-NtProp $bl 'UpGrade' '')))
+        $mx = 1.0
+        foreach ($rw in $rows) { if ([double]$rw[1] -gt $mx) { $mx = [double]$rw[1] } }
+        $barW = $r2.Width - 200
+        foreach ($rw in $rows) {
+            if ($y -gt $r2.Bottom - 18) { break }
+            $ms = [double]$rw[1]
+            Invoke-NtSpText $G ([string]$rw[0]) 'Text' ($r2.X + 10) $y 70
+            if ($ms -ge 0) {
+                $col = 'Ok'
+                if ([string]$rw[2] -ne '') { $col = Get-SpGradeColor ([string]$rw[2]) }
+                $bw = [int][Math]::Max(2, $barW * $ms / $mx)
+                $bb = New-Object System.Drawing.SolidBrush((Get-NtColor $col))
+                try { $G.FillRectangle($bb, ($r2.X + 82), ($y + 4), $bw, 9) } finally { $bb.Dispose() }
+                $lab = ('{0:N0} ms' -f $ms)
+                if ([string]$rw[2] -ne '') { $lab += ('  +{0:N0}  {1}' -f ($ms - $idle), $rw[2]) }
+                Invoke-NtSpText $G $lab 'Sub' ($r2.X + 88 + $bw) $y 120
+            } else {
+                Invoke-NtSpText $G 'not measured' 'Sub' ($r2.X + 82) $y 120
+            }
+            $y += 20
+        }
+        $tip = 'Fix for C or worse: enable SQM / Smart Queue (QoS) on the router.'
+        if ($grade -match '^A') { $tip = 'Latency stays low under load. Nothing to fix.' }
+        if ($y -le $r2.Bottom - 18) { Invoke-NtSpText $G $tip 'Sub' ($r2.X + 10) $y ($r2.Width - 20) }
+    }
+
+    # 3. plan
+    $y = Invoke-NtSpBox $G $r3 'YOUR PLAN'
+    $pc = Get-NtPlanCheck -State $State -Result $Res
+    foreach ($l in @($pc.Lines)) {
+        if ($y -gt $r3.Bottom - 18) { break }
+        Invoke-NtSpText $G ([string]$l[0]) ([string]$l[1]) ($r3.X + 10) $y ($r3.Width - 20)
+        $y += 18
+    }
+}
+
 function Invoke-NtDrawSpeedTab {
     [CmdletBinding()]
     param(
@@ -251,8 +411,13 @@ function Invoke-NtDrawSpeedTab {
         elseif ($stage -eq 'idle') { $g.DrawString('Press "Start test": speed first, then packet loss and jitter.', $script:Fonts['Sub'], $subBrush, [single]$margin, [single]$y) }
     } finally { $subBrush.Dispose(); $textBrush.Dispose() }
 
+    # quality / bufferbloat / plan
+    $ey = $y + 26
+    $eh = 150
+    Invoke-NtDrawSpeedExtras $g $State $res ([System.Drawing.Rectangle]::new($margin, $ey, ($Width - 2 * $margin), $eh))
+
     # live graphs
-    $gy = $y + 28
+    $gy = $ey + $eh + $gap
     $gh = $Height - $gy - $margin
     if ($gh -ge 90) {
         $half = [int](($Width - 2 * $margin - $gap) / 2)
@@ -288,7 +453,17 @@ function ConvertTo-NtSpeedText {
         }
     }
     $b = Get-SpValue $Result @('Bloat')
-    if ($null -ne $b) { [void]$L.Add(('Bufferbloat: grade {0} (+{1} ms under load)' -f $b.Grade, (Format-SpNum $b.IncreaseMs 'N0'))) }
+    if ($null -ne $b) {
+        [void]$L.Add(('Bufferbloat: grade {0} (+{1} ms under load)' -f $b.Grade, (Format-SpNum $b.IncreaseMs 'N0')))
+        if ($null -ne (Get-NtProp $b 'DownGrade' $null)) {
+            [void]$L.Add(('  download: {0} ({1} ms loaded)   upload: {2} ({3} ms loaded)' -f (Get-NtProp $b 'DownGrade' '-'), (Format-SpNum (Get-NtProp $b 'DownMs' $null) 'N0'), (Get-NtProp $b 'UpGrade' '-'), (Format-SpNum (Get-NtProp $b 'UpMs' $null) 'N0')))
+        }
+    }
+    $qv = Get-NtQualityVerdicts $Result
+    if (@($qv).Count -gt 0) {
+        [void]$L.Add('Good enough for:')
+        foreach ($q in @($qv)) { [void]$L.Add(('  {0,-17} {1,-5} {2}' -f $q.Use, ([string]$q.Level).ToUpper(), $q.Why)) }
+    }
     ($L.ToArray() -join "`r`n")
 }
 

@@ -1060,6 +1060,159 @@ function Get-NtLinkStatus {
     , $out.ToArray()
 }
 
+
+# ============================================================================ access point comparison
+# Per access point (SSID + BSSID) the tool keeps what it measured while connected to it: signal,
+# link rate, router / internet ping and loss, and speed tests. Saved in Data\ap-stats.json.
+# This answers "is the extender worse than the router?" from real use instead of one test.
+
+function Import-NtApStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $m.ApStats = @{}
+    $m.ApLast = $null
+    $m.ApSave = Get-Date
+    try {
+        $f = Get-NtDataFile -State $State -Name 'ap-stats.json'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $o = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+            foreach ($e in @($o | ForEach-Object { $_ })) {
+                if ($null -eq $e -or [string]$e.Key -eq '') { continue }
+                $h = @{}
+                foreach ($p in $e.PSObject.Properties) { $h[$p.Name] = $p.Value }
+                $h.Downs = @($e.Downs | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+                $h.Ups = @($e.Ups | Where-Object { $null -ne $_ } | ForEach-Object { [double]$_ })
+                $m.ApStats[[string]$e.Key] = $h
+            }
+        }
+    } catch { Write-NtLog -Level Warn -Message ('ap-stats.json: {0}' -f $_.Exception.Message) }
+}
+
+function Save-NtApStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    if ($null -eq $m.ApStats) { return }
+    try {
+        $f = Get-NtDataFile -State $State -Name 'ap-stats.json'
+        if ($f) {
+            $arr = @($m.ApStats.Values | ForEach-Object { [pscustomobject]$_ })
+            $json = ConvertTo-Json -InputObject $arr -Depth 4
+            [System.IO.File]::WriteAllText($f, $json)
+        }
+    } catch { Write-NtLog -Level Warn -Message ('Could not save ap-stats.json: {0}' -f $_.Exception.Message) }
+    $m.ApSave = Get-Date
+}
+
+function Get-NtApEntry {
+    param($State, [string]$Ssid, [string]$Bssid)
+    $m = $State.Mon
+    if ($null -eq $m.ApStats) { $m.ApStats = @{} }
+    $key = ('{0}|{1}' -f $Ssid, $Bssid.ToLower())
+    if (-not $m.ApStats.ContainsKey($key)) {
+        $m.ApStats[$key] = @{ Key = $key; Ssid = $Ssid; Bssid = $Bssid.ToLower(); Band = ''; Channel = 0; Samples = 0; Seconds = 0
+            SigSum = 0.0; RxSum = 0.0; GwOk = 0; GwLost = 0; GwSum = 0.0; NetOk = 0; NetLost = 0; NetSum = 0.0
+            First = (Get-Date).ToString('yyyy-MM-dd HH:mm'); Last = ''; Downs = @(); Ups = @() }
+    }
+    $m.ApStats[$key]
+}
+
+# Called after each Wi-Fi sample (about every 5 s).
+function Update-NtApStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    if ($null -eq $m.ApStats) { $m.ApStats = @{} }
+    $sum = Get-NtWifiSummary $m.Wifi.Info
+    if (-not $m.Wifi.Present -or $sum.SSID -eq '' -or $sum.BSSID -eq '') { $m.ApLast = $null; return }
+    $now = Get-Date
+    $cnt = @{ Gw = $null; Net = $null }
+    foreach ($k in 'Gw', 'Net') {
+        $ip = [string]$State.ProbeHost
+        if ($k -eq 'Gw') { $ip = [string]$State.GwIP }
+        if ($ip -ne '' -and $State.Stats.ContainsKey($ip)) {
+            $r = $State.Stats[$ip]
+            $cnt[$k] = @{ Ip = $ip; Ok = [int]$r.Ok; Lost = [int]$r.Lost; Sum = [double]$r.Sum }
+        }
+    }
+    $e = Get-NtApEntry -State $State -Ssid $sum.SSID -Bssid $sum.BSSID
+    $prev = $m.ApLast
+    if ($null -ne $prev -and [string]$prev.Key -eq [string]$e.Key) {
+        $dt = ($now - [DateTime]$prev.T).TotalSeconds
+        if ($dt -gt 0 -and $dt -lt 60) { $e.Seconds = [int]$e.Seconds + [int]$dt }
+        foreach ($k in 'Gw', 'Net') {
+            $a = $prev[$k]; $b = $cnt[$k]
+            if ($null -eq $a -or $null -eq $b -or [string]$a.Ip -ne [string]$b.Ip) { continue }
+            $dOk = $b.Ok - $a.Ok; $dLost = $b.Lost - $a.Lost; $dSum = $b.Sum - $a.Sum
+            if ($dOk -lt 0 -or $dLost -lt 0 -or $dSum -lt 0) { continue }       # stats were reset (network change)
+            $e[$k + 'Ok'] = [int]$e[$k + 'Ok'] + $dOk
+            $e[$k + 'Lost'] = [int]$e[$k + 'Lost'] + $dLost
+            $e[$k + 'Sum'] = [double]$e[$k + 'Sum'] + $dSum
+        }
+    }
+    if ($sum.Signal -ge 0) {
+        $e.Samples = [int]$e.Samples + 1
+        $e.SigSum = [double]$e.SigSum + $sum.Signal
+        $e.RxSum = [double]$e.RxSum + [double]$sum.Rx
+    }
+    $e.Band = [string]$sum.Band
+    $e.Channel = [int]$sum.Channel
+    $e.Last = $now.ToString('yyyy-MM-dd HH:mm')
+    $m.ApLast = @{ Key = $e.Key; T = $now; Gw = $cnt.Gw; Net = $cnt.Net }
+    if (($now - [DateTime]$m.ApSave).TotalMinutes -ge 5) { Save-NtApStats -State $State }
+}
+
+# A finished speed test counts for the access point the PC is connected to.
+function Add-NtApSpeed {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    $sum = Get-NtWifiSummary $State.Mon.Wifi.Info
+    if ($sum.SSID -eq '' -or $sum.BSSID -eq '') { return }
+    $d = Get-NtResultValue $Result @('Down', 'Mbps')
+    $u = Get-NtResultValue $Result @('Up', 'Mbps')
+    if ($null -eq $d -or [double]$d -le 0) { return }
+    $e = Get-NtApEntry -State $State -Ssid $sum.SSID -Bssid $sum.BSSID
+    $e.Downs = @(@($e.Downs) + [Math]::Round([double]$d, 1) | Select-Object -Last 20)
+    if ($null -ne $u) { $e.Ups = @(@($e.Ups) + [Math]::Round([double]$u, 1) | Select-Object -Last 20) }
+    Save-NtApStats -State $State
+}
+
+# Rows for the Wi-Fi tab, best first. Each: @{ Ssid; Bssid; Band; Channel; Minutes; Signal; Rx; GwMs; GwLoss; NetMs; NetLoss; Down; Up; Tests; Current }
+function Get-NtApComparison {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $m.ApStats) { return , $out.ToArray() }
+    $cur = Get-NtWifiSummary $m.Wifi.Info
+    foreach ($e in @($m.ApStats.Values)) {
+        if ([int]$e.Samples -lt 3) { continue }
+        $r = [pscustomobject]@{
+            Ssid = [string]$e.Ssid; Bssid = [string]$e.Bssid; Band = [string]$e.Band; Channel = [int]$e.Channel
+            Minutes = [int]([int]$e.Seconds / 60); Signal = [double]$e.SigSum / [int]$e.Samples; Rx = [double]$e.RxSum / [int]$e.Samples
+            GwMs = -1.0; GwLoss = -1.0; NetMs = -1.0; NetLoss = -1.0; Down = -1.0; Up = -1.0; Tests = @($e.Downs).Count
+            Current = ($cur.BSSID -ne '' -and $cur.BSSID.ToLower() -eq [string]$e.Bssid)
+        }
+        if ([int]$e.GwOk -gt 0) { $r.GwMs = [double]$e.GwSum / [int]$e.GwOk }
+        if (([int]$e.GwOk + [int]$e.GwLost) -gt 0) { $r.GwLoss = 100.0 * [int]$e.GwLost / ([int]$e.GwOk + [int]$e.GwLost) }
+        if ([int]$e.NetOk -gt 0) { $r.NetMs = [double]$e.NetSum / [int]$e.NetOk }
+        if (([int]$e.NetOk + [int]$e.NetLost) -gt 0) { $r.NetLoss = 100.0 * [int]$e.NetLost / ([int]$e.NetOk + [int]$e.NetLost) }
+        if (@($e.Downs).Count -gt 0) { $r.Down = (@($e.Downs) | Measure-Object -Average).Average }
+        if (@($e.Ups).Count -gt 0) { $r.Up = (@($e.Ups) | Measure-Object -Average).Average }
+        [void]$out.Add($r)
+    }
+    , @($out.ToArray() | Sort-Object @{ Expression = { $_.GwLoss } }, @{ Expression = { -$_.Signal } })
+}
+
+function Reset-NtApStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $State.Mon.ApStats = @{}
+    $State.Mon.ApLast = $null
+    Save-NtApStats -State $State
+}
+
 # GUI thread, every 2 s: quick .NET view + what the worker found (disabled adapters, radio off).
 # Returns $true when the shown link state changed.
 function Update-NtLinks {
@@ -1223,6 +1376,7 @@ function Merge-NtWifiSample {
         $w.NetTime = Get-Date
     }
     try { Update-NtWifiSecurity -State $State } catch { Write-NtLog -Level Warn -Message ('Wi-Fi security: {0}' -f $_.Exception.Message) }
+    try { Update-NtApStats -State $State } catch { Write-NtLog -Level Warn -Message ('Access point stats: {0}' -f $_.Exception.Message) }
     $State.Mon.Ver = [int]$State.Mon.Ver + 1
 }
 
@@ -2015,11 +2169,12 @@ function Initialize-NtMonitor {
     Import-NtInventory -State $State
     Import-NtServices -State $State
     Import-NtSpeedHistory -State $State
+    Import-NtApStats -State $State
     Import-NtKnownAps -State $State
     Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

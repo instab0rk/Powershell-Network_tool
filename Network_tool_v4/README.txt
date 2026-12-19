@@ -321,3 +321,38 @@ LINK STATUS (topology)
   adapter disabled. With nothing connected a red "NO NETWORK CONNECTION" box
   explains why. Pulling or plugging a cable, and turning Wi-Fi off or on, also
   raise alerts. Checked every 5 s (Get-NetAdapter + netsh wlan radio state).
+
+SPEED TAB: QUALITY, BUFFERBLOAT, PLAN
+  "Good enough for..." turns the test into verdicts (video calls, gaming, 4K/HD
+  streaming, browsing, uploads) with the numbers behind each.
+  Bufferbloat: idle vs loaded latency for download and upload separately, each
+  graded A+..F (A = calls/games stay smooth while the line is busy; C or worse:
+  turn on SQM / Smart Queue / QoS in the router).
+  Your plan: set "Subscribed download / upload speed" in Settings; every test is
+  shown as % of plan, plus how many tests in 30 days reached 80 % of it.
+
+TOOLS: CONNECTIONS, OPEN PORTS, FIX-IT
+  Connections (this PC): every program's connections with server name, network
+    owner (ASN, via Team Cymru) and country. Per-program data rates are not shown
+    (Windows only exposes those with admin-level tracing).
+  Open ports (this PC): listening TCP/UDP ports per program, whether other devices
+    can reach them, and whether the firewall allows them in. Sensitive services
+    (RDP, SMB, VNC, WinRM, databases ...) open to the LAN are flagged.
+  Fix-it: quick diagnosis, flush DNS, renew IP, release + renew, restart adapter,
+    reset Winsock/TCP-IP. Disruptive actions ask first; some need admin.
+
+DEVICE TIMELINE (tab)
+  One bar per device: when it was on the network, per minute, last 24 h or 7 days.
+  Blank = the tool was not running. Saved in Data\presence (31 days).
+
+WI-FI TAB: CHANNEL PLANNER + ACCESS POINT COMPARISON
+  Channel planner: crowding per channel on 2.4 GHz (1/6/11) and 5 GHz (80 MHz
+  blocks), your router/extender marked, and which channels to move to.
+  Access point comparison: signal, link rate, router/internet ping and loss and
+  speed tests per access point (router vs extender), measured during normal use
+  and saved in Data\ap-stats.json, with a verdict. "Reset AP comparison" clears it.
+
+COLOUR THEMES
+  Settings -> WINDOW -> Colour theme, or tray menu -> Colour theme:
+  green, amber, blue, white phosphor. AIKO is recoloured too. The tool restarts
+  to apply it.

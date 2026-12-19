@@ -694,6 +694,305 @@ function Invoke-NtToolCapture {
     }
 }
 
+
+# ============================================================================ connections of this PC
+
+# Team Cymru bulk whois (one TCP connection for all addresses). Returns ip -> @{ Asn; Cc; Org }.
+function Get-NtBulkAsn {
+    param([string[]]$IPs)
+    $map = @{}
+    if (@($IPs).Count -eq 0) { return $map }
+    try {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $iar = $c.BeginConnect('whois.cymru.com', 43, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(4000)) { $c.Close(); throw 'timeout' }
+        $c.EndConnect($iar)
+        $c.ReceiveTimeout = 8000
+        $st = $c.GetStream()
+        $q = "begin`nverbose`n" + (@($IPs) -join "`n") + "`nend`n"
+        $b = [System.Text.Encoding]::ASCII.GetBytes($q)
+        $st.Write($b, 0, $b.Length)
+        $rd = New-Object System.IO.StreamReader($st)
+        $text = $rd.ReadToEnd()
+        $c.Close()
+        foreach ($line in ($text -split "`n")) {
+            $f = @($line -split '\|' | ForEach-Object { $_.Trim() })
+            if ($f.Count -ge 7 -and $f[0] -match '^\d+$') { $map[$f[1]] = @{ Asn = 'AS' + $f[0]; Cc = $f[3]; Org = $f[6] } }
+        }
+    } catch {
+        # fall back to DNS TXT lookups (slower, one per address)
+        foreach ($ip in @($IPs | Select-Object -First 40)) {
+            try {
+                $rev = ($ip.Split('.')[3..0]) -join '.'
+                $o = @(Resolve-DnsName -Name ($rev + '.origin.asn.cymru.com') -Type TXT -DnsOnly -ErrorAction Stop | Where-Object { [string]$_.Type -eq 'TXT' })
+                if ($o.Count -eq 0) { continue }
+                $f = @(((@($o[0].Strings) -join '') -split '\|') | ForEach-Object { $_.Trim() })
+                $asn = ($f[0] -split ' ')[0]
+                $org = ''
+                try {
+                    $a = @(Resolve-DnsName -Name ('AS' + $asn + '.asn.cymru.com') -Type TXT -DnsOnly -ErrorAction Stop | Where-Object { [string]$_.Type -eq 'TXT' })
+                    if ($a.Count -gt 0) { $org = (((@($a[0].Strings) -join '') -split '\|')[-1]).Trim() }
+                } catch { }
+                $map[$ip] = @{ Asn = 'AS' + $asn; Cc = $f[2]; Org = $org }
+            } catch { }
+        }
+    }
+    $map
+}
+
+function Test-NtPrivateAddr {
+    param([string]$IP)
+    ($IP -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.|0\.|224\.|239\.|255\.)' -or $IP -match '^(::1|fe80:|fc|fd|::$)')
+}
+
+# Which programs on this PC talk to which servers right now.
+function Invoke-NtToolConnections {
+    [CmdletBinding()]
+    param($Sync, [bool]$IncludeWaiting = $false, [string]$Filter = '')
+    $states = @('Established')
+    if ($IncludeWaiting) { $states += @('TimeWait', 'CloseWait', 'SynSent', 'FinWait1', 'FinWait2', 'LastAck') }
+    $conns = @()
+    try { $conns = @(Get-NetTCPConnection -State $states -ErrorAction Stop) } catch {
+        Write-NtToolLine $Sync ('ERROR: Get-NetTCPConnection failed: {0}' -f $_.Exception.Message); return
+    }
+    $conns = @($conns | Where-Object { [string]$_.RemoteAddress -notmatch '^(127\.|::1$|0\.0\.0\.0$|::$)' })
+    $procs = @{}
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) { $procs[[int]$p.Id] = [string]$p.ProcessName }
+    $svc = @{}
+    try { foreach ($s in @(Get-CimInstance -ClassName Win32_Service -Filter 'State = "Running"' -ErrorAction Stop)) { $k = [int]$s.ProcessId; if (-not $svc.ContainsKey($k)) { $svc[$k] = [string]$s.Name } else { $svc[$k] = [string]$svc[$k] + ',' + [string]$s.Name } } } catch { }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($c in $conns) {
+        $procId = [int]$c.OwningProcess
+        $pn = 'pid ' + $procId
+        if ($procs.ContainsKey($procId)) { $pn = $procs[$procId] }
+        if ($pn -eq 'svchost' -and $svc.ContainsKey($procId)) { $pn = 'svchost:' + (([string]$svc[$procId]).Split(',')[0]) }
+        if ($Filter -ne '' -and $pn -notlike ('*' + $Filter + '*') -and [string]$c.RemoteAddress -notlike ('*' + $Filter + '*')) { continue }
+        [void]$rows.Add([pscustomobject]@{ Proc = $pn; Pid = $procId; Remote = [string]$c.RemoteAddress; RPort = [int]$c.RemotePort; LPort = [int]$c.LocalPort; State = [string]$c.State })
+    }
+    if ($rows.Count -eq 0) { Write-NtToolLine $Sync 'No matching connections.'; return }
+    $public = @($rows | ForEach-Object { $_.Remote } | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' -and -not (Test-NtPrivateAddr $_) } | Select-Object -Unique)
+    Write-NtToolLine $Sync ('{0} connections, {1} public servers. Looking up owners and names...' -f $rows.Count, $public.Count)
+    $asn = Get-NtBulkAsn -IPs $public
+    # reverse names in parallel, at most 2 s in total
+    $tasks = @{}
+    foreach ($ip in @($rows | ForEach-Object { $_.Remote } | Select-Object -Unique)) {
+        try { $tasks[$ip] = [System.Net.Dns]::GetHostEntryAsync($ip) } catch { }
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 2000 -and @($tasks.Values | Where-Object { -not $_.IsCompleted }).Count -gt 0) { Start-Sleep -Milliseconds 100 }
+    $names = @{}
+    foreach ($k in @($tasks.Keys)) {
+        $t = $tasks[$k]
+        if ($t.IsCompleted -and [string]$t.Status -eq 'RanToCompletion') { $names[$k] = [string]$t.Result.HostName }
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0,-26} {1,-39} {2,5}  {3,-34} {4,-2}  {5}' -f 'PROGRAM', 'REMOTE ADDRESS / NAME', 'PORT', 'NETWORK (ASN)', 'CC', 'STATE')
+    $byProc = @{}
+    $byCc = @{}
+    foreach ($r in @($rows | Sort-Object Proc, Remote)) {
+        $who = '-'; $cc = ''
+        if (Test-NtPrivateAddr $r.Remote) { $who = 'your LAN / local'; $cc = '' }
+        elseif ($asn.ContainsKey($r.Remote)) {
+            $a = $asn[$r.Remote]
+            $who = ('{0} {1}' -f $a.Asn, $a.Org)
+            $cc = [string]$a.Cc
+        }
+        if ($who.Length -gt 34) { $who = $who.Substring(0, 33) + '~' }
+        $nm = $r.Remote
+        if ($names.ContainsKey($r.Remote) -and $names[$r.Remote] -ne $r.Remote) { $nm = $names[$r.Remote] }
+        if ($nm.Length -gt 39) { $nm = '~' + $nm.Substring($nm.Length - 38) }
+        $pn = [string]$r.Proc
+        if ($pn.Length -gt 26) { $pn = $pn.Substring(0, 25) + '~' }
+        $stt = ''
+        if ($r.State -ne 'Established') { $stt = $r.State }
+        Write-NtToolLine $Sync ('{0,-26} {1,-39} {2,5}  {3,-34} {4,-2}  {5}' -f $pn, $nm, $r.RPort, $who, $cc, $stt)
+        $byProc[[string]$r.Proc] = 1 + [int]$byProc[[string]$r.Proc]
+        if ($cc -ne '') { $byCc[$cc] = 1 + [int]$byCc[$cc] }
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('Per program: ' + ((@($byProc.Keys | Sort-Object { -[int]$byProc[$_] }) | Select-Object -First 12 | ForEach-Object { '{0} {1}' -f $_, $byProc[$_] }) -join ', '))
+    if ($byCc.Count -gt 0) { Write-NtToolLine $Sync ('Per country: ' + ((@($byCc.Keys | Sort-Object { -[int]$byCc[$_] }) | ForEach-Object { '{0} {1}' -f $_, $byCc[$_] }) -join ', ')) }
+    Write-NtToolLine $Sync 'Tip: an unknown program, or one you closed, still talking to the internet is worth a closer look (right-click it in Task Manager -> Open file location).'
+}
+
+# ============================================================================ listening ports on this PC
+
+$script:RiskyPorts = @{
+    21 = 'FTP (plain-text logins)'; 23 = 'Telnet (plain text)'; 135 = 'Windows RPC'; 139 = 'NetBIOS file sharing'
+    445 = 'SMB file sharing'; 3389 = 'Remote Desktop'; 5900 = 'VNC remote control'; 5985 = 'WinRM (remote PowerShell)'
+    5986 = 'WinRM over HTTPS'; 22 = 'SSH'; 3306 = 'MySQL database'; 1433 = 'SQL Server'; 5432 = 'PostgreSQL'; 6379 = 'Redis'; 27017 = 'MongoDB'
+}
+
+# What this PC itself offers to the network: listening TCP ports and UDP endpoints, per program,
+# whether they are reachable from the LAN (bound to all addresses) and whether the firewall lets them in.
+function Invoke-NtToolListening {
+    [CmdletBinding()]
+    param($Sync)
+    $procs = @{}
+    $paths = @{}
+    foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $procs[[int]$p.Id] = [string]$p.ProcessName
+        try { if ($p.Path) { $paths[[int]$p.Id] = [string]$p.Path } } catch { }
+    }
+    $svc = @{}
+    try { foreach ($s in @(Get-CimInstance -ClassName Win32_Service -Filter 'State = "Running"' -ErrorAction Stop)) { $k = [int]$s.ProcessId; if (-not $svc.ContainsKey($k)) { $svc[$k] = [string]$s.Name } else { $svc[$k] = [string]$svc[$k] + ',' + [string]$s.Name } } } catch { }
+
+    # firewall: inbound allow rules -> ports and programs
+    Write-NtToolLine $Sync 'Reading firewall rules...'
+    $fwOn = $true
+    $allowPort = @{}; $allowAny = $false; $allowProg = @{}
+    try {
+        $profiles = @(Get-NetFirewallProfile -ErrorAction Stop)
+        $active = @()
+        try { $active = @(Get-NetConnectionProfile -ErrorAction Stop | ForEach-Object { [string]$_.NetworkCategory }) } catch { }
+        $fwOn = (@($profiles | Where-Object { [bool]$_.Enabled }).Count -eq $profiles.Count)
+        $rules = @{}
+        foreach ($r in @(Get-NetFirewallRule -Direction Inbound -Enabled True -Action Allow -ErrorAction Stop)) { $rules[[string]$r.Name] = $r }
+        foreach ($f in @(Get-NetFirewallPortFilter -All -ErrorAction Stop)) {
+            if (-not $rules.ContainsKey([string]$f.InstanceID)) { continue }
+            foreach ($lp in @($f.LocalPort)) {
+                $t = [string]$lp
+                if ($t -eq 'Any') { continue }
+                if ($t -match '^(\d+)-(\d+)$') { $allowPort[('{0}/{1}' -f $f.Protocol, $t)] = $true }
+                elseif ($t -match '^\d+$') { $allowPort[('{0}/{1}' -f $f.Protocol, $t)] = $true }
+            }
+        }
+        foreach ($f in @(Get-NetFirewallApplicationFilter -All -ErrorAction Stop)) {
+            if (-not $rules.ContainsKey([string]$f.InstanceID)) { continue }
+            $prog = [Environment]::ExpandEnvironmentVariables([string]$f.Program)
+            if ($prog -ne '' -and $prog -ne 'Any') { $allowProg[$prog.ToLower()] = $true }
+        }
+    } catch {
+        Write-NtToolLine $Sync ('(firewall rules could not be read: {0})' -f $_.Exception.Message)
+    }
+    $fwText = {
+        param([string]$proto, [int]$port, [int]$procId)
+        if (-not $fwOn) { return 'FIREWALL OFF' }
+        if ($allowPort.ContainsKey(('{0}/{1}' -f $proto, $port))) { return 'allowed (port rule)' }
+        foreach ($k in @($allowPort.Keys)) {
+            if ($k -match ('^' + $proto + '/(\d+)-(\d+)$') -and $port -ge [int]$Matches[1] -and $port -le [int]$Matches[2]) { return 'allowed (port range)' }
+        }
+        if ($paths.ContainsKey($procId) -and $allowProg.ContainsKey(([string]$paths[$procId]).ToLower())) { return 'allowed (program rule)' }
+        'blocked (no allow rule)'
+    }
+
+    $rows = New-Object System.Collections.ArrayList
+    $add = {
+        param([string]$proto, [string]$addr, [int]$port, [int]$procId)
+        $scope = 'that adapter only'
+        if ($addr -match '^(0\.0\.0\.0|::)$') { $scope = 'all networks' }
+        elseif ($addr -match '^(127\.|::1$)') { $scope = 'this PC only' }
+        $pn = 'pid ' + $procId
+        if ($procs.ContainsKey($procId)) { $pn = $procs[$procId] }
+        if ($procId -eq 4) { $pn = 'System (Windows)' }
+        if ($pn -eq 'svchost' -and $svc.ContainsKey($procId)) { $pn = 'svchost:' + (([string]$svc[$procId]).Split(',')[0]) }
+        $fw = '-'
+        if ($scope -ne 'this PC only') { $fw = & $fwText $proto $port $procId }
+        $risk = ''
+        if ($script:RiskyPorts.ContainsKey($port)) { $risk = [string]$script:RiskyPorts[$port] }
+        [void]$rows.Add([pscustomobject]@{ Proto = $proto; Addr = $addr; Port = $port; Proc = $pn; Scope = $scope; Fw = $fw; Risk = $risk })
+    }
+    try { foreach ($c in @(Get-NetTCPConnection -State Listen -ErrorAction Stop)) { & $add 'TCP' ([string]$c.LocalAddress) ([int]$c.LocalPort) ([int]$c.OwningProcess) } } catch { Write-NtToolLine $Sync ('TCP list failed: {0}' -f $_.Exception.Message) }
+    try { foreach ($c in @(Get-NetUDPEndpoint -ErrorAction Stop)) { & $add 'UDP' ([string]$c.LocalAddress) ([int]$c.LocalPort) ([int]$c.OwningProcess) } } catch { }
+
+    # one line per program/port (IPv4 and IPv6 merged)
+    $seen = @{}
+    $list = New-Object System.Collections.ArrayList
+    foreach ($r in @($rows | Sort-Object Proto, Port)) {
+        $k = '{0}|{1}|{2}' -f $r.Proto, $r.Port, $r.Proc
+        if ($seen.ContainsKey($k)) {
+            $o = $seen[$k]
+            if ($r.Scope -eq 'all networks') { $o.Scope = 'all networks'; $o.Fw = $r.Fw }
+            continue
+        }
+        $seen[$k] = $r
+        [void]$list.Add($r)
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('Firewall: {0}' -f $(if ($fwOn) { 'on for all profiles' } else { 'OFF for at least one profile - every "all networks" port below is reachable' }))
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0,-5} {1,6}  {2,-30} {3,-18} {4,-24} {5}' -f 'PROTO', 'PORT', 'PROGRAM', 'REACHABLE FROM', 'FIREWALL', 'NOTE')
+    $exposed = 0
+    foreach ($r in @($list | Sort-Object @{ Expression = { if ($_.Scope -eq 'this PC only') { 1 } else { 0 } } }, Proto, Port)) {
+        if ($r.Proto -eq 'UDP' -and $r.Scope -eq 'this PC only') { continue }
+        $note = $r.Risk
+        $open = ($r.Scope -ne 'this PC only' -and $r.Fw -notlike 'blocked*')
+        if ($open -and $r.Risk -ne '') { $note = '! ' + $r.Risk + ' is open to your LAN'; $exposed++ }
+        $pn = [string]$r.Proc
+        if ($pn.Length -gt 30) { $pn = $pn.Substring(0, 29) + '~' }
+        Write-NtToolLine $Sync ('{0,-5} {1,6}  {2,-30} {3,-18} {4,-24} {5}' -f $r.Proto, $r.Port, $pn, $r.Scope, $r.Fw, $note)
+    }
+    Write-NtToolLine $Sync ''
+    if ($exposed -gt 0) { Write-NtToolLine $Sync ('{0} sensitive service(s) are reachable from your LAN. Turn off what you do not use (e.g. Settings -> System -> Remote Desktop, or file sharing in Advanced sharing settings).' -f $exposed) }
+    else { Write-NtToolLine $Sync 'No sensitive services are open to the LAN.' }
+    Write-NtToolLine $Sync '"all networks" = listens on every adapter; whether others can connect then depends on the firewall column. "this PC only" ports cannot be reached from other devices.'
+}
+
+# ============================================================================ fix-it actions
+
+function Invoke-NtFixCommand {
+    param($Sync, [string]$Exe, [string[]]$Arguments)
+    Write-NtToolLine $Sync ('> {0} {1}' -f $Exe, ($Arguments -join ' '))
+    $out = @(& $Exe @Arguments 2>&1 | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' })
+    foreach ($l in ($out | Select-Object -First 25)) { Write-NtToolLine $Sync ('  ' + $l.Trim()) }
+    $LASTEXITCODE
+}
+
+function Invoke-NtToolFix {
+    [CmdletBinding()]
+    param($Sync, [string]$Action, [string]$Adapter = '')
+    $admin = Test-NtIsAdmin
+    Write-NtToolLine $Sync ('{0}  {1}' -f (Get-Date).ToString('HH:mm:ss'), $Action)
+    switch ($Action) {
+        'flushdns' {
+            $rc = Invoke-NtFixCommand $Sync 'ipconfig.exe' @('/flushdns')
+            if ($rc -eq 0) { Write-NtToolLine $Sync 'Done: Windows forgot its cached DNS answers. Sites now get looked up fresh.' }
+            elseif (-not $admin) { Write-NtToolLine $Sync 'Needs administrator rights on this PC: use "Restart as administrator".' }
+        }
+        'renew' {
+            Write-NtToolLine $Sync 'Asking the router (DHCP) for a fresh address lease...'
+            $rc = Invoke-NtFixCommand $Sync 'ipconfig.exe' @('/renew')
+            if ($rc -eq 0) { Write-NtToolLine $Sync 'Done. If the address changed, the tool rescans by itself.' }
+            elseif (-not $admin) { Write-NtToolLine $Sync 'Failed; on some PCs this needs administrator rights.' }
+        }
+        'release' {
+            Write-NtToolLine $Sync 'Releasing and renewing the address: the connection drops for a few seconds.'
+            [void](Invoke-NtFixCommand $Sync 'ipconfig.exe' @('/release'))
+            Start-Sleep -Seconds 2
+            $rc = Invoke-NtFixCommand $Sync 'ipconfig.exe' @('/renew')
+            if ($rc -eq 0) { Write-NtToolLine $Sync 'Done.' } elseif (-not $admin) { Write-NtToolLine $Sync 'Failed; try again as administrator.' }
+        }
+        'adapter' {
+            if (-not $admin) { Write-NtToolLine $Sync 'Restarting an adapter needs administrator rights: use "Restart as administrator".'; return }
+            if ($Adapter -eq '') { Write-NtToolLine $Sync 'Pick an adapter first.'; return }
+            Write-NtToolLine $Sync ('Restarting "{0}" (disable + enable). The connection drops for 5-20 s...' -f $Adapter)
+            try { Restart-NetAdapter -Name $Adapter -Confirm:$false -ErrorAction Stop; Write-NtToolLine $Sync 'Done. Give it a few seconds to reconnect.' }
+            catch { Write-NtToolLine $Sync ('ERROR: {0}' -f $_.Exception.Message) }
+        }
+        'winsock' {
+            if (-not $admin) { Write-NtToolLine $Sync 'Resetting Winsock / TCP-IP needs administrator rights: use "Restart as administrator".'; return }
+            [void](Invoke-NtFixCommand $Sync 'netsh.exe' @('winsock', 'reset'))
+            [void](Invoke-NtFixCommand $Sync 'netsh.exe' @('int', 'ip', 'reset'))
+            [void](Invoke-NtFixCommand $Sync 'netsh.exe' @('int', 'ipv6', 'reset'))
+            Write-NtToolLine $Sync 'Done. RESTART WINDOWS for the reset to take effect. Static IP settings and some VPN/security software may need setting up again.'
+        }
+        'diag' {
+            Write-NtToolLine $Sync 'Quick check of the usual suspects:'
+            try {
+                $cfg = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object { $null -ne $_.IPv4DefaultGateway })
+                if ($cfg.Count -eq 0) { Write-NtToolLine $Sync '  ! no adapter has a default gateway (not connected, or no DHCP answer)' }
+                foreach ($c in $cfg) {
+                    Write-NtToolLine $Sync ('  {0}: IP {1}, gateway {2}, DNS {3}' -f $c.InterfaceAlias, (@($c.IPv4Address | ForEach-Object { $_.IPAddress }) -join ','), $c.IPv4DefaultGateway.NextHop, (@($c.DNSServer | Where-Object { $_.AddressFamily -eq 2 } | ForEach-Object { $_.ServerAddresses }) -join ','))
+                    if (@($c.IPv4Address | Where-Object { [string]$_.IPAddress -like '169.254.*' }).Count -gt 0) { Write-NtToolLine $Sync '  ! 169.254.x.x address: the router did not hand out an address -> try "Renew IP address"' }
+                }
+            } catch { Write-NtToolLine $Sync ('  could not read IP configuration: {0}' -f $_.Exception.Message) }
+            try { $px = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction Stop; if ([int]$px.ProxyEnable -eq 1) { Write-NtToolLine $Sync ('  ! a proxy is set: {0}' -f $px.ProxyServer) } } catch { }
+            try { [void](Resolve-DnsName -Name 'www.microsoft.com' -DnsOnly -ErrorAction Stop); Write-NtToolLine $Sync '  DNS lookup works' } catch { Write-NtToolLine $Sync '  ! DNS lookup failed -> try "Flush DNS cache", or another DNS server' }
+            try { $pg = (New-Object System.Net.NetworkInformation.Ping).Send('1.1.1.1', 1500); Write-NtToolLine $Sync ('  ping 1.1.1.1: {0}' -f $pg.Status) } catch { }
+        }
+    }
+}
+
 Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
     Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
-    Test-NtIsAdmin, Invoke-NtToolCapture
+    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix

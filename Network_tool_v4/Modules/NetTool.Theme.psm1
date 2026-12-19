@@ -10,20 +10,32 @@ function ConvertFrom-NtThemeHex {
     [System.Drawing.ColorTranslator]::FromHtml($Hex)
 }
 
-$script:Palette = @{
-    Back = (ConvertFrom-NtThemeHex '#020b05')
-    Node = (ConvertFrom-NtThemeHex '#04160a')
-    Text = (ConvertFrom-NtThemeHex '#35ff6b')
-    Sub  = (ConvertFrom-NtThemeHex '#1da34b')
-    Line = (ConvertFrom-NtThemeHex '#127a35')
-    Inet = (ConvertFrom-NtThemeHex '#b8ffcf')
-    Gw   = (ConvertFrom-NtThemeHex '#ffb000')
-    Pc   = (ConvertFrom-NtThemeHex '#3df2ff')
-    Ok   = (ConvertFrom-NtThemeHex '#35ff6b')
-    Unk  = (ConvertFrom-NtThemeHex '#14602b')
-    Bad  = (ConvertFrom-NtThemeHex '#ff3b30')
-    Hi   = (ConvertFrom-NtThemeHex '#d8ffe4')
+# CRT phosphor themes. Picked once at start-up from Data\settings.json ("Theme"), because every
+# module caches its brushes when it loads; changing it in Settings restarts the tool.
+$script:Themes = @{
+    green = @{ Back = '#020b05'; Node = '#04160a'; Text = '#35ff6b'; Sub = '#1da34b'; Line = '#127a35'; Inet = '#b8ffcf'
+               Gw = '#ffb000'; Pc = '#3df2ff'; Ok = '#35ff6b'; Unk = '#14602b'; Bad = '#ff3b30'; Hi = '#d8ffe4'; Input = '#0b3d1a' }
+    amber = @{ Back = '#0c0700'; Node = '#1a1000'; Text = '#ffb000'; Sub = '#c27f00'; Line = '#7a4f00'; Inet = '#ffe2a6'
+               Gw = '#ff6a1a'; Pc = '#fff0b8'; Ok = '#ffc23d'; Unk = '#5e3d00'; Bad = '#ff3b30'; Hi = '#fff4d8'; Input = '#3d2700' }
+    blue  = @{ Back = '#01060d'; Node = '#04101f'; Text = '#5cc8ff'; Sub = '#2f86b8'; Line = '#1a4f73'; Inet = '#cdeeff'
+               Gw = '#ffb000'; Pc = '#c4a7ff'; Ok = '#5cc8ff'; Unk = '#164061'; Bad = '#ff4d4d'; Hi = '#e6f6ff'; Input = '#0b2a3d' }
+    white = @{ Back = '#0a0a0a'; Node = '#161616'; Text = '#e8e8e8'; Sub = '#9a9a9a'; Line = '#555555'; Inet = '#ffffff'
+               Gw = '#ffb000'; Pc = '#6fd3ff'; Ok = '#e8e8e8'; Unk = '#3a3a3a'; Bad = '#ff4d4d'; Hi = '#ffffff'; Input = '#2c2c2c' }
 }
+$script:ThemeName = 'green'
+try {
+    $sf = Join-Path (Split-Path $PSScriptRoot -Parent) 'Data\settings.json'
+    if (Test-Path -LiteralPath $sf) {
+        $so = (Get-Content -Raw -LiteralPath $sf) | ConvertFrom-Json
+        $tn = ([string]$so.Theme).ToLower()
+        if ($script:Themes.ContainsKey($tn)) { $script:ThemeName = $tn }
+    }
+} catch { }
+$script:Palette = @{}
+foreach ($k in @($script:Themes[$script:ThemeName].Keys)) { $script:Palette[$k] = ConvertFrom-NtThemeHex ([string]$script:Themes[$script:ThemeName][$k]) }
+
+function Get-NtThemeName { $script:ThemeName }
+function Get-NtThemeNames { @('green', 'amber', 'blue', 'white') }
 
 $script:FontName = 'Consolas'
 try {
@@ -121,7 +133,7 @@ function Set-NtThemeControl {
 }
 
 # Paints a dark-green box with a bright check over the standard check box glyph.
-$script:CheckFill = ConvertFrom-NtThemeHex '#0b3d1a'
+$script:CheckFill = $script:Palette['Input']
 function Invoke-NtDrawCheckGlyph {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Windows.Forms.CheckBox]$Box, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
@@ -287,5 +299,5 @@ function Invoke-NtDrawScanlines {
     } finally { $pen.Dispose() }
 }
 
-Export-ModuleMember -Function Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
+Export-ModuleMember -Function Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
     Enable-NtThemeList, Invoke-NtDrawScanlines

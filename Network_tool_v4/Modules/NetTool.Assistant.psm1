@@ -18,7 +18,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 
-public static class NtCrtV1
+public static class NtCrtV2
 {
     static readonly int[] Bayer = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
 
@@ -43,7 +43,7 @@ public static class NtCrtV1
     }
 
     // src: gray picture (any colour channel is used as brightness). dst: same size, 32bpp.
-    public static void Process(Bitmap src, Bitmap dst, int frame, int levels)
+    public static void Process(Bitmap src, Bitmap dst, int frame, int levels, float tr, float tg, float tb)
     {
         int w = src.Width; int h = src.Height;
         Rectangle rect = new Rectangle(0, 0, w, h);
@@ -85,10 +85,13 @@ public static class NtCrtV1
                 q = q * scan * flick * rowGain;
                 if (q > 1f) q = 1f;
                 int i = y * dd.Stride + x * 4;
-                float g = q * 255f + 6f; if (g > 255f) g = 255f;
-                db[i] = (byte)(q * 0.42f * 255f);
-                db[i + 1] = (byte)g;
-                db[i + 2] = (byte)(q * 0.20f * 255f);
+                // phosphor colour = the theme's text colour (tr/tg/tb 0..1), plus a faint glow floor
+                float vr = q * tr * 255f + 6f * tr; if (vr > 255f) vr = 255f;
+                float vg = q * tg * 255f + 6f * tg; if (vg > 255f) vg = 255f;
+                float vb = q * tb * 255f + 6f * tb; if (vb > 255f) vb = 255f;
+                db[i] = (byte)vb;
+                db[i + 1] = (byte)vg;
+                db[i + 2] = (byte)vr;
                 db[i + 3] = 255;
             }
         }
@@ -101,7 +104,7 @@ public static class NtCrtV1
 function Initialize-NtCrt {
     [CmdletBinding()]
     param()
-    if ('NtCrtV1' -as [type]) { return $true }
+    if ('NtCrtV2' -as [type]) { return $true }
     try {
         Add-Type -TypeDefinition $script:CrtSource -ReferencedAssemblies 'System.Drawing' -Language CSharp -ErrorAction Stop
         return $true
@@ -475,7 +478,8 @@ function Update-NtAssistantFrame {
         Invoke-NtDrawCharLayers -G $g -Layers $layers -Dy $bob -Sway $sway -Glow $glow
     } finally { $g.Dispose() }
     if ($a.Crt) {
-        [NtCrtV1]::Process($a.Gray, $a.Frame, [int]$a.FrameNo, 7)
+        $tc = Get-NtColor 'Text'
+        [NtCrtV2]::Process($a.Gray, $a.Frame, [int]$a.FrameNo, 7, [single]($tc.R / 255.0), [single]($tc.G / 255.0), [single]($tc.B / 255.0))
     } else {
         $gf = [System.Drawing.Graphics]::FromImage($a.Frame)
         try { $gf.DrawImage($a.Gray, 0, 0) } finally { $gf.Dispose() }

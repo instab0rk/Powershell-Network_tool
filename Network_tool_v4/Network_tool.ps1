@@ -270,8 +270,8 @@ $pagePres = New-NtPresenceTab -State $State
 $pageTools = New-NtToolsTab -State $State
 
 # web tabs (Edge / WebView2)
-$pageSpeed  = New-NtWebTab -State $State -Title 'Speedtest' -Url 'https://www.speedtest.net/'
-$pagePacket = New-NtWebTab -State $State -Title 'Packet loss' -Url 'https://packetlosstest.com/'
+$pageSpeed  = New-NtWebTab -State $State -Title '(Webview - Edge) speedtest.net' -Url 'https://www.speedtest.net/'
+$pagePacket = New-NtWebTab -State $State -Title '(Webview - Edge) packetlosstest.com' -Url 'https://packetlosstest.com/'
 
 # log tab
 $pageLog = New-Object System.Windows.Forms.TabPage

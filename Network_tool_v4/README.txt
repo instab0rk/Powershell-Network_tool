@@ -191,3 +191,125 @@ Health tab -> "Network checks" section; runs about a minute after start and then
    1500 is normal, 1492 typical for PPPoE, lower usually means a VPN/tunnel.
  - Router WAN (UPnP): connection status, WAN uptime, line rate, WAN IP. Uptime going backwards raises a
    "router WAN connection restarted" alert; a private WAN IP means your ISP uses CGNAT.
+
+
+ARP poisoning and Wi-Fi security (added)
+----------------------------------------
+ARP poisoning (Health tab -> Network checks, after every scan)
+ - Flags a MAC address that answers for several IP addresses. If one of them is the router, that is
+   reported as FAIL "router impersonated": a device is very likely intercepting traffic (ARP spoofing).
+   Otherwise it is a warning, since Wi-Fi extenders in bridge mode and VM hosts can do this legitimately.
+
+Wi-Fi security (Wi-Fi tab -> Wi-Fi security, also listed under Health -> Network checks)
+ - Wi-Fi encryption: rates your network (open / WEP = fail, WPA or TKIP = warning, WPA2-AES = ok,
+   WPA3 / Enterprise = strong).
+ - Evil twin: the first time it sees your network it remembers its access points (Data\wifi-aps.json).
+   Later, an unknown access point with your network name is a warning; one with weaker security than
+   yours is a FAIL (typical fake hotspot). After adding a mesh node or extender, press
+   "Trust current access points" on the Wi-Fi tab.
+ - Open / WEP networks nearby are listed so you can avoid them.
+ - Nearby networks are now scanned every 5 minutes in the background (every 60 s while the Wi-Fi tab
+   is open), so evil twins are noticed even when you are on another tab.
+
+
+Tools tab (added)
+-----------------
+Pick a tool on the left; output appears on the right (Copy / Save / Clear below it, or the toolbar's
+"Export TXT"). Right-click a device on the LAN details tab for shortcuts: Rename, Wake-on-LAN, Port scan,
+Trace path, LAN speed test, Capture traffic, Copy IP.
+ - Wake-on-LAN: pick a device (offline ones from earlier scans are listed too) or type a MAC, press
+   Wake up. The device must have Wake-on-LAN enabled in BIOS/UEFI and the network adapter.
+ - Port scan: top 100 common ports, 1-1024, all, or your own list (e.g. 22,80,443,8000-8100). Shows the
+   service banner, HTTP server header or TLS certificate (issuer, expiry) for each open port.
+   Only scan devices you own or are allowed to test.
+ - DNS lookup: A, AAAA, CNAME, MX, TXT, NS, SOA, SRV, PTR through the Windows resolver, your DNS servers,
+   the router, Cloudflare, Google or Quad9 - or compare them all. An IP address gives a reverse lookup.
+ - IP / domain info: reverse name, network/ASN (Team Cymru), registry owner and abuse contact (RDAP) for
+   IPs; registrar, dates, status and name servers for domains.
+ - Subnet calculator: network, broadcast, host range, size and type for 192.168.1.10/24 or
+   192.168.1.10 255.255.255.0.
+ - LAN speed test: run the tool on two PCs. On one press "Start server" (allow PowerShell through Windows
+   Firewall when asked), on the other enter the first PC's IP and press "Run test". Measures both
+   directions over TCP port 5201.
+ - Wi-Fi walk test: name the spot, press "Measure here" (~10 s), move, repeat. Table of signal, link rate,
+   channel, router/internet latency and loss per spot; saved to Data\walktest.csv.
+ - Packet capture: uses Windows' built-in pktmon (needs administrator - "Restart as administrator"
+   reopens the tool elevated). Optional filter by IP and/or port, 10 s - 5 min, saved as .pcapng in
+   Data\captures for Wireshark. Captures can contain private data.
+
+
+Settings, phone alerts, change log, ping graph, more checks, daily summary (added)
+-----------------------------------------------------------------------------------
+Settings tab
+ - Every option in one place, saved in Data\settings.json: probe host, scan interval, speed-test
+   interval, subscribed speed, ping graph targets, tray behaviour, start with Windows, desktop
+   notifications (minimum level, quiet hours), which alert types notify you, phone alerts and the
+   daily summary. "Save and apply" takes effect immediately. Launch parameters (-Interval, -ProbeHost,
+   -SpeedTestHours) still work and override the saved value for that run.
+
+Phone alerts (Discord and ntfy)
+ - Discord: Server settings > Integrations > Webhooks > New webhook > Copy URL, paste in Settings.
+ - ntfy: install the ntfy app, subscribe to a long, hard-to-guess topic, paste https://ntfy.sh/<topic>
+   (optionally an access token for a protected topic / your own server).
+ - Use "Test Discord" / "Test ntfy". Alerts are batched (at most one message per 15 s); critical
+   alerts get high priority on ntfy. Quiet hours hold back everything except critical alerts.
+
+Change log
+ - Tracks public IP, gateway, DNS servers, DHCP server, Wi-Fi network and access point, also across
+   restarts (Data\last-state.json). Changes appear on the Health tab, in Data\changes.log, and as alerts.
+
+Ping graph tab
+ - Pings several targets once per second side by side ("router" = your router). 5 min / 30 min / 1 h
+   from per-second data, 24 h from per-minute data. Red bars = lost pings. "Add first ISP hop" adds the
+   first public hop from the Path tab. Loss on the router row at the same time as on the internet rows
+   means a local problem; loss only on internet rows means the ISP or beyond.
+
+New network checks (Health tab)
+ - IPv6: whether you have IPv6, whether it actually works, public IPv6 address, IPv6 vs IPv4 latency.
+ - PC security: Windows Firewall per profile, network profile (Private/Public), SMBv1, Remote Desktop,
+   file sharing / discovery allowed on Public networks, Microsoft Defender status and signature age.
+ - HTTPS interception: follows the certificate chains of google.com, microsoft.com, cloudflare.com and
+   github.com to their roots; a root that is not from the public root programme means something
+   (antivirus, company proxy or malware) is decrypting HTTPS.
+
+Daily summary
+ - Every day at the chosen time (default 08:00): yesterday's availability, outages, speed tests, new
+   devices, alerts, changes and open issues - as a Windows notification, to Discord/ntfy, and in
+   Data\daily-summaries.log. "Send daily summary now" in Settings sends it immediately.
+
+HOSTNAMES (why a device can show another device's name)
+  Names come from four sources: mDNS and NetBIOS (the device answers itself) and
+  router DNS / system DNS (the router's DHCP lease table). The tool now prefers
+  the device's own answer. Router DNS can still hold an old lease name for an IP
+  (e.g. a phone that had the IP before your Xbox). When a DNS name contradicts the
+  device's own UPnP name or MAC vendor (an "iphone" name on a Microsoft MAC), the
+  UPnP name is shown instead, marked "(DNS name stale)", and the DNS name is listed
+  under "Note" in the topology details. Double-click a row to set your own label.
+  Game consoles (Xbox, PlayStation, Nintendo) are now recognised as such.
+
+UPTIME (topology details)
+  Click a device to see an "Uptime" block:
+    device:   real uptime, when the device reports it
+              - this PC: Windows boot time
+              - router: SNMP if it answers, plus WAN link uptime over UPnP
+              - other devices: SNMP sysUpTime (one read-only query with the
+                standard "public" community, sent only for the device you click).
+                Printers, NAS boxes, managed switches and many routers answer;
+                phones, consoles and TVs normally do not ("not reported").
+    online:   how long the device has answered pings without a drop-out
+              (3 lost pings in a row = down), measured by the tool itself
+    watched:  how long the tool has watched it, availability % and drop-outs
+  Devices that ignore ping (sleeping phones, some consoles) will show as down.
+
+NETWORK CHANGES
+  Every 2 s the tool compares the active adapters (IP, subnet, gateway). When they
+  change (other Wi-Fi network, cable plugged in, VPN up/down) and stay changed for
+  3 s, it:
+    - logs/alerts "Network changed: old -> new"
+    - drops the old network's live stats, ports/UPnP info, public IP and checks
+    - rescans at once, then re-runs Intel, Wi-Fi and network checks (~30 s)
+    - learns the new network quietly (no "new device" flood, no false
+      "router MAC changed" or "DHCP server changed" alerts)
+  Inventory, labels and 30-day history are kept.
+  Switching Wi-Fi between networks with the SAME addresses (router <-> extender)
+  only triggers a rescan and refresh, since the LAN itself is the same.

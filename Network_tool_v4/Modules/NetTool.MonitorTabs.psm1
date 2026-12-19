@@ -200,6 +200,30 @@ function Get-NtDayRows {
 
 $script:DayCols = @(@('Date', 100), @('Internet up %', 110), @('Down min', 80), @('Loss %', 70), @('Avg ms', 70), @('Router loss %', 110), @('Router ms', 80), @('DNS fail %', 90), @('Monitored', 90))
 
+
+# Rows of check results: [STATUS] name  value  wrapped detail. Returns the new Y.
+function Invoke-NtCheckRows {
+    param([System.Drawing.Graphics]$G, [object[]]$Checks, [int]$Y, [int]$Width)
+    foreach ($c in $Checks) {
+        if ($null -eq $c) { continue }
+        $col = 'Text'
+        switch ([string]$c.Status) {
+            'warn'    { $col = 'Gw' }
+            'bad'     { $col = 'Bad' }
+            'info'    { $col = 'Pc' }
+            'unknown' { $col = 'Sub' }
+        }
+        $mark = @{ ok = '[ OK ]'; warn = '[WARN]'; bad = '[FAIL]'; info = '[INFO]'; unknown = '[ -- ]' }[[string]$c.Status]
+        if ($null -eq $mark) { $mark = '[ -- ]' }
+        Invoke-NtText $G $mark 12 $Y $col 'B'
+        Invoke-NtText $G ([string]$c.Name) 70 $Y 'Text'
+        $vy = Invoke-NtPara $G ([string]$c.Value) 290 $Y 210 $col 'B'
+        $ny = Invoke-NtPara $G ([string]$c.Detail) 510 $Y ($Width - 522) 'Sub' 'S'
+        $Y = [Math]::Max([Math]::Max($Y + 18, $ny), $vy)
+    }
+    $Y
+}
+
 # ============================================================================ Health tab drawing
 
 function Invoke-NtDrawHealth {
@@ -275,9 +299,9 @@ function Invoke-NtDrawHealth {
         if ($null -eq $mark) { $mark = '[ -- ]' }
         Invoke-NtText $g $mark 12 $y $col 'B'
         Invoke-NtText $g ([string]$c.Name) 70 $y 'Text'
-        Invoke-NtText $g ([string]$c.Value) 290 $y $col 'B'
-        $ny = Invoke-NtPara $g ([string]$c.Detail) 440 $y ($W - 452) 'Sub' 'S'
-        $y = [Math]::Max($y + 18, $ny)
+        $vy = Invoke-NtPara $g ([string]$c.Value) 290 $y 210 $col 'B'
+        $ny = Invoke-NtPara $g ([string]$c.Detail) 510 $y ($W - 522) 'Sub' 'S'
+        $y = [Math]::Max([Math]::Max($y + 18, $ny), $vy)
     }
     $y += 10
 
@@ -373,6 +397,17 @@ function Invoke-NtDrawHealth {
         [void]$rows.Add(@{ Cells = @(([DateTime]$a.Time).ToString('MM-dd HH:mm:ss'), ([string]$a.Level).ToUpper(), $a.Text); Color = (Get-NtLevelColor ([string]$a.Level)) })
     }
     $y = Invoke-NtTable $g 12 $y @(@('Time', 120), @('Level', 60), @('Message', 900)) $rows.ToArray() $W
+    $y += 12
+
+    # ---- change log
+    $y = Invoke-NtSection $g 'CHANGE LOG  (public IP, gateway, DNS, DHCP, Wi-Fi network, access point; Data\changes.log)' $y $W
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($c in @($m.Changes | Select-Object -First 10)) {
+        $col = 'Text'
+        if ([string]$c.What -in 'Gateway', 'DNS servers', 'DHCP server') { $col = 'Gw' }
+        [void]$rows.Add(@{ Cells = @(([DateTime]$c.Time).ToString('yyyy-MM-dd HH:mm'), $c.What, $c.From, $c.To); Color = $col })
+    }
+    $y = Invoke-NtTable $g 12 $y @(@('Time', 140), @('What', 120), @('From', 300), @('To', 300)) $rows.ToArray() $W
     $y += 12
 
     # ---- long-term history
@@ -529,6 +564,22 @@ function Invoke-NtDrawWifi {
         $y += 92
     }
 
+    # security: encryption, evil twins, weak networks nearby
+    $y = Invoke-NtSection $g 'WI-FI SECURITY' $y $W
+    $secRows = @()
+    foreach ($k in 'wifisec', 'eviltwin', 'weaknear') { if ($m.Checks.Contains($k)) { $secRows += $m.Checks[$k] } }
+    if ($secRows.Count -eq 0) {
+        Invoke-NtText $g '(waiting for Wi-Fi data and a nearby-network scan)' 12 $y 'Sub'
+        $y += 20
+    } else {
+        $y = Invoke-NtCheckRows -G $g -Checks $secRows -Y $y -Width $W
+    }
+    $sumNow = Get-NtWifiSummary $wifi.Info
+    if ($sumNow.SSID -ne '' -and $null -ne $m.KnownAps -and $m.KnownAps.ContainsKey($sumNow.SSID)) {
+        $y = Invoke-NtPara $g ('Known access points for "{0}": {1}' -f $sumNow.SSID, (@($m.KnownAps[$sumNow.SSID]) -join ', ')) 12 $y ($W - 24) 'Sub' 'S'
+    }
+    $y += 10
+
     # nearby networks + channel crowding
     $when = 'not scanned yet'
     if ($wifi.NetTime -gt [DateTime]::MinValue) { $when = 'scanned ' + $wifi.NetTime.ToString('HH:mm:ss') + ', every 60 s while this tab is open' }
@@ -538,7 +589,9 @@ function Invoke-NtDrawWifi {
     foreach ($n in ($nets | Select-Object -First 18)) {
         $col = 'Text'
         if ($sum.BSSID -ne '' -and [string]$n.BSSID -eq $sum.BSSID.ToLower()) { $col = 'Pc' }
-        [void]$rows.Add(@{ Cells = @($n.SSID, $n.BSSID, ('{0} %' -f $n.Signal), [string]$n.Channel, $n.Band, $n.Radio, $n.Auth); Color = $col })
+        $sec = Get-NtWifiSecRating -Auth ([string]$n.Auth) -Cipher ([string]$n.Cipher)
+        if ($col -eq 'Text' -and $sec.Rank -in 0, 1) { $col = 'Gw' }
+        [void]$rows.Add(@{ Cells = @($n.SSID, $n.BSSID, ('{0} %' -f $n.Signal), [string]$n.Channel, $n.Band, $n.Radio, $sec.Label); Color = $col })
     }
     $y = Invoke-NtTable $g 12 $y @(@('SSID', 200), @('BSSID', 150), @('Signal', 70), @('Ch', 40), @('Band', 70), @('Radio', 90), @('Security', 150)) $rows.ToArray() $W
     $y += 12
@@ -836,11 +889,12 @@ function New-NtMonitorTabs {
     $page.BackColor = Get-NtColor 'Back'
     $bar = New-NtToolbar
     $btnScanW = New-NtButton 'Scan networks' 120
-    $bar.Controls.Add($btnScanW)
+    $btnTrust = New-NtButton 'Trust current access points' 200
+    $bar.Controls.AddRange(@($btnScanW, $btnTrust))
     $sc = New-NtScrollCanvas
     $page.Controls.Add($sc.Scroll)
     $page.Controls.Add($bar)
-    $ui.Wifi = @{ Page = $page; ScanNets = $btnScanW; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
+    $ui.Wifi = @{ Page = $page; ScanNets = $btnScanW; Trust = $btnTrust; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
 
     $ui
 }
@@ -890,5 +944,5 @@ function New-NtMonitorBitmap {
     $bmp
 }
 
-Export-ModuleMember -Function New-NtIspReport, Invoke-NtDrawHourGrid, Invoke-NtDrawHealth, Invoke-NtDrawPath, Invoke-NtDrawWifi, New-NtMonitorTabs, Invoke-NtPaintMonitorCanvas,
+Export-ModuleMember -Function Invoke-NtCheckRows, New-NtIspReport, Invoke-NtDrawHourGrid, Invoke-NtDrawHealth, Invoke-NtDrawPath, Invoke-NtDrawWifi, New-NtMonitorTabs, Invoke-NtPaintMonitorCanvas,
     New-NtMonitorBitmap, ConvertTo-NtDouble

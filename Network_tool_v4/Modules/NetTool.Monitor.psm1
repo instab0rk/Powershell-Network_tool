@@ -72,6 +72,13 @@ function New-NtMonitorState {
         RouterUptime = -1
         LastDhcp     = ''
         MacHist      = @{}
+        KnownAps     = @{}
+        # remote alerts, change log, daily summary
+        RemoteQueue  = (New-Object System.Collections.ArrayList)
+        Changes      = (New-Object System.Collections.ArrayList)
+        LastValues   = @{}
+        ChangeTick   = [DateTime]::MinValue
+        LastSummary  = ''
         DupIP        = @{}
     }
 }
@@ -104,13 +111,62 @@ function Add-NtAlert {
             [System.IO.File]::AppendAllText($alertPath, ('{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level.ToUpper(), $Text, [Environment]::NewLine))
         }
     } catch { }
-    if ($m.NotifyOn -and $null -ne $m.Notify -and $Level -ne 'info') {
+    # routing: alert type switches, quiet hours, minimum levels (Settings tab)
+    $set = $State.Settings
+    $cat = Get-NtAlertCategory $Text
+    $catOn = $true
+    $quiet = $false
+    $deskOn = $true
+    $deskMin = 'warn'
+    $remMin = 'warn'
+    if ($null -ne $set) {
+        $ck = 'Cat_' + $cat
+        if ($set.Contains($ck)) { $catOn = [bool]$set[$ck] }
+        $quiet = Test-NtQuietHours $set
+        $deskOn = [bool]$set['DesktopNotify']
+        $deskMin = [string]$set['DesktopMinLevel']
+        $remMin = [string]$set['RemoteMinLevel']
+    }
+    $rank = @{ info = 0; warn = 1; bad = 2 }
+    $lv = [int]$rank[$Level]
+    $deskMinV = 1; if ($rank.ContainsKey($deskMin)) { $deskMinV = [int]$rank[$deskMin] }
+    $remMinV = 1; if ($rank.ContainsKey($remMin)) { $remMinV = [int]$rank[$remMin] }
+    $quietBlocks = ($quiet -and $Level -ne 'bad')
+    if ($catOn -and -not $quietBlocks -and $m.NotifyOn -and $deskOn -and $null -ne $m.Notify -and $lv -ge $deskMinV) {
         try {
-            $icon = [System.Windows.Forms.ToolTipIcon]::Warning
+            $icon = [System.Windows.Forms.ToolTipIcon]::Info
+            if ($Level -eq 'warn') { $icon = [System.Windows.Forms.ToolTipIcon]::Warning }
             if ($Level -eq 'bad') { $icon = [System.Windows.Forms.ToolTipIcon]::Error }
             $m.Notify.ShowBalloonTip(6000, 'Network tool', $Text, $icon)
         } catch { }
     }
+    if ($catOn -and -not $quietBlocks -and $lv -ge $remMinV -and $null -ne $m.RemoteQueue) {
+        [void]$m.RemoteQueue.Add(@{ Time = (Get-Date); Level = $Level; Text = $Text })
+    }
+}
+
+# Which "alert type" switch in Settings an alert belongs to (by its wording).
+function Get-NtAlertCategory {
+    param([string]$Text)
+    if ($Text -match 'unreachable|stopped answering|lookups failing|back after|WAN connection restarted') { return 'Outages' }
+    if ($Text -match '^New device|Device left|back online| moved from ') { return 'Devices' }
+    if ($Text -match '^Service ') { return 'Services' }
+    if ($Text -match 'Wi-Fi|access point|Evil twin|encryption|roamed') { return 'Wifi' }
+    if ($Text -match 'Link speed|^Adapter |packet errors') { return 'Adapters' }
+    if ($Text -match '^Changed: ') { return 'Changes' }
+    'Security'
+}
+
+function Test-NtQuietHours {
+    param($Settings)
+    try {
+        if (-not [bool]$Settings['QuietEnabled']) { return $false }
+        $from = [TimeSpan]::Parse([string]$Settings['QuietFrom'])
+        $to = [TimeSpan]::Parse([string]$Settings['QuietTo'])
+        $now = (Get-Date).TimeOfDay
+        if ($from -le $to) { return ($now -ge $from -and $now -lt $to) }
+        return ($now -ge $from -or $now -lt $to)       # over midnight, e.g. 23:00-07:00
+    } catch { $false }
 }
 
 # ============================================================================ outage timeline
@@ -783,10 +839,10 @@ function Update-NtInventory {
                 }
             } else {
                 $e = $m.Inventory[$key]
-                if ([string]$e.IP -ne $ip -and [string]$e.IP -ne '' -and $e.Present -eq $true) {
+                if ($m.InvBaseline -and [string]$e.IP -ne $ip -and [string]$e.IP -ne '' -and $e.Present -eq $true) {
                     Add-NtAlert -State $State -Level 'info' -Text ('{0} moved from {1} to {2}' -f (Get-NtDeviceDisplayName $e), $e.IP, $ip)
                 }
-                if ($e.Present -eq $false) {
+                if ($m.InvBaseline -and $e.Present -eq $false) {
                     Add-NtAlert -State $State -Level 'info' -Text ('{0} is back online at {1}' -f (Get-NtDeviceDisplayName $e), $ip)
                 }
                 $e.IP = $ip
@@ -834,6 +890,27 @@ function Update-NtInventory {
     $m.InvBaseline = $true
     $m.Ver = [int]$m.Ver + 1
     Save-NtInventory -State $State
+    try { Update-NtArpPoisonCheck -State $State } catch { Write-NtLog -Level Warn -Message ('ARP check: {0}' -f $_.Exception.Message) }
+}
+
+# After a network change: forget per-network baselines so the new network is learned quietly
+# (no "new device" flood, no false "router MAC changed" / "DHCP server changed" / "uptime reset").
+# Long-term history, inventory and labels are kept.
+function Reset-NtNetworkContext {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    foreach ($e in @($m.Inventory.Values)) { $e.Present = $false }
+    $m.InvBaseline = $false
+    $m.MacByIP = @{}
+    $m.MacHist = @{}
+    $m.DupIP = @{}
+    $m.RouterUptime = -1
+    $m.LastDhcp = ''
+    $m.LastCounts = @{}
+    $m.Checks = [ordered]@{}
+    $m.ChecksTime = [DateTime]::MinValue
+    $m.Ver = [int]$m.Ver + 1
 }
 
 function Set-NtDeviceLabel {
@@ -883,12 +960,14 @@ function ConvertFrom-NtNetshNetworks {
     $out = New-Object System.Collections.ArrayList
     $ssid = ''
     $auth = ''
+    $cipher = ''
     $cur = $null
     foreach ($line in $Lines) {
-        if ($line -match '^SSID\s+\d+\s*:\s*(.*)$') { $ssid = $Matches[1].Trim(); $auth = ''; $cur = $null; continue }
-        if ($line -match '^\s+\S.*?:\s*(WPA\S*|WEP|Open|.*Personal|.*Enterprise)\s*$' -and $null -eq $cur) { $auth = $Matches[1].Trim() }
+        if ($line -match '^SSID\s+\d+\s*:\s*(.*)$') { $ssid = $Matches[1].Trim(); $auth = ''; $cipher = ''; $cur = $null; continue }
+        if ($null -eq $cur -and $line -match '^\s+\S.*?:\s*(WPA\S*|WEP|Open|\u00C5pen|Offen|Abierta|Ouvert\S*|.*Personal|.*Enterprise|.*Transition\S*)\s*$') { $auth = $Matches[1].Trim() }
+        if ($null -eq $cur -and $line -match '^\s+\S.*?:\s*(CCMP|GCMP\S*|TKIP|WEP|None|Ingen|Aucun\S*|Keine)\s*$') { $cipher = $Matches[1].Trim() }
         if ($line -match '^\s+BSSID\s+\d+\s*:\s*(([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})') {
-            $cur = @{ SSID = $ssid; BSSID = $Matches[1].ToLower(); Signal = 0; Channel = 0; Radio = ''; Auth = $auth; Band = '' }
+            $cur = @{ SSID = $ssid; BSSID = $Matches[1].ToLower(); Signal = 0; Channel = 0; Radio = ''; Auth = $auth; Cipher = $cipher; Band = '' }
             [void]$out.Add($cur)
             continue
         }
@@ -911,7 +990,7 @@ function ConvertFrom-NtNetshNetworks {
 function Get-NtWifiSummary {
     [CmdletBinding()]
     param($Info)
-    $r = @{ SSID = ''; BSSID = ''; Signal = -1; Channel = 0; Radio = ''; Rx = 0.0; Tx = 0.0; Auth = ''; Band = '' }
+    $r = @{ SSID = ''; BSSID = ''; Signal = -1; Channel = 0; Radio = ''; Rx = 0.0; Tx = 0.0; Auth = ''; Cipher = ''; Band = '' }
     if ($null -eq $Info) { return $r }
     foreach ($k in @($Info.Keys)) {
         $v = [string]$Info[$k]
@@ -923,7 +1002,10 @@ function Get-NtWifiSummary {
         elseif ($kl -match 'channel|kanal|canal') { $r.Channel = ConvertTo-NtInt $v 0 }
         elseif ($kl -match 'receive|mottak|recep|empfang') { $r.Rx = [double](ConvertTo-NtInt ($v -replace '[^\d].*$', '') 0) }
         elseif ($kl -match 'transmit|overf|sende|transm') { $r.Tx = [double](ConvertTo-NtInt ($v -replace '[^\d].*$', '') 0) }
-        elseif ($kl -match 'authentication|godkjenning|autentiser') { $r.Auth = $v }
+        elseif ($kl -match 'authentication|godkjenning|autentiser|authentifi') { $r.Auth = $v }
+        elseif ($v -match '^(CCMP|GCMP\S*|TKIP|WEP|None|Ingen)$' -and ($r.Cipher -eq '' -or $kl -match '^(cipher|chiffer|kryptering)$')) { $r.Cipher = $v }
+        elseif ($kl -match 'cipher|chiff|kryptering|cifrado|verschl|akm') { }      # e.g. Windows 11 "AKM and cipher: [ akm = ... ]" - not needed
+        elseif ($r.Auth -eq '' -and $v -match '^(WPA\S*|WEP|Open|\u00C5pen|Offen|.*Personal|.*Enterprise)$') { $r.Auth = $v }
         elseif ($v -match '^[256](\.\d)?\s*GHz$') { $r.Band = $v }
     }
     if ($r.Band -eq '' -and $r.Channel -gt 0) { if ($r.Channel -le 14) { $r.Band = '2.4 GHz' } else { $r.Band = '5 GHz' } }
@@ -956,6 +1038,7 @@ function Merge-NtWifiSample {
         $w.Networks = @($Result.Networks)
         $w.NetTime = Get-Date
     }
+    try { Update-NtWifiSecurity -State $State } catch { Write-NtLog -Level Warn -Message ('Wi-Fi security: {0}' -f $_.Exception.Message) }
     $State.Mon.Ver = [int]$State.Mon.Ver + 1
 }
 
@@ -1320,24 +1403,194 @@ function Import-NtSpeedHistory {
 
 # ============================================================================ network checks (results from NetTool.Checks)
 
+# Stores one check result (Key, Name, Status, Value, Detail) and raises an alert when it turns
+# warn/bad, or a note when it recovers.
+function Set-NtCheck {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Check)
+    $m = $State.Mon
+    $c = $Check
+    $key = [string]$c.Key
+    $prev = $null
+    if ($m.Checks.Contains($key)) { $prev = $m.Checks[$key] }
+    $isProblem = ([string]$c.Status -eq 'warn' -or [string]$c.Status -eq 'bad')
+    $wasProblem = ($null -ne $prev -and ([string]$prev.Status -eq 'warn' -or [string]$prev.Status -eq 'bad'))
+    if ($isProblem -and ($null -eq $prev -or [string]$prev.Status -ne [string]$c.Status)) {
+        Add-NtAlert -State $State -Level ([string]$c.Status) -Text ('{0}: {1} - {2}' -f $c.Name, $c.Value, $c.Detail)
+    } elseif ($wasProblem -and -not $isProblem -and [string]$c.Status -eq 'ok') {
+        Add-NtAlert -State $State -Level 'info' -Text ('{0}: back to normal' -f $c.Name)
+    }
+    $m.Checks[$key] = $c
+    $m.Ver = [int]$m.Ver + 1
+}
+
+function New-NtCheckItem {
+    param([string]$Key, [string]$Name, [string]$Status, [string]$Value, [string]$Detail)
+    [pscustomobject]@{ Key = $Key; Name = $Name; Status = $Status; Value = $Value; Detail = $Detail }
+}
+
+# ============================================================================ ARP poisoning
+
+# One MAC address answering for several IPs. When one of those IPs is the router, someone is very
+# likely impersonating it (man in the middle). Runs after every scan.
+function Update-NtArpPoisonCheck {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $byMac = @{}
+    foreach ($s in @($State.Topology.Subnets)) {
+        foreach ($d in (@($s.Hosts) + $s.Hub)) {
+            if ([string]$d.Role -eq 'This PC') { continue }
+            $mac = ([string]$d.Mac).ToUpper().Replace(':', '-')
+            if ($mac -notmatch '^([0-9A-F]{2}-){5}[0-9A-F]{2}$') { continue }
+            if ($mac -eq 'FF-FF-FF-FF-FF-FF' -or $mac -eq '00-00-00-00-00-00') { continue }
+            if (([Convert]::ToInt32($mac.Substring(0, 2), 16) -band 1) -eq 1) { continue }      # multicast
+            if (-not $byMac.ContainsKey($mac)) { $byMac[$mac] = New-Object System.Collections.ArrayList }
+            if (-not $byMac[$mac].Contains([string]$d.IP)) { [void]$byMac[$mac].Add([string]$d.IP) }
+        }
+    }
+    $gw = [string]$State.GwIP
+    $shared = @($byMac.Keys | Where-Object { $byMac[$_].Count -gt 1 })
+    if ($shared.Count -eq 0) {
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'arppoison' 'ARP poisoning' 'ok' 'none' 'Every MAC address answers for one IP only')
+        return
+    }
+    $gwHit = @($shared | Where-Object { $byMac[$_].Contains($gw) })
+    $parts = @($shared | ForEach-Object { '{0} -> {1}' -f $_, (@($byMac[$_]) -join ', ') })
+    if ($gwHit.Count -gt 0) {
+        $others = @($byMac[$gwHit[0]] | Where-Object { $_ -ne $gw })
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'arppoison' 'ARP poisoning' 'bad' 'ROUTER IMPERSONATED' ('The router {0} has the same MAC address as {1}: that device is probably intercepting your traffic (ARP spoofing). Unplug/identify it. {2}' -f $gw, ($others -join ', '), ($parts -join '; ')))
+    } else {
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'arppoison' 'ARP poisoning' 'warn' ('{0} shared MAC(s)' -f $shared.Count) ('One MAC answers for several IPs: {0}. Can be ARP poisoning, but also a Wi-Fi extender in bridge mode or a VM host.' -f ($parts -join '; ')))
+    }
+}
+
+# ============================================================================ Wi-Fi security
+
+# Rank: 0 open, 1 WEP, 2 WPA/TKIP, 3 WPA2-AES, 4 WPA3/Enterprise, -1 unknown.
+function Get-NtWifiSecRating {
+    [CmdletBinding()]
+    param([string]$Auth, [string]$Cipher = '')
+    $a = [string]$Auth
+    $c = [string]$Cipher
+    $rank = -1; $label = 'unknown'
+    if ($a -match '(?i)WPA3|SAE|OWE') { $rank = 4; $label = 'WPA3' }
+    elseif ($a -match '(?i)Enterprise|802\.1X') { $rank = 4; $label = 'WPA2-Enterprise' }
+    elseif ($a -match '(?i)WPA2') { $rank = 3; $label = 'WPA2' }
+    elseif ($a -match '(?i)^WPA') { $rank = 2; $label = 'WPA (old)' }
+    elseif ($a -match '(?i)WEP' -or $c -match '(?i)^WEP') { $rank = 1; $label = 'WEP' }
+    elseif ($a -match '(?i)Open|\u00C5pen|Offen|Abierta|Ouvert') { $rank = 0; $label = 'OPEN' }
+    if ($rank -ge 2 -and $c -match '(?i)TKIP') { $rank = 2; $label = $label + ' with TKIP' }
+    if ($c -ne '' -and $rank -ge 3) { $label = '{0} ({1})' -f $label, $c }
+    @{ Rank = $rank; Label = $label }
+}
+
+function Import-NtKnownAps {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $State.Mon.KnownAps = @{}
+    try {
+        $f = Get-NtDataFile -State $State -Name 'wifi-aps.json'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $o = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+            foreach ($p in $o.PSObject.Properties) {
+                $list = New-Object System.Collections.ArrayList
+                foreach ($b in @($p.Value | ForEach-Object { $_ })) { [void]$list.Add(([string]$b).ToLower()) }
+                $State.Mon.KnownAps[$p.Name] = $list
+            }
+        }
+    } catch { Write-NtLog -Level Warn -Message ('wifi-aps.json: {0}' -f $_.Exception.Message) }
+}
+
+function Save-NtKnownAps {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'wifi-aps.json'
+        if (-not $f) { return }
+        $h = [ordered]@{}
+        foreach ($k in @($State.Mon.KnownAps.Keys | Sort-Object)) { $h[$k] = @($State.Mon.KnownAps[$k]) }
+        [System.IO.File]::WriteAllText($f, ([pscustomobject]$h | ConvertTo-Json -Depth 3))
+    } catch { Write-NtLog -Level Warn -Message ('Could not save wifi-aps.json: {0}' -f $_.Exception.Message) }
+}
+
+# Accept every access point currently broadcasting your network name (e.g. after adding a mesh node).
+function Set-NtTrustCurrentAps {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $sum = Get-NtWifiSummary $State.Mon.Wifi.Info
+    if ($sum.SSID -eq '') { return 0 }
+    if (-not $State.Mon.KnownAps.ContainsKey($sum.SSID)) { $State.Mon.KnownAps[$sum.SSID] = New-Object System.Collections.ArrayList }
+    $list = $State.Mon.KnownAps[$sum.SSID]
+    $n = 0
+    $all = @(@($State.Mon.Wifi.Networks | Where-Object { [string]$_.SSID -eq $sum.SSID } | ForEach-Object { ([string]$_.BSSID).ToLower() }) + $sum.BSSID.ToLower())
+    foreach ($b in $all) { if ($b -ne '' -and -not $list.Contains($b)) { [void]$list.Add($b); $n++ } }
+    Save-NtKnownAps -State $State
+    Update-NtWifiSecurity -State $State
+    Write-NtLog -Message ('Trusted {0} more access point(s) for "{1}"' -f $n, $sum.SSID)
+    $n
+}
+
+# Encryption of your own network, evil twins (unknown access points with your network name, or
+# weaker security than yours), and weak networks nearby.
+function Update-NtWifiSecurity {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $w = $m.Wifi
+    if ($null -eq $m.KnownAps) { $m.KnownAps = @{} }
+    $sum = Get-NtWifiSummary $w.Info
+    if (-not $w.Present -or $sum.SSID -eq '') { return }
+
+    $own = Get-NtWifiSecRating -Auth $sum.Auth -Cipher $sum.Cipher
+    $st = 'unknown'; $detail = ('Could not read the security type of "{0}"' -f $sum.SSID)
+    switch ([int]$own.Rank) {
+        0 { $st = 'bad'; $detail = 'Your Wi-Fi has no password/encryption: anyone nearby can join and read unencrypted traffic. Turn on WPA2 or WPA3 in the router.' }
+        1 { $st = 'bad'; $detail = 'WEP can be cracked in minutes. Switch the router to WPA2-AES or WPA3.' }
+        2 { $st = 'warn'; $detail = 'WPA/TKIP is outdated and weak. Switch the router to WPA2-AES (CCMP) or WPA3.' }
+        3 { $st = 'ok'; $detail = 'WPA2 with AES is fine. WPA3 is stronger if all your devices support it.' }
+        4 { $st = 'ok'; $detail = 'Strong encryption.' }
+    }
+    Set-NtCheck -State $State -Check (New-NtCheckItem 'wifisec' 'Wi-Fi encryption' $st ('"{0}": {1}' -f $sum.SSID, $own.Label) $detail)
+
+    if ($w.NetTime -le [DateTime]::MinValue) { return }        # no nearby scan yet
+    $same = @($w.Networks | Where-Object { [string]$_.SSID -eq $sum.SSID })
+    if (-not $m.KnownAps.ContainsKey($sum.SSID)) {
+        # first sighting: learn the access points that are there now
+        $list = New-Object System.Collections.ArrayList
+        foreach ($n in $same) { [void]$list.Add(([string]$n.BSSID).ToLower()) }
+        if ($sum.BSSID -ne '' -and -not $list.Contains($sum.BSSID.ToLower())) { [void]$list.Add($sum.BSSID.ToLower()) }
+        $m.KnownAps[$sum.SSID] = $list
+        Save-NtKnownAps -State $State
+        Write-NtLog -Message ('Learned {0} access point(s) for "{1}"' -f $list.Count, $sum.SSID)
+    }
+    $known = $m.KnownAps[$sum.SSID]
+    $unknown = @($same | Where-Object { -not $known.Contains(([string]$_.BSSID).ToLower()) })
+    if ($unknown.Count -eq 0) {
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'eviltwin' 'Evil twin' 'ok' 'none' ('{0} access point(s) broadcast "{1}", all known' -f [Math]::Max($same.Count, 1), $sum.SSID))
+    } else {
+        $weaker = @($unknown | Where-Object { $r = Get-NtWifiSecRating -Auth ([string]$_.Auth) -Cipher ([string]$_.Cipher); $r.Rank -ge 0 -and $own.Rank -ge 0 -and $r.Rank -lt $own.Rank })
+        $desc = @($unknown | ForEach-Object { '{0} ch {1} {2}% {3}' -f $_.BSSID, $_.Channel, $_.Signal, (Get-NtWifiSecRating -Auth ([string]$_.Auth) -Cipher ([string]$_.Cipher)).Label }) -join '; '
+        if ($weaker.Count -gt 0) {
+            Set-NtCheck -State $State -Check (New-NtCheckItem 'eviltwin' 'Evil twin' 'bad' 'WEAKER COPY' ('An access point uses your network name with weaker security - a classic fake hotspot to capture passwords: {0}. Do not connect to it.' -f $desc))
+        } else {
+            Set-NtCheck -State $State -Check (New-NtCheckItem 'eviltwin' 'Evil twin' 'warn' ('{0} unknown AP(s)' -f $unknown.Count) ('New access point(s) broadcasting "{0}": {1}. If you added a mesh node/extender, press "Trust current access points" on the Wi-Fi tab.' -f $sum.SSID, $desc))
+        }
+    }
+    $weak = @($w.Networks | Where-Object { [string]$_.SSID -ne $sum.SSID -and (Get-NtWifiSecRating -Auth ([string]$_.Auth) -Cipher ([string]$_.Cipher)).Rank -in 0, 1 })
+    if ($weak.Count -gt 0) {
+        $names = @($weak | ForEach-Object { [string]$_.SSID } | Select-Object -Unique | Select-Object -First 8) -join ', '
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'weaknear' 'Open / WEP networks nearby' 'info' ([string]$weak.Count) ('Avoid joining these: ' + $names))
+    } else {
+        Set-NtCheck -State $State -Check (New-NtCheckItem 'weaknear' 'Open / WEP networks nearby' 'ok' 'none' 'All nearby networks use WPA2 or better')
+    }
+}
+
 function Merge-NtChecksResult {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, $Result)
     if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Items']) { return }
     $m = $State.Mon
-    foreach ($c in @($Result.Items)) {
-        $key = [string]$c.Key
-        $prev = $null
-        if ($m.Checks.Contains($key)) { $prev = $m.Checks[$key] }
-        $isProblem = ([string]$c.Status -eq 'warn' -or [string]$c.Status -eq 'bad')
-        $wasProblem = ($null -ne $prev -and ([string]$prev.Status -eq 'warn' -or [string]$prev.Status -eq 'bad'))
-        if ($isProblem -and ($null -eq $prev -or [string]$prev.Status -ne [string]$c.Status)) {
-            Add-NtAlert -State $State -Level ([string]$c.Status) -Text ('{0}: {1} - {2}' -f $c.Name, $c.Value, $c.Detail)
-        } elseif ($wasProblem -and -not $isProblem -and [string]$c.Status -eq 'ok') {
-            Add-NtAlert -State $State -Level 'info' -Text ('{0}: back to normal' -f $c.Name)
-        }
-        $m.Checks[$key] = $c
-    }
+    foreach ($c in @($Result.Items)) { Set-NtCheck -State $State -Check $c }
     # router WAN restarts: uptime went backwards
     $raw = $Result.Router
     if ($null -ne $raw -and [int]$raw.Uptime -ge 0) {
@@ -1427,6 +1680,148 @@ function Get-NtSpeedTestsSince {
     $out.ToArray()
 }
 
+
+# ============================================================================ change log + persisted last values
+
+function Import-NtLastState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    try {
+        $f = Get-NtDataFile -State $State -Name 'last-state.json'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $o = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+            if ($null -ne $o.Values) { foreach ($p in $o.Values.PSObject.Properties) { $m.LastValues[$p.Name] = [string]$p.Value } }
+            if ($null -ne $o.LastSummary) { $m.LastSummary = [string]$o.LastSummary }
+        }
+    } catch { }
+    try {
+        $f = Get-NtDataFile -State $State -Name 'changes.log'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            foreach ($line in @(Get-Content -LiteralPath $f -Tail 40)) {
+                $p = $line.Split('|')
+                if ($p.Count -lt 3) { continue }
+                $t = [DateTime]::MinValue
+                if (-not [DateTime]::TryParseExact($p[0].Trim(), 'yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$t)) { continue }
+                $ft = ($p[2..($p.Count - 1)] -join '|').Trim()
+                $from = ''; $to = $ft
+                if ($ft -match '^(.*?) -> (.*)$') { $from = $Matches[1]; $to = $Matches[2] }
+                [void]$m.Changes.Insert(0, [pscustomobject]@{ Time = $t; What = $p[1].Trim(); From = $from; To = $to })
+            }
+        }
+    } catch { }
+}
+
+function Save-NtLastState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'last-state.json'
+        if (-not $f) { return }
+        $o = [pscustomobject]@{ Values = [pscustomobject]$State.Mon.LastValues; LastSummary = [string]$State.Mon.LastSummary }
+        [System.IO.File]::WriteAllText($f, ($o | ConvertTo-Json -Depth 3))
+    } catch { }
+}
+
+# Every 10 s: notice when public IP, gateway, DNS servers, Wi-Fi network, access point or DHCP server
+# change (also across restarts: the last values are kept in Data\last-state.json).
+function Update-NtChangeLog {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    if (($now - $m.ChangeTick).TotalSeconds -lt 10) { return }
+    $m.ChangeTick = $now
+    $wifi = Get-NtWifiSummary $m.Wifi.Info
+    $dns = (@($State.IntelNets | ForEach-Object { @($_.Dns) } | Where-Object { $_ } | Sort-Object -Unique) -join ', ')
+    $pub = ''
+    if ($null -ne $State.Public -and $State.Public.Found) { $pub = [string]$State.Public.IP }
+    $cur = [ordered]@{
+        'Public IP'     = $pub
+        'Gateway'       = [string]$State.GwIP
+        'DNS servers'   = $dns
+        'DHCP server'   = [string]$m.LastDhcp
+        'Wi-Fi network' = [string]$wifi.SSID
+        'Access point'  = [string]$wifi.BSSID
+    }
+    $levels = @{ 'Public IP' = 'info'; 'Gateway' = 'warn'; 'DNS servers' = 'warn'; 'DHCP server' = 'warn'; 'Wi-Fi network' = 'info'; 'Access point' = 'info' }
+    $changed = $false
+    foreach ($k in @($cur.Keys)) {
+        $v = [string]$cur[$k]
+        if ($v -eq '') { continue }
+        $prev = ''
+        if ($m.LastValues.ContainsKey($k)) { $prev = [string]$m.LastValues[$k] }
+        if ($prev -ne $v) {
+            $m.LastValues[$k] = $v
+            $changed = $true
+            if ($prev -eq '') { continue }          # first time we see it: baseline, not a change
+            $entry = [pscustomobject]@{ Time = $now; What = $k; From = $prev; To = $v }
+            [void]$m.Changes.Insert(0, $entry)
+            while ($m.Changes.Count -gt 100) { $m.Changes.RemoveAt($m.Changes.Count - 1) }
+            try {
+                $f = Get-NtDataFile -State $State -Name 'changes.log'
+                if ($f) { [System.IO.File]::AppendAllText($f, ('{0} | {1} | {2} -> {3}{4}' -f $now.ToString('yyyy-MM-dd HH:mm:ss'), $k, $prev, $v, [Environment]::NewLine)) }
+            } catch { }
+            Add-NtAlert -State $State -Level ([string]$levels[$k]) -Text ('Changed: {0} {1} -> {2}' -f $k, $prev, $v)
+        }
+    }
+    if ($changed) { Save-NtLastState -State $State; $m.Ver = [int]$m.Ver + 1 }
+}
+
+# ============================================================================ daily summary
+
+function Get-NtDailySummary {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [DateTime]$Day = ((Get-Date).Date.AddDays(-1)))
+    $m = $State.Mon
+    $date = $Day.ToString('yyyy-MM-dd')
+    $lines = New-Object System.Collections.ArrayList
+    $short = New-Object System.Collections.ArrayList
+    $d = $null
+    if ($m.Days.ContainsKey($date)) { $d = $m.Days[$date] }
+    if ($null -ne $d -and [int]$d.Minutes -gt 0) {
+        $avail = 100.0 * ([int]$d.Minutes - [int]$d.DownMin) / [int]$d.Minutes
+        $n = [long]$d.NetOk + [long]$d.NetLost
+        $loss = 0.0; if ($n -gt 0) { $loss = 100.0 * [long]$d.NetLost / $n }
+        $avg = 0.0; if ([long]$d.NetOk -gt 0) { $avg = [double]$d.NetSum / [long]$d.NetOk }
+        $gn = [long]$d.GwOk + [long]$d.GwLost
+        $gl = 0.0; if ($gn -gt 0) { $gl = 100.0 * [long]$d.GwLost / $gn }
+        [void]$lines.Add(('Internet up {0:N2} % ({1} min down, monitored {2:N1} h), loss {3:N2} %, avg ping {4:N0} ms; router loss {5:N2} %' -f $avail, $d.DownMin, ($d.Minutes / 60.0), $loss, $avg, $gl))
+        [void]$short.Add(('up {0:N1} %' -f $avail))
+    } else {
+        [void]$lines.Add('No monitoring data for that day (the tool was not running).')
+    }
+    $outs = @(Get-NtOutagesSince -State $State -Since $Day | Where-Object { ([DateTime]$_.Start) -lt $Day.AddDays(1) })
+    if ($outs.Count -gt 0) {
+        $tot = 0; foreach ($o in $outs) { $tot += [int]$o.Seconds }
+        [void]$lines.Add(('Outages: {0} ({1} in total): {2}' -f $outs.Count, (Format-NtDuration $tot), ((@($outs | Select-Object -First 5 | ForEach-Object { '{0} {1} {2}' -f ([DateTime]$_.Start).ToString('HH:mm'), $_.Scope, (Format-NtDuration ([int]$_.Seconds)) })) -join '; ')))
+        [void]$short.Add(('{0} outage(s)' -f $outs.Count))
+    } else { [void]$lines.Add('Outages: none') }
+    $tests = @(Get-NtSpeedTestsSince -State $State -Since $Day | Where-Object { $_.Time -lt $Day.AddDays(1).ToString('yyyy-MM-dd') })
+    if ($tests.Count -gt 0) {
+        $dn = @($tests | ForEach-Object { [double]([string]$_.DownMbps).Replace(',', '.') }) | Measure-Object -Average
+        $up = @($tests | ForEach-Object { [double]([string]$_.UpMbps).Replace(',', '.') }) | Measure-Object -Average
+        [void]$lines.Add(('Speed: {0} test(s), avg {1:N0}/{2:N0} Mbit/s' -f $tests.Count, $dn.Average, $up.Average))
+        [void]$short.Add(('{0:N0}/{1:N0} Mbit/s' -f $dn.Average, $up.Average))
+    }
+    $new = @($m.Inventory.Values | Where-Object { ([DateTime]$_.FirstSeen).Date -eq $Day.Date })
+    if ($new.Count -gt 0) {
+        [void]$lines.Add(('New devices: {0}' -f ((@($new | ForEach-Object { $n2 = [string]$_.Label; if ($n2 -eq '') { $n2 = [string]$_.Name }; if ($n2 -eq '') { $n2 = [string]$_.Vendor }; '{0} ({1})' -f $n2, $_.IP })) -join ', ')))
+        [void]$short.Add(('{0} new device(s)' -f $new.Count))
+    }
+    $alerts = @($m.Alerts | Where-Object { ([DateTime]$_.Time).Date -eq $Day.Date -and [string]$_.Level -ne 'info' })
+    if ($alerts.Count -gt 0) { [void]$lines.Add(('Warnings/alerts: {0} (latest: {1})' -f $alerts.Count, $alerts[0].Text)) }
+    $chg = @($m.Changes | Where-Object { ([DateTime]$_.Time).Date -eq $Day.Date })
+    if ($chg.Count -gt 0) { [void]$lines.Add(('Changes: ' + ((@($chg | ForEach-Object { '{0} {1} -> {2}' -f $_.What, $_.From, $_.To })) -join '; '))) }
+    $checks = @($m.Checks.Values | Where-Object { [string]$_.Status -eq 'bad' -or [string]$_.Status -eq 'warn' })
+    if ($checks.Count -gt 0) { [void]$lines.Add(('Open issues now: ' + ((@($checks | ForEach-Object { '{0}: {1}' -f $_.Name, $_.Value })) -join '; '))) }
+    @{
+        Title = ('Network summary for {0} ({1})' -f $Day.ToString('ddd yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture), [Environment]::MachineName)
+        Short = (($short.ToArray()) -join ', ')
+        Text  = (($lines.ToArray()) -join "`n")
+    }
+}
+
 # ============================================================================ startup
 
 function Initialize-NtMonitor {
@@ -1436,9 +1831,11 @@ function Initialize-NtMonitor {
     Import-NtInventory -State $State
     Import-NtServices -State $State
     Import-NtSpeedHistory -State $State
+    Import-NtKnownAps -State $State
+    Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

@@ -52,7 +52,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' -and 
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -84,6 +84,18 @@ $State.Runspaces = @{
 # monitoring: Data folder holds devices.json, services.json, speed-history.csv, outages.csv, alerts.log
 $dataDir = Join-Path $root 'Data'
 Initialize-NtMonitor -State $State -DataDir $dataDir
+
+# settings: Data\settings.json over defaults; launch parameters given explicitly win for this session
+$overrides = @{}
+if ($PSBoundParameters.ContainsKey('Interval')) { $overrides['ScanInterval'] = $Interval }
+if ($PSBoundParameters.ContainsKey('ProbeHost')) { $overrides['ProbeHost'] = $ProbeHost }
+if ($PSBoundParameters.ContainsKey('SpeedTestHours')) { $overrides['SpeedTestHours'] = $SpeedTestHours }
+[void](Initialize-NtAppSettings -State $State -Overrides $overrides)
+if ([double]$State.Settings.SpeedTestHours -le 0) { $State.Settings.SpeedTestHours = 24 }
+if ([int]$State.Settings.ScanInterval -lt 10) { $State.Settings.ScanInterval = 30 }
+$State.ProbeHost = [string]$State.Settings.ProbeHost
+$State.Hooks = @{}
+$State.Sched = @{ NextAutoSpeed = (Get-Date).AddHours([double]$State.Settings.SpeedTestHours); AppliedHours = [double]$State.Settings.SpeedTestHours }
 $libDir = $WebView2Dir
 if (-not $libDir) { $libDir = Join-Path $root 'Libs\WebView2' }
 $userData = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'NetworkTool\WebView2'
@@ -108,9 +120,13 @@ $script:ChecksJob = $null
 $script:LastChecks = (Get-Date).AddSeconds(-240)       # first network checks about a minute after start
 $script:LastMtu = [DateTime]::MinValue
 $script:TrayHintShown = $false
+$script:NetSig = ''              # adapters / IPs / gateways last seen (network-change detection)
+$script:NetSigPending = ''
+$script:NetSigSince = [DateTime]::MinValue
+$script:NetSigTick = [DateTime]::MinValue
+$script:LastSsid = ''
+$script:RescanNow = $false
 $script:ReallyExit = $false
-if ($SpeedTestHours -le 0) { $SpeedTestHours = 24 }
-$script:NextAutoSpeed = (Get-Date).AddHours($SpeedTestHours)
 
 # vendor lookup: loads oui.txt (full IEEE list) from the project folder when present
 [void](Get-NtVendor -Mac '' -OuiPath (Join-Path $root 'oui.txt'))
@@ -151,7 +167,7 @@ $btnScan = New-Object System.Windows.Forms.Button
 $btnScan.Text = 'Scan now'
 $btnScan.Width = 80
 $btnScan.FlatStyle = [System.Windows.Forms.FlatStyle]::System
-$chkAuto  = New-ToolbarCheck ('Auto-scan ({0} s)' -f $Interval) $true
+$chkAuto  = New-ToolbarCheck ('Auto-scan ({0} s)' -f $State.Settings.ScanInterval) $true
 $chkSweep = New-ToolbarCheck 'Ping sweep' (-not $NoSweep)
 $chkPub   = New-ToolbarCheck 'Public IP' (-not $NoPublicIP)
 $chkPause = New-ToolbarCheck 'Pause scans during web tests' $true
@@ -231,6 +247,13 @@ $pageHealth = $mon.Health.Page
 $pagePath = $mon.Path.Page
 $pageWifi = $mon.Wifi.Page
 
+# ping graph and settings tabs
+$pagePing = New-NtPingGraphTab -State $State -Spec ([string]$State.Settings.PingTargets)
+$pageSettings = New-NtSettingsTab -State $State
+
+# tools tab: Wake-on-LAN, port scan, DNS, IP info, subnet calc, LAN speed, walk test, capture
+$pageTools = New-NtToolsTab -State $State
+
 # web tabs (Edge / WebView2)
 $pageSpeed  = New-NtWebTab -State $State -Title 'Speedtest' -Url 'https://www.speedtest.net/'
 $pagePacket = New-NtWebTab -State $State -Title 'Packet loss' -Url 'https://packetlosstest.com/'
@@ -252,7 +275,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pageHealth, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pageHealth, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
 
 $form.Controls.AddRange(@($tabs, $status))              # Fill control first; the header is added after theming
 
@@ -278,6 +301,15 @@ $mon.Path.Target.BackColor = $inputBack
 $mon.Path.Target.ForeColor = $cText
 $mon.Path.Target.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard
 $mon.Path.Target.Font = New-NtThemeFont 10
+Set-NtToolInputStyle
+Set-NtSettingsInputStyle
+foreach ($c in @($State.PGUi.Inputs)) {
+    $c.BackColor = $inputBack
+    $c.ForeColor = $cText
+    $c.Font = New-NtThemeFont 9.5
+    if ($c -is [System.Windows.Forms.TextBox]) { $c.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle }
+    if ($c -is [System.Windows.Forms.ComboBox]) { $c.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard }
+}
 
 # header: banner + toolbar + content-sized tab strip on the left, fixed assistant box on the right
 $strip = Enable-NtThemeTabs -Tabs $tabs
@@ -383,7 +415,7 @@ function Start-Scan {
     if ($null -eq $script:ScanJob) {
         $btnScan.Enabled = $true
         $State.Summary = 'Could not start a scan (see Log tab)'
-        $State.NextScan = (Get-Date).AddSeconds($Interval)
+        $State.NextScan = (Get-Date).AddSeconds([int]$State.Settings.ScanInterval)
     }
 }
 
@@ -406,7 +438,90 @@ function Complete-Scan {
         $State.Summary = 'Scan failed (see Log tab)'
     } finally {
         $btnScan.Enabled = $true
-        $State.NextScan = (Get-Date).AddSeconds($Interval)
+        $State.NextScan = (Get-Date).AddSeconds([int]$State.Settings.ScanInterval)
+        if ($script:RescanNow) { $script:RescanNow = $false; $State.NextScan = Get-Date }
+    }
+}
+
+# ---- network change detection (new Wi-Fi, cable plugged in, VPN up/down, new DHCP lease)
+function Get-NetSignature {
+    $parts = @()
+    foreach ($a in @(Get-NtAdapters)) { $parts += ('{0}={1} {2} gw {3}' -f $a.Alias, $a.IP, $a.Cidr, $a.GwIP) }
+    (@($parts | Sort-Object) -join '; ')
+}
+
+function Get-NetShortText {
+    param([string]$Sig)
+    if ($Sig -eq '') { return 'no network' }
+    $out = @()
+    foreach ($p in ($Sig -split '; ')) { if ($p -match '^(.*?)=\S+ (\S+) gw (\S*)$') { $out += ('{0} {1} via {2}' -f $Matches[1], $Matches[2], $(if ($Matches[3]) { $Matches[3] } else { 'no gateway' })) } }
+    ($out -join ', ')
+}
+
+function Invoke-NetworkChanged {
+    param([string]$Old, [string]$New, [bool]$Full)
+    $txt = ('Network changed: {0}  ->  {1}' -f (Get-NetShortText $Old), (Get-NetShortText $New))
+    if (-not $Full) { $txt = $New }
+    try { Add-NtAlert -State $State -Level 'info' -Text $txt } catch { Write-NtLog -Level Info -Message $txt }
+    if ($Full) {
+        # forget everything that belonged to the old network
+        try { Stop-NtLive -State $State } catch { }
+        try { Stop-NtUptime } catch { }
+        $State.Intel = @{}
+        $State.IntelPortMaps = @{ Found = $false; Maps = @(); Error = 'not scanned yet'; Router = '' }
+        $State.IntelVer = [int]$State.IntelVer + 1
+        $State.TargetIPs = [string[]]@()
+        $State.GwIP = ''
+        $State.LiveAlias = ''
+        $State.LiveNic = $null
+        $State.LastRx = [long]-1
+        $State.Down.Clear()
+        $State.Up.Clear()
+        $State.Selected = $null
+        $State.SelKey = ''
+        $State.LastDetail = ''
+        $details.Text = ''
+        $State.Known = @{}
+        $State.ScanNo = 0
+        $State.Public = New-NtPublicInfo
+        $State.PubTime = [DateTime]::MinValue
+        try { Reset-NtNetworkContext -State $State } catch { Write-GuiError 'Network reset' $_ }
+        $script:LastIntel = [DateTime]::MinValue
+        $script:LastHealth = [DateTime]::MinValue
+    }
+    $script:LastNets = [DateTime]::MinValue
+    $script:LastWifi = [DateTime]::MinValue
+    $script:LastChecks = (Get-Date).AddSeconds(-270)     # network checks again in about 30 s
+    $State.Summary = 'Network changed - rescanning...'
+    if ($null -eq $script:ScanJob) { Start-Scan $true } else { $script:RescanNow = $true }
+}
+
+# Called from the timer; cheap (reads adapter info, no network traffic). Waits 3 s for the
+# change to settle (DHCP often hands out the address a moment after the link comes up).
+function Test-NetworkChange {
+    if (((Get-Date) - $script:NetSigTick).TotalSeconds -lt 2) { return }
+    $script:NetSigTick = Get-Date
+    $sig = Get-NetSignature
+    if ($script:NetSig -eq '') { if ($sig -ne '') { $script:NetSig = $sig }; return }
+    if ($sig -ne $script:NetSig -and $sig -ne '') {
+        if ($sig -ne $script:NetSigPending) { $script:NetSigPending = $sig; $script:NetSigSince = Get-Date; return }
+        if (((Get-Date) - $script:NetSigSince).TotalSeconds -lt 3) { return }
+        $old = $script:NetSig
+        $script:NetSig = $sig
+        $script:NetSigPending = ''
+        $script:LastSsid = ''
+        Invoke-NetworkChanged -Old $old -New $sig -Full $true
+        return
+    }
+    $script:NetSigPending = ''
+    # same addresses, other Wi-Fi (e.g. router <-> extender on the same LAN): refresh, keep history
+    $ssid = ''
+    try { $ssid = [string](Get-NtWifiSummary $State.Mon.Wifi.Info).SSID } catch { }
+    if ($ssid -ne '') {
+        if ($script:LastSsid -ne '' -and $ssid -ne $script:LastSsid) {
+            Invoke-NetworkChanged -Old '' -New ('Wi-Fi changed from "{0}" to "{1}" (same network addresses)' -f $script:LastSsid, $ssid) -Full $false
+        }
+        $script:LastSsid = $ssid
     }
 }
 
@@ -442,7 +557,9 @@ function Start-Wifi {
     param([bool]$ForceNets)
     if ($null -ne $script:WifiJob) { return }
     if (-not $ForceNets -and (((Get-Date) - $script:LastWifi).TotalSeconds -lt 5)) { return }
-    $nets = $ForceNets -or (($tabs.SelectedTab -eq $pageWifi) -and (((Get-Date) - $script:LastNets).TotalSeconds -ge 60))
+    # nearby networks: every 60 s while the Wi-Fi tab is open, every 5 min in the background (evil-twin watch)
+    $since = ((Get-Date) - $script:LastNets).TotalSeconds
+    $nets = $ForceNets -or (($tabs.SelectedTab -eq $pageWifi) -and $since -ge 60) -or ($since -ge 300)
     if ($nets) { $script:LastNets = Get-Date }
     $script:LastWifi = Get-Date
     $script:WifiJob = Start-NtWifiJob -State $State -Runspace $State.Runspaces.Wifi -Networks ([bool]$nets)
@@ -506,13 +623,14 @@ function New-IspReportFile {
     if (-not [int]::TryParse($days.Trim(), [ref]$n)) { $n = 7 }
     $n = [Math]::Max(1, [Math]::Min(30, $n))
 
-    $set = Get-NtSettings -State $State
+    $set = $State.Settings
     if ([double]$set.SubscribedDown -le 0) {
         $ans = [Microsoft.VisualBasic.Interaction]::InputBox('Your subscribed speed in Mbit/s as download/upload, e.g. 500/500. Leave empty to skip. (Saved in Data\settings.json)', 'ISP report', '')
         if ($ans -match '^\s*(\d+(?:[.,]\d+)?)\s*/\s*(\d+(?:[.,]\d+)?)\s*$') {
             $set.SubscribedDown = ConvertTo-NtDouble $Matches[1]
             $set.SubscribedUp = ConvertTo-NtDouble $Matches[2]
-            Save-NtSettings -State $State -Settings $set
+            Save-NtAppSettings -State $State
+            Update-NtSettingsUi
         }
     }
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
@@ -581,12 +699,13 @@ $miStartup.Checked = (Test-StartWithWindows)
 [void]$trayMenu.Items.Add($miStartup)
 $miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
 $miMinTray.CheckOnClick = $true
-$miMinTray.Checked = $true
+$miMinTray.Checked = [bool]$State.Settings.MinimizeToTray
 [void]$trayMenu.Items.Add($miMinTray)
 $miCloseTray = New-Object System.Windows.Forms.ToolStripMenuItem('Close button keeps it running in the tray')
 $miCloseTray.CheckOnClick = $true
-$miCloseTray.Checked = $true
+$miCloseTray.Checked = [bool]$State.Settings.CloseToTray
 [void]$trayMenu.Items.Add($miCloseTray)
+$miCloseTray.Add_CheckedChanged({ try { $State.Settings.CloseToTray = [bool]$miCloseTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
 [void]$trayMenu.Items.Add('-')
 $miExit = $trayMenu.Items.Add('Exit')
 $notify.ContextMenuStrip = $trayMenu
@@ -600,7 +719,15 @@ $miSpeed.Add_Click({
     } catch { Write-GuiError 'Tray speed test' $_ }
 })
 $miReport.Add_Click({ try { Show-FromTray; New-IspReportFile } catch { Write-GuiError 'ISP report' $_ } })
-$miStartup.Add_CheckedChanged({ try { Set-StartWithWindows ([bool]$miStartup.Checked) } catch { Write-GuiError 'Start with Windows' $_ } })
+$State.Settings.StartWithWindows = [bool]$miStartup.Checked
+$miStartup.Add_CheckedChanged({
+    try {
+        if ((Test-StartWithWindows) -ne [bool]$miStartup.Checked) { Set-StartWithWindows ([bool]$miStartup.Checked) }
+        $State.Settings.StartWithWindows = [bool]$miStartup.Checked
+        Save-NtAppSettings -State $State; Update-NtSettingsUi
+    } catch { Write-GuiError 'Start with Windows' $_ }
+})
+$miMinTray.Add_CheckedChanged({ try { $State.Settings.MinimizeToTray = [bool]$miMinTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
 $miExit.Add_Click({ try { $script:ReallyExit = $true; $form.Close() } catch { } })
 
 $form.Add_Resize({
@@ -608,6 +735,43 @@ $form.Add_Resize({
         if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized -and $miMinTray.Checked) { Hide-ToTray }
     } catch { Write-GuiError 'Minimize' $_ }
 })
+
+# ---- settings hooks (called from the Settings tab)
+$State.Hooks.SaveSettings = { Save-NtAppSettings -State $State; Update-NtSettingsUi }
+$State.Hooks.ApplySettings = {
+    $set = $State.Settings
+    $State.ProbeHost = [string]$set.ProbeHost
+    $chkAuto.Text = ('Auto-scan ({0} s)' -f $set.ScanInterval)
+    if ([double]$set.SpeedTestHours -ne [double]$State.Sched.AppliedHours) {
+        $State.Sched.AppliedHours = [double]$set.SpeedTestHours
+        $State.Sched.NextAutoSpeed = (Get-Date).AddHours([double]$set.SpeedTestHours)
+    }
+    $miMinTray.Checked = [bool]$set.MinimizeToTray
+    $miCloseTray.Checked = [bool]$set.CloseToTray
+    if ($miStartup.Checked -ne [bool]$set.StartWithWindows) { $miStartup.Checked = [bool]$set.StartWithWindows }
+    $State.Mon.NotifyOn = [bool]$set.DesktopNotify
+    $mon.Health.Notify.Checked = [bool]$set.DesktopNotify
+    $State.PGUi.Box.Text = [string]$set.PingTargets
+    Set-NtPingTargets -State $State -Spec ([string]$set.PingTargets)
+    Write-NtLog 'Settings applied'
+}
+$State.Hooks.TestRemote = {
+    param([string]$Which)
+    Send-NtRemoteNow -State $State -Only $Which -Level 'warn' -Title ('Network tool test from {0}' -f [Environment]::MachineName) -Text ('Test message sent {0}. Alerts from the network tool will arrive here.' -f (Get-Date).ToString('yyyy-MM-dd HH:mm'))
+    Write-NtLog ('Test message sent to {0}' -f $Which)
+}
+$State.Hooks.SendSummary = {
+    $sum = Get-NtDailySummary -State $State
+    Send-NtRemoteNow -State $State -Title $sum.Title -Text $sum.Text -Level 'info'
+    try { $notify.ShowBalloonTip(8000, $sum.Title, ([string]$sum.Short), [System.Windows.Forms.ToolTipIcon]::Info) } catch { }
+    try {
+        $f = Join-Path $dataDir 'daily-summaries.log'
+        [System.IO.File]::AppendAllText($f, ('== {0}{1}{2}{1}{1}' -f $sum.Title, [Environment]::NewLine, $sum.Text.Replace("`n", [Environment]::NewLine)))
+    } catch { }
+    Write-NtLog ('Daily summary: ' + $sum.Short)
+}
+$mon.Health.Notify.Checked = [bool]$State.Settings.DesktopNotify
+$State.Mon.NotifyOn = [bool]$State.Settings.DesktopNotify
 
 $mon.Health.Report.Add_Click({ try { New-IspReportFile } catch { Write-GuiError 'ISP report' $_ } })
 
@@ -678,7 +842,20 @@ $mon.Health.Folder.Add_Click({
     } catch { Write-GuiError 'Open data folder' $_ }
 })
 $mon.Health.Notify.Add_CheckedChanged({
-    try { $State.Mon.NotifyOn = [bool]$mon.Health.Notify.Checked } catch { }
+    try {
+        $State.Mon.NotifyOn = [bool]$mon.Health.Notify.Checked
+        if ([bool]$State.Settings.DesktopNotify -ne [bool]$mon.Health.Notify.Checked) {
+            $State.Settings.DesktopNotify = [bool]$mon.Health.Notify.Checked
+            Save-NtAppSettings -State $State; Update-NtSettingsUi
+        }
+    } catch { }
+})
+$mon.Wifi.Trust.Add_Click({
+    try {
+        $n = Set-NtTrustCurrentAps -State $State
+        $State.Summary = ('Trusted {0} more access point(s) for your network' -f $n)
+        $mon.Wifi.Canvas.Invalidate()
+    } catch { Write-GuiError 'Trust access points' $_ }
 })
 $mon.Wifi.ScanNets.Add_Click({
     try { Start-Wifi $true } catch { Write-GuiError 'Scan networks' $_ }
@@ -686,26 +863,88 @@ $mon.Wifi.ScanNets.Add_Click({
 
 # ---- LAN details: double-click a row to give the device your own name
 Add-Type -AssemblyName Microsoft.VisualBasic
-$State.Info.List.Add_DoubleClick({
+function Get-SelectedInfoRow {
+    $item = $null
+    if ($State.Info.List.SelectedItems.Count -gt 0) { $item = $State.Info.List.SelectedItems[0] }
+    if ($null -eq $item) { return $null }
+    $ip = [string]$item.Tag
+    foreach ($r in @(Get-NtInfoRows -State $State)) { if ([string]$r.IP -eq $ip) { return $r } }
+    $null
+}
+
+function Edit-DeviceLabel {
+    $row = Get-SelectedInfoRow
+    if ($null -eq $row) { return }
+    $ip = [string]$row.IP
+    $current = Get-NtDeviceLabel -State $State -Device $row.Device
+    $prompt = ('Name for {0} ({1}). Leave empty to remove the label.' -f $ip, $row.Mac)
+    $new = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, 'Device label', $current)
+    if ($new -ne $current) {
+        Set-NtDeviceLabel -State $State -Device $row.Device -Label $new
+        $State.Info.Force = [int]$State.Info.Force + 1
+        $State.Info.LastTick = [long]-5000
+        Update-Canvas
+    }
+}
+
+# right-click menu on the device table
+$infoMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miRename = $infoMenu.Items.Add('Rename...')
+$miWake = $infoMenu.Items.Add('Wake-on-LAN')
+$miPorts = $infoMenu.Items.Add('Port scan')
+$miTrace = $infoMenu.Items.Add('Trace path (Path tab)')
+$miPerf = $infoMenu.Items.Add('LAN speed test against this device')
+$miCap = $infoMenu.Items.Add('Capture this device''s traffic')
+$miCopyIp = $infoMenu.Items.Add('Copy IP address')
+$State.Info.List.ContextMenuStrip = $infoMenu
+$State.Info.List.Add_MouseDown({
+    param($sender, $e)
     try {
-        $item = $null
-        if ($State.Info.List.SelectedItems.Count -gt 0) { $item = $State.Info.List.SelectedItems[0] }
-        if ($null -eq $item) { return }
-        $ip = [string]$item.Tag
-        $row = $null
-        foreach ($r in @(Get-NtInfoRows -State $State)) { if ([string]$r.IP -eq $ip) { $row = $r; break } }
-        if ($null -eq $row) { return }
-        $current = Get-NtDeviceLabel -State $State -Device $row.Device
-        $prompt = ('Name for {0} ({1}). Leave empty to remove the label.' -f $ip, $row.Mac)
-        $new = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, 'Device label', $current)
-        if ($new -ne $current) {
-            Set-NtDeviceLabel -State $State -Device $row.Device -Label $new
-            $State.Info.Force = [int]$State.Info.Force + 1
-            $State.Info.LastTick = [long]-5000
-            Update-Canvas
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
+            $hit = $sender.HitTest($e.Location)
+            if ($null -ne $hit.Item) { $sender.SelectedItems.Clear(); $hit.Item.Selected = $true }
         }
-    } catch { Write-GuiError 'Label device' $_ }
+    } catch { }
 })
+function Open-ToolFor {
+    param([string]$Key, [string]$Value, [bool]$Run)
+    $tabs.SelectedTab = $pageTools
+    Show-NtTool -State $State -Key $Key -Value $Value
+    if ($Run) { Invoke-NtTool -Key $Key }
+}
+$miRename.Add_Click({ try { Edit-DeviceLabel } catch { Write-GuiError 'Rename' $_ } })
+$miWake.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'wol' ([string]$r.Mac) $true } } catch { Write-GuiError 'Wake-on-LAN' $_ } })
+$miPorts.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'ports' ([string]$r.IP) $true } } catch { Write-GuiError 'Port scan' $_ } })
+$miPerf.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'perf' ([string]$r.IP) $false } } catch { Write-GuiError 'LAN speed test' $_ } })
+$miCap.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'capture' ([string]$r.IP) $false } } catch { Write-GuiError 'Capture' $_ } })
+$miCopyIp.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { [System.Windows.Forms.Clipboard]::SetText([string]$r.IP) } } catch { } })
+$miTrace.Add_Click({
+    try {
+        $r = Get-SelectedInfoRow
+        if ($null -eq $r) { return }
+        $tabs.SelectedTab = $pagePath
+        $mon.Path.Target.Text = [string]$r.IP
+        $mon.Path.Start.PerformClick()
+    } catch { Write-GuiError 'Trace path' $_ }
+})
+
+# packet capture needs admin: restart this script elevated
+$State.Tools.OnRestartAdmin = {
+    try {
+        $scriptPath = $PSCommandPath
+        if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
+        $script:ReallyExit = $true
+        $miCloseTray.Checked = $false        # make sure this copy really exits instead of hiding to the tray
+        $form.Close()
+    } catch { Write-GuiError 'Restart as administrator' $_ }
+}
+
+$State.Info.List.Add_DoubleClick({
+    try { Edit-DeviceLabel } catch { Write-GuiError 'Label device' $_ }
+})
+
+
 
 $btnScan.Add_Click({
     try {
@@ -798,16 +1037,18 @@ function Get-ExportTarget {
     if ($sel -eq $pageInfo)  { return 'LAN details' }
     if ($sel -eq $pageSuite) { return 'Speed test' }
     if ($sel -eq $pageLog)   { return 'Log' }
+    if ($sel -eq $pageTools) { return 'ToolsTxt' }
     if ($sel -eq $pageHealth) { return 'Health' }
     if ($sel -eq $pagePath)  { return 'Path' }
     if ($sel -eq $pageWifi)  { return 'Wifi' }
+    if ($sel -eq $pagePing)  { return 'Ping graph' }
     ''
 }
 
 function Update-ExportButton {
     $t = Get-ExportTarget
     $btnExport.Enabled = ($t -ne '')
-    if ($t -eq 'Log') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
+    if ($t -eq 'Log' -or $t -eq 'ToolsTxt') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
 }
 
 $btnExport.Add_Click({
@@ -816,6 +1057,16 @@ $btnExport.Add_Click({
         if ($target -eq '') { return }
         if ($target -eq 'Topology' -and -not $State.HasData) { return }
         $stamp = (Get-Date).ToString('yyyy-MM-dd_HHmm')
+        if ($target -eq 'ToolsTxt') {
+            $o = Get-NtToolOutput
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog
+            $dlg.Filter = 'Text file|*.txt'
+            $dlg.FileName = ('{0}_{1}.txt' -f $o.Key, $stamp)
+            if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            [System.IO.File]::WriteAllText($dlg.FileName, [string]$o.Text, (New-Object System.Text.UTF8Encoding($false)))
+            $State.Summary = 'Saved ' + $dlg.FileName
+            return
+        }
         if ($target -eq 'Log') {
             $dlg = New-Object System.Windows.Forms.SaveFileDialog
             $dlg.Filter = 'Text file|*.txt'
@@ -839,6 +1090,7 @@ $btnExport.Add_Click({
             'Health'      { $dlg.FileName = 'network-health_' + $stamp + '.png' }
             'Path'        { $dlg.FileName = 'network-path_' + $stamp + '.png' }
             'Wifi'        { $dlg.FileName = 'wifi_' + $stamp + '.png' }
+            'Ping graph'  { $dlg.FileName = 'ping-graph_' + $stamp + '.png' }
         }
         if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
         $bmp = $null
@@ -847,6 +1099,7 @@ $btnExport.Add_Click({
             'LAN details' { $bmp = New-NtInfoBitmap -State $State }
             'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, $mon.Health.Canvas.Width)) }
             'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, $mon.Path.Canvas.Width)) }
+            'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, $State.PGUi.Canvas.Width)) }
             'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, $mon.Wifi.Canvas.Width)) }
             'Speed test'  {
                 $sc = $State.Speed.Canvas
@@ -866,6 +1119,7 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 250
 $timer.Add_Tick({
     try {
+        try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
         # discovery job and auto-scan
         if ($null -ne $script:ScanJob -and ((Get-Date) - [DateTime]$script:ScanJob.Started).TotalSeconds -gt 120) {
             # watchdog: a scan should take seconds; give up on a hung one and try again
@@ -956,6 +1210,24 @@ $timer.Add_Tick({
         } catch { Write-GuiError 'Assistant' $_ }
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
+        Update-NtToolsTab -State $State
+
+        # ---- ping graph, change log, phone alerts, daily summary
+        $pgChanged = Update-NtPingGraph -State $State
+        if ($pgChanged -and $tabs.SelectedTab -eq $pagePing) { $State.PGUi.Canvas.Invalidate() }
+        Update-NtChangeLog -State $State
+        Update-NtRemote -State $State
+        if ([bool]$State.Settings.DailySummary -and [bool]$State.Mon.HistoryLoaded) {
+            $today = (Get-Date).ToString('yyyy-MM-dd')
+            $at = [TimeSpan]::Zero
+            if ([TimeSpan]::TryParse([string]$State.Settings.DailySummaryTime, [ref]$at) -and (Get-Date).TimeOfDay -ge $at -and [string]$State.Mon.LastSummary -ne $today) {
+                $State.Mon.LastSummary = $today
+                Save-NtLastState -State $State
+                $yesterday = (Get-Date).Date.AddDays(-1).ToString('yyyy-MM-dd')
+                if ($State.Mon.Days.ContainsKey($yesterday)) { & $State.Hooks.SendSummary }
+                else { Write-NtLog 'Daily summary skipped: no data for yesterday' }
+            }
+        }
 
         # ---- saved 30-day history (loaded once in the background at startup)
         if ($null -ne $script:HistJob -and (Test-NtWorkerDone $script:HistJob)) {
@@ -1006,19 +1278,19 @@ $timer.Add_Tick({
         if ($sel -eq $pageWifi -and $everySecond) { $mon.Wifi.Canvas.Invalidate() }
 
         # ---- scheduled speed + loss test (first run SpeedTestHours after launch, then every SpeedTestHours)
-        $State.Mon.NextSpeed = $script:NextAutoSpeed
-        if ((Get-Date) -ge $script:NextAutoSpeed -and -not (Test-NtSpeedRunning $State)) {
+        $State.Mon.NextSpeed = $State.Sched.NextAutoSpeed
+        if ((Get-Date) -ge $State.Sched.NextAutoSpeed -and -not (Test-NtSpeedRunning $State)) {
             $script:SpeedTrigger = 'Scheduled'
             Start-NtSpeedRun -State $State
             if (Test-NtSpeedRunning $State) {
-                $script:NextAutoSpeed = (Get-Date).AddHours($SpeedTestHours)
+                $State.Sched.NextAutoSpeed = (Get-Date).AddHours([double]$State.Settings.SpeedTestHours)
                 Add-NtAlert -State $State -Level 'info' -Text 'Scheduled speed + loss test started'
             } else {
                 $script:SpeedTrigger = 'Manual'
-                $script:NextAutoSpeed = (Get-Date).AddMinutes(1)     # a scan was busy: try again shortly
+                $State.Sched.NextAutoSpeed = (Get-Date).AddMinutes(1)     # a scan was busy: try again shortly
             }
         }
-        $lblNextSpeed.Text = ('Next automatic test: {0} (every {1} h)' -f $script:NextAutoSpeed.ToString('yyyy-MM-dd HH:mm'), $SpeedTestHours)
+        $lblNextSpeed.Text = ('Next automatic test: {0} (every {1} h)' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm'), $State.Settings.SpeedTestHours)
 
         # speed + loss test tab, then re-evaluate whether scanning must stay paused
         Update-NtSpeedTab -State $State
@@ -1057,7 +1329,7 @@ $form.Add_Shown({
     $steps = @(
         @{ Name = 'first scan';      Run = { Start-Scan $true } },
         @{ Name = 'export button';   Run = { Update-ExportButton } },
-        @{ Name = 'schedule';        Run = { Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $script:NextAutoSpeed.ToString('yyyy-MM-dd HH:mm')) } },
+        @{ Name = 'schedule';        Run = { Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm')) } },
         @{ Name = 'history';         Run = { $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History } },
         @{ Name = 'canvas';          Run = { Update-Canvas } },
         @{ Name = 'start minimized'; Run = { if ($StartMinimized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized; Hide-ToTray } } }
@@ -1087,6 +1359,8 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:WifiJob
         Stop-NtWorker $script:HistJob
         Stop-NtWorker $script:ChecksJob
+        try { Stop-NtAllToolJobs } catch { }
+        try { Stop-NtPingGraph -State $State } catch { }
         try { Stop-NtPath -State $State } catch { }
         try { Save-NtInventory -State $State } catch { }
         try { $notify.Visible = $false; $notify.Dispose() } catch { }
@@ -1094,6 +1368,7 @@ $form.Add_FormClosing({
         Remove-NtSpeedTab -State $State
         Remove-NtAssistant -State $State
         Stop-NtLive -State $State
+        try { Stop-NtUptime } catch { }
         foreach ($rs in @($State.Runspaces.Values)) { try { $rs.CloseAsync() } catch { } }
     } catch { }
 })

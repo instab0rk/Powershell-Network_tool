@@ -316,6 +316,9 @@ function Get-NtDeviceGuess {
     if ($Role -eq 'Gateway') { return 'Router / gateway' }
     if ($Role -eq 'This PC') { return 'This PC' }
     if ($up -match 'InternetGatewayDevice') { return 'Router / gateway' }
+    if ($up -match '(?i)xbox') { return 'Game console (Xbox)' }
+    if ($up -match '(?i)playstation|\bPS[345]\b') { return 'Game console (PlayStation)' }
+    if ($up -match '(?i)nintendo') { return 'Game console (Nintendo)' }
     if ($Ports -contains 9100 -or $Ports -contains 631 -or $Ports -contains 515 -or $up -match 'Printer') { return 'Printer' }
     if ($Vendor -match 'Synology|QNAP') { return 'NAS' }
     if ($Ports -contains 8008 -or $Ports -contains 8009) { return 'Chromecast / Google TV' }
@@ -370,6 +373,68 @@ function Get-NtHostIntel {
     $r.PortText = ($names -join ', ')
     if ($r.Vendor -eq '' -and $r.UpnpMaker -ne '') { $r.Vendor = $r.UpnpMaker }
     $r.Type = Get-NtDeviceGuess -Role $role -Vendor $r.Vendor -Mac $mac -Ports $r.Ports -Upnp $upnp
+    $r
+}
+
+
+# ---------------------------------------------------------------------------- display name
+
+# Brand words that often appear in device host names, and the MAC vendor they imply.
+$script:NameBrands = @(
+    @{ Rx = 'iphone|ipad|macbook|imac|apple-?tv|airpods|homepod'; Vendor = 'Apple' },
+    @{ Rx = 'galaxy|samsung'; Vendor = 'Samsung' },
+    @{ Rx = 'pixel|chromecast|google-?home|nest'; Vendor = 'Google|Nest' },
+    @{ Rx = 'xbox|surface'; Vendor = 'Microsoft' },
+    @{ Rx = 'playstation|\bps[345]\b'; Vendor = 'Sony' },
+    @{ Rx = 'echo|kindle|fire-?tv|alexa'; Vendor = 'Amazon' }
+)
+
+# Strips home-network DNS suffixes such as .home, .lan, .local for display.
+function Get-NtShortHostName {
+    [CmdletBinding()]
+    param([string]$Name)
+    ($Name -replace '(?i)\.(home\.arpa|home|lan|local|localdomain|fritz\.box|router|domain|internal|ctc|gateway)$', '')
+}
+
+# The name to show for a device: your label first; else its resolved name - unless that name came
+# from DNS and contradicts what the device says about itself (UPnP name, MAC vendor), in which case
+# the device's own UPnP name wins and the DNS name is reported as probably stale.
+# Returns @{ Name; Source; Note }.
+function Get-NtDisplayName {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device, [switch]$NoLabel)
+    $r = @{ Name = ''; Source = ''; Note = '' }
+    if ($null -eq $Device) { return $r }
+    $label = ''
+    if (-not $NoLabel) { $label = Get-NtDeviceLabel -State $State -Device $Device }
+    if ($label -ne '') { $r.Name = $label; $r.Source = 'your label'; return $r }
+    $entry = Get-NtNameEntry -Cache $State.Cache -Device $Device
+    $name = [string](Get-NtProp $entry 'Name' '')
+    $method = [string](Get-NtProp $entry 'Method' '')
+    $intel = Get-NtHostIntel -State $State -Device $Device
+    $upnp = [string]$intel.UpnpName
+    $vendor = [string]$intel.Vendor
+    if ($name -ne '' -and $method -match 'DNS') {
+        $selfText = ('{0} {1} {2}' -f $upnp, $intel.UpnpModel, $vendor)
+        $conflict = $false
+        foreach ($b in $script:NameBrands) {
+            if ($name -match ('(?i)' + $b.Rx)) {
+                # the name claims a brand; the device's own data says otherwise
+                if ($vendor -ne '' -and $vendor -notmatch ('(?i)' + $b.Vendor)) { $conflict = $true }
+                if ($upnp -ne '' -and $selfText -notmatch ('(?i)' + $b.Rx + '|' + $b.Vendor)) { $conflict = $true }
+            }
+        }
+        if ($conflict) {
+            $short = Get-NtShortHostName $name
+            if ($upnp -ne '') { $r.Name = $upnp; $r.Source = 'UPnP (device itself)' }
+            elseif ($vendor -ne '') { $r.Name = ('{0} device' -f $vendor); $r.Source = 'MAC vendor' }
+            else { $r.Name = $short; $r.Source = $method }
+            $r.Note = ('DNS says "{0}" - probably a stale record from another device that had this IP' -f $name)
+            return $r
+        }
+    }
+    if ($name -ne '') { $r.Name = Get-NtShortHostName $name; $r.Source = $method; return $r }
+    if ($upnp -ne '') { $r.Name = $upnp; $r.Source = 'UPnP (device itself)'; return $r }
     $r
 }
 
@@ -539,5 +604,5 @@ function Merge-NtIntelResult {
     Write-NtLog -Message ('Intel scan done: {0} hosts probed, {1} with open ports' -f @($Result.Hosts.Keys).Count, $withPorts)
 }
 
-Export-ModuleMember -Function Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
+Export-ModuleMember -Function Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
     Get-NtDeviceGuess, Get-NtHostIntel, Get-NtUpnpPortMaps, Get-NtExposure, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult

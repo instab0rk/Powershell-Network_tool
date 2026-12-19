@@ -199,13 +199,13 @@ function Invoke-NtResolve {
     }
 
     function Complete-OneDevice {
-        param([string]$Ip, [string]$Name, [string]$Method)
+        param([string]$Ip, [string]$Name, [string]$Method, [string]$Others = '')
         $w = $work[$Ip]
         $prev = $null
         if ($Cache.ContainsKey($w.Key)) { $prev = $Cache[$w.Key] }
         $tried = ConvertTo-NtInt (Get-NtProp $prev 'Tried' 0) 0
         if ($Name) {
-            $Cache[$w.Key] = New-NtNameEntry -Name $Name.TrimEnd('.') -Method $Method -Tried $tried
+            $Cache[$w.Key] = New-NtNameEntry -Name $Name.TrimEnd('.') -Method $Method -Tried $tried -Others $Others
         } else {
             $Cache[$w.Key] = New-NtNameEntry -Name '' -Method 'none' -Tried ($tried + 1)
         }
@@ -214,13 +214,15 @@ function Invoke-NtResolve {
         if ($null -ne $Sync) { $Sync.CacheVer = [int]$Sync.CacheVer + 1 }
     }
 
-    # collect answers as they arrive; the first usable answer wins
+    # Collect answers as they arrive. A name the device gives itself (mDNS, NetBIOS) wins at once;
+    # names from DNS (router / system) can be stale - e.g. an old DHCP lease of another device that
+    # had the same IP - so after the first DNS answer we wait up to 1.5 s for the device's own answer.
+    $labels = @{ dns = 'Router/DNS server'; sys = 'System DNS'; mdns = 'mDNS'; nb = 'NetBIOS' }
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
     while ($work.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline) {
         foreach ($ip in @($work.Keys)) {
             $w = $work[$ip]
-            $name = ''
-            $method = ''
+            if (-not $w.ContainsKey('Answers')) { $w.Answers = @{}; $w.First = $null }
             $open = 0
             foreach ($p in $w.Probes) {
                 if ($p.Done) { continue }
@@ -228,24 +230,33 @@ function Invoke-NtResolve {
                 if ($status -eq 'RanToCompletion') {
                     $p.Done = $true
                     $n = ''
-                    $m = ''
                     switch ($p.Kind) {
-                        'dns'  { $n = ConvertFrom-NtPtrResponse -Bytes $p.Task.Result.Buffer; $m = 'Router/DNS server' }
-                        'sys'  { $hn = [string]$p.Task.Result.HostName; if ($hn -and $hn -ne $ip) { $n = $hn }; $m = 'System DNS' }
-                        'mdns' { $n = ConvertFrom-NtPtrResponse -Bytes $p.Task.Result.Buffer; $m = 'mDNS' }
-                        'nb'   { $n = ConvertFrom-NtNbStatResponse -Bytes $p.Task.Result.Buffer; $m = 'NetBIOS' }
+                        'dns'  { $n = ConvertFrom-NtPtrResponse -Bytes $p.Task.Result.Buffer }
+                        'sys'  { $hn = [string]$p.Task.Result.HostName; if ($hn -and $hn -ne $ip) { $n = $hn } }
+                        'mdns' { $n = ConvertFrom-NtPtrResponse -Bytes $p.Task.Result.Buffer }
+                        'nb'   { $n = ConvertFrom-NtNbStatResponse -Bytes $p.Task.Result.Buffer }
                     }
-                    if ($n) { $name = $n; $method = $m; break }
+                    if ($n) {
+                        if (-not $w.Answers.ContainsKey($p.Kind)) { $w.Answers[$p.Kind] = ([string]$n).TrimEnd('.') }
+                        if ($null -eq $w.First) { $w.First = [DateTime]::UtcNow }
+                    }
                 } elseif ($status -eq 'Faulted' -or $status -eq 'Canceled') {
                     $p.Done = $true
                 } else {
                     $open++
                 }
             }
-            if ($name) {
-                Complete-OneDevice -Ip $ip -Name $name -Method $method
-            } elseif ($open -eq 0) {
-                Complete-OneDevice -Ip $ip -Name '' -Method ''
+            $own = ($w.Answers.ContainsKey('mdns') -or $w.Answers.ContainsKey('nb'))
+            $grace = ($null -ne $w.First -and ([DateTime]::UtcNow - [DateTime]$w.First).TotalMilliseconds -ge 1500)
+            if ($own -or $open -eq 0 -or $grace) {
+                $pick = ''
+                foreach ($k in 'mdns', 'nb', 'dns', 'sys') { if ($w.Answers.ContainsKey($k)) { $pick = $k; break } }
+                if ($pick -eq '') {
+                    if ($open -eq 0) { Complete-OneDevice -Ip $ip -Name '' -Method '' }
+                    continue
+                }
+                $alsoSeen = @($w.Answers.Keys | Where-Object { $_ -ne $pick -and [string]$w.Answers[$_] -ne [string]$w.Answers[$pick] } | ForEach-Object { '{0}: {1}' -f $labels[$_], $w.Answers[$_] }) -join '; '
+                Complete-OneDevice -Ip $ip -Name ([string]$w.Answers[$pick]) -Method ([string]$labels[$pick]) -Others $alsoSeen
             }
         }
         Start-Sleep -Milliseconds 60

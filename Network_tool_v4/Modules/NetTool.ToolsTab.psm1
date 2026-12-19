@@ -1,0 +1,666 @@
+# NetTool.ToolsTab
+# The "Tools" tab: a list of tools on the left, the selected tool's inputs and a terminal-style
+# output box on the right. Slow tools run in their own background runspace and stream their
+# output lines; Update-NtToolsTab (main timer) moves them into the output box.
+# Event handlers here are plain scriptblocks (no GetNewClosure) that read $script: state, so they
+# can call this module's private functions. ASCII only.
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Models.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Render.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
+
+$script:ToolModules = @(
+    (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Models.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Intel.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1')
+)
+
+$script:TS = $null            # the shared $State
+$script:UI = @{}              # tool key -> controls
+$script:Jobs = @{}            # job key -> running job
+$script:Inputs = New-Object System.Collections.ArrayList
+$script:WalkRows = New-Object System.Collections.ArrayList
+$script:ToolList = @(
+    @('wol', 'Wake-on-LAN'),
+    @('ports', 'Port scan'),
+    @('dns', 'DNS lookup'),
+    @('whois', 'IP / domain info'),
+    @('subnet', 'Subnet calculator'),
+    @('perf', 'LAN speed test'),
+    @('walk', 'Wi-Fi walk test'),
+    @('capture', 'Packet capture')
+)
+
+# ============================================================================ small control helpers
+
+function New-NtTLabel {
+    param([string]$Text, [int]$Top = 9)
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text = $Text
+    $l.AutoSize = $true
+    $l.Margin = New-Object System.Windows.Forms.Padding(8, $Top, 4, 0)
+    $l
+}
+
+function New-NtTBox {
+    param([string]$Text = '', [int]$Width = 160)
+    $b = New-Object System.Windows.Forms.TextBox
+    $b.Text = $Text
+    $b.Width = $Width
+    $b.Margin = New-Object System.Windows.Forms.Padding(0, 5, 0, 0)
+    [void]$script:Inputs.Add($b)
+    $b
+}
+
+function New-NtTCombo {
+    param([string[]]$Items = @(), [int]$Width = 160, [bool]$Editable = $false)
+    $c = New-Object System.Windows.Forms.ComboBox
+    $c.Width = $Width
+    $c.Margin = New-Object System.Windows.Forms.Padding(0, 5, 0, 0)
+    if ($Editable) { $c.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown }
+    else { $c.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList }
+    foreach ($i in $Items) { [void]$c.Items.Add($i) }
+    if ($c.Items.Count -gt 0 -and -not $Editable) { $c.SelectedIndex = 0 }
+    [void]$script:Inputs.Add($c)
+    $c
+}
+
+function New-NtTButton {
+    param([string]$Text, [string]$Key, [string]$Action, [int]$Width = 0)
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.AutoSize = ($Width -le 0)
+    if ($Width -gt 0) { $b.Width = $Width }
+    $b.Height = 26
+    $b.Margin = New-Object System.Windows.Forms.Padding(8, 4, 0, 0)
+    $b.Tag = ('{0}|{1}' -f $Key, $Action)
+    $b.Add_Click({
+        param($sender, $e)
+        $parts = ([string]$sender.Tag).Split('|')
+        try { Invoke-NtToolAction -Key $parts[0] -Action $parts[1] }
+        catch { Add-NtToolOutput $parts[0] ('ERROR: ' + $_.Exception.Message) }
+    })
+    $b
+}
+
+function New-NtToolPanel {
+    param([string]$Key, [string]$Title, [string]$Desc, [int]$Bars = 1)
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $p.BackColor = Get-NtColor 'Back'
+
+    $head = New-Object System.Windows.Forms.Label
+    $head.Dock = [System.Windows.Forms.DockStyle]::Top
+    $head.Height = 52
+    $head.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 0)
+    $head.Text = ('> {0}{1}  {2}' -f $Title.ToUpper(), "`r`n", $Desc)
+    $head.ForeColor = Get-NtColor 'Text'
+    $head.BackColor = Get-NtColor 'Back'
+
+    $barList = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $Bars; $i++) {
+        $bar = New-Object System.Windows.Forms.FlowLayoutPanel
+        $bar.Dock = [System.Windows.Forms.DockStyle]::Top
+        $bar.Height = 36
+        $bar.WrapContents = $false
+        $bar.BackColor = Get-NtColor 'Node'
+        [void]$barList.Add($bar)
+    }
+
+    $out = New-Object System.Windows.Forms.TextBox
+    $out.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $out.Multiline = $true
+    $out.ReadOnly = $true
+    $out.WordWrap = $false
+    $out.ScrollBars = [System.Windows.Forms.ScrollBars]::Both
+    $out.BackColor = Get-NtColor 'Node'
+    $out.ForeColor = Get-NtColor 'Text'
+    $out.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+
+    $foot = New-Object System.Windows.Forms.FlowLayoutPanel
+    $foot.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $foot.Height = 34
+    $foot.BackColor = Get-NtColor 'Node'
+    $foot.Controls.AddRange(@(
+        (New-NtTButton 'Copy output' $Key 'copy'),
+        (New-NtTButton 'Save output...' $Key 'save'),
+        (New-NtTButton 'Clear' $Key 'clear')
+    ))
+
+    $p.Controls.Add($out)
+    $p.Controls.Add($foot)
+    for ($i = $barList.Count - 1; $i -ge 0; $i--) { $p.Controls.Add($barList[$i]) }
+    $p.Controls.Add($head)
+    @{ Key = $Key; Panel = $p; Bars = $barList.ToArray(); Bar = $barList[0]; Out = $out; Head = $head }
+}
+
+function Add-NtToolOutput {
+    param([string]$Key, [string]$Text)
+    if (-not $script:UI.ContainsKey($Key)) { return }
+    $out = $script:UI[$Key].Out
+    $out.AppendText($Text + "`r`n")
+}
+
+# ============================================================================ helpers that read $State
+
+function Get-NtToolDevices {
+    param([bool]$IncludeOffline = $false)
+    $st = $script:TS
+    $items = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($s in @($st.Topology.Subnets)) {
+        foreach ($d in (@($s.Hosts) + $s.Hub)) {
+            if ([string]$d.Role -eq 'This PC' -or [string]$d.IP -eq '' -or $seen.ContainsKey([string]$d.IP)) { continue }
+            $seen[[string]$d.IP] = $true
+            $name = Get-NtDeviceLabel -State $st -Device $d
+            if ($name -eq '') { $name = [string](Get-NtDisplayName -State $st -Device $d -NoLabel).Name }
+            if ($name -eq '') { $name = [string]$d.Role }
+            [void]$items.Add(('{0} | {1} | {2}' -f $d.IP, $name, $d.Mac))
+        }
+    }
+    if ($IncludeOffline -and $null -ne $st.Mon -and $null -ne $st.Mon.Inventory) {
+        foreach ($e in @($st.Mon.Inventory.Values)) {
+            if ([string]$e.IP -eq '' -or $seen.ContainsKey([string]$e.IP) -or [string]$e.Mac -eq '') { continue }
+            $seen[[string]$e.IP] = $true
+            $name = [string]$e.Label
+            if ($name -eq '') { $name = [string]$e.Name }
+            if ($name -eq '') { $name = [string]$e.Vendor }
+            [void]$items.Add(('{0} | {1} (offline) | {2}' -f $e.IP, $name, $e.Mac))
+        }
+    }
+    @($items.ToArray() | Sort-Object { ConvertTo-NtIPLong ($_ -split ' \| ')[0] })
+}
+
+function Get-NtBroadcasts {
+    $st = $script:TS
+    $list = New-Object System.Collections.ArrayList
+    foreach ($n in @($st.IntelNets)) {
+        try {
+            $ipL = [long](ConvertTo-NtIPLong ([string]$n.IP))
+            $pre = [int]$n.Prefix
+            $mask = [long]0
+            if ($pre -gt 0) { $mask = ([long]4294967295 -shl (32 - $pre)) -band [long]4294967295 }
+            [void]$list.Add((ConvertFrom-NtIPLong (($ipL -band $mask) -bor ((-bnot $mask) -band [long]4294967295))))
+        } catch { }
+    }
+    foreach ($s in @($st.Topology.Subnets)) {
+        if ([string]$s.Cidr -match '^(\d+\.\d+\.\d+\.\d+)/(\d+)$') {
+            try {
+                $ipL = [long](ConvertTo-NtIPLong $Matches[1])
+                $pre = [int]$Matches[2]
+                $mask = [long]0
+                if ($pre -gt 0) { $mask = ([long]4294967295 -shl (32 - $pre)) -band [long]4294967295 }
+                [void]$list.Add((ConvertFrom-NtIPLong (($ipL -band $mask) -bor ((-bnot $mask) -band [long]4294967295))))
+            } catch { }
+        }
+    }
+    @($list.ToArray() | Select-Object -Unique)
+}
+
+function Get-NtDnsChoices {
+    $st = $script:TS
+    $list = New-Object System.Collections.ArrayList
+    [void]$list.Add('Windows default resolver')
+    foreach ($n in @($st.IntelNets)) { foreach ($d in @($n.Dns)) { if ($d) { [void]$list.Add(('{0} (your DNS)' -f $d)) } } }
+    if ([string]$st.GwIP -ne '') { [void]$list.Add(('{0} (router)' -f $st.GwIP)) }
+    foreach ($x in '1.1.1.1 (Cloudflare)', '8.8.8.8 (Google)', '9.9.9.9 (Quad9)') { [void]$list.Add($x) }
+    [void]$list.Add('Compare all of the above')
+    @($list.ToArray() | Select-Object -Unique)
+}
+
+function Set-NtComboItems {
+    param($Combo, [string[]]$Items)
+    $keep = [string]$Combo.Text
+    $Combo.BeginUpdate()
+    try {
+        $Combo.Items.Clear()
+        foreach ($i in $Items) { [void]$Combo.Items.Add($i) }
+    } finally { $Combo.EndUpdate() }
+    if ($Combo.DropDownStyle -eq [System.Windows.Forms.ComboBoxStyle]::DropDownList) {
+        if ($Combo.Items.Count -gt 0) { $Combo.SelectedIndex = 0 }
+    } else { $Combo.Text = $keep }
+}
+
+# ============================================================================ jobs
+
+function Start-NtToolJob {
+    param([string]$JobKey, [string]$ToolKey, [string]$Command, [hashtable]$Arguments)
+    if ($script:Jobs.ContainsKey($JobKey)) { Add-NtToolOutput $ToolKey 'Already running.'; return }
+    $sync = New-NtToolSync
+    $Arguments.Sync = $sync
+    $rs = New-NtRunspace
+    $w = Start-NtWorker -Runspace $rs -Modules $script:ToolModules -Command $Command -Arguments $Arguments
+    if ($null -eq $w) { Add-NtToolOutput $ToolKey 'ERROR: could not start (see the Log tab).'; try { $rs.Dispose() } catch { }; return }
+    $script:Jobs[$JobKey] = @{ Worker = $w; Sync = $sync; Shown = 0; Tool = $ToolKey; Runspace = $rs }
+}
+
+function Stop-NtToolJob {
+    param([string]$JobKey)
+    if ($script:Jobs.ContainsKey($JobKey)) { $script:Jobs[$JobKey].Sync.Cancel = $true }
+}
+
+function Test-NtToolJob { param([string]$JobKey) $script:Jobs.ContainsKey($JobKey) }
+
+# ============================================================================ actions
+
+function Invoke-NtToolAction {
+    param([string]$Key, [string]$Action)
+    $ui = $script:UI[$Key]
+    $st = $script:TS
+    switch ($Action) {
+        'copy'  { if ($ui.Out.Text -ne '') { [System.Windows.Forms.Clipboard]::SetText($ui.Out.Text) }; return }
+        'clear' { $ui.Out.Clear(); if ($Key -eq 'walk') { $script:WalkRows.Clear() }; return }
+        'save' {
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog
+            $dlg.Filter = 'Text file|*.txt'
+            $dlg.FileName = ('{0}_{1}.txt' -f $Key, (Get-Date).ToString('yyyy-MM-dd_HHmm'))
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                [System.IO.File]::WriteAllText($dlg.FileName, $ui.Out.Text, (New-Object System.Text.UTF8Encoding($false)))
+            }
+            return
+        }
+    }
+    switch ($Key) {
+        'wol' {
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Device (Get-NtToolDevices -IncludeOffline $true); return }
+            $mac = ([string]$ui.Mac.Text).Trim()
+            if ($mac -eq '') { Add-NtToolOutput $Key 'Pick a device or type its MAC address first.'; return }
+            Add-NtToolOutput $Key ('{0}  {1}' -f (Get-Date).ToString('HH:mm:ss'), (Send-NtWakeOnLan -Mac $mac -Broadcasts (Get-NtBroadcasts)))
+            Add-NtToolOutput $Key '          The device must support Wake-on-LAN and have it enabled (BIOS/UEFI and network adapter settings); it usually takes 10-60 s to appear.'
+        }
+        'ports' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'ports'; return }
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Target (Get-NtToolDevices); return }
+            $t = ([string]$ui.Target.Text).Trim()
+            if ($t -match '^(\S+)\s*\|') { $t = $Matches[1] }
+            if ($t -eq '') { Add-NtToolOutput $Key 'Enter an IP address or host name.'; return }
+            $spec = [string]$ui.Ports.Text
+            if ($spec -like 'Top 100*') { $spec = 'top' } elseif ($spec -like 'All 1-1024*') { $spec = '1-1024' }
+            $to = 800
+            if ([string]$ui.Timeout.SelectedItem -match '^(\d+)') { $to = [int]$Matches[1] }
+            $ui.Out.Clear()
+            Start-NtToolJob 'ports' $Key 'Invoke-NtToolPortScan' @{ Target = $t; PortSpec = $spec; TimeoutMs = $to }
+        }
+        'dns' {
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Server (Get-NtDnsChoices); return }
+            $name = ([string]$ui.Name.Text).Trim()
+            if ($name -eq '') { Add-NtToolOutput $Key 'Enter a name (or an IP address for a reverse lookup).'; return }
+            $choice = [string]$ui.Server.Text
+            $servers = New-Object System.Collections.ArrayList
+            $labels = New-Object System.Collections.ArrayList
+            $pick = {
+                param($c)
+                if ($c -like 'Windows default*') { [void]$servers.Add(''); [void]$labels.Add('Windows default resolver') }
+                elseif ($c -match '^(\d+\.\d+\.\d+\.\d+)') { [void]$servers.Add($Matches[1]); [void]$labels.Add($c) }
+            }
+            if ($choice -like 'Compare all*') { foreach ($c in @($ui.Server.Items)) { & $pick ([string]$c) } }
+            elseif ($choice -match '^\d+\.\d+\.\d+\.\d+') { & $pick $choice }
+            else { & $pick 'Windows default' }
+            $ui.Out.Clear()
+            Add-NtToolOutput $Key ('{0} {1}' -f [string]$ui.Type.SelectedItem, $name)
+            Start-NtToolJob 'dns' $Key 'Invoke-NtToolDns' @{ Name = $name; Type = [string]$ui.Type.SelectedItem; Servers = [string[]]$servers.ToArray(); Labels = [string[]]$labels.ToArray() }
+        }
+        'whois' {
+            $q = ([string]$ui.Query.Text).Trim()
+            if ($q -eq '') { Add-NtToolOutput $Key 'Enter an IP address or a domain name.'; return }
+            $ui.Out.Clear()
+            Start-NtToolJob 'whois' $Key 'Invoke-NtToolWhois' @{ Query = $q }
+        }
+        'subnet' {
+            $ui.Out.Clear()
+            foreach ($l in (Get-NtSubnetInfo -Text ([string]$ui.Input.Text))) { Add-NtToolOutput $Key $l }
+        }
+        'perf' {
+            switch ($Action) {
+                'server' {
+                    $port = 5201
+                    [void][int]::TryParse(([string]$ui.Port.Text).Trim(), [ref]$port)
+                    Start-NtToolJob 'perfsrv' $Key 'Invoke-NtToolPerfServer' @{ Port = $port }
+                }
+                'serverstop' { Stop-NtToolJob 'perfsrv' }
+                'stop' { Stop-NtToolJob 'perfcli' }
+                default {
+                    $srv = ([string]$ui.Server.Text).Trim()
+                    if ($srv -match '^(\S+)\s*\|') { $srv = $Matches[1] }
+                    if ($srv -eq '') { Add-NtToolOutput $Key 'Enter the IP address of the PC running "Start server".'; return }
+                    $port = 5201
+                    [void][int]::TryParse(([string]$ui.Port.Text).Trim(), [ref]$port)
+                    $secs = 10
+                    if ([string]$ui.Duration.SelectedItem -match '^(\d+)') { $secs = [int]$Matches[1] }
+                    Start-NtToolJob 'perfcli' $Key 'Invoke-NtToolPerfClient' @{ Server = $srv; Port = $port; Seconds = $secs }
+                }
+            }
+        }
+        'walk' {
+            if ($Action -eq 'opencsv') {
+                $f = Get-NtDataFile -State $st -Name 'walktest.csv'
+                if ($f -and (Test-Path -LiteralPath $f)) { Start-Process -FilePath $f } else { Add-NtToolOutput $Key 'No walk test saved yet.' }
+                return
+            }
+            $loc = ([string]$ui.Location.Text).Trim()
+            if ($loc -eq '') { $loc = 'Spot ' + ($script:WalkRows.Count + 1) }
+            Start-NtToolJob 'walk' $Key 'Invoke-NtToolWalk' @{ Location = $loc; Gateway = [string]$st.GwIP; Probe = [string]$st.ProbeHost }
+        }
+        'capture' {
+            switch ($Action) {
+                'stop' { Stop-NtToolJob 'capture' }
+                'folder' {
+                    $dir = Get-NtDataFile -State $st -Name 'captures'
+                    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+                    Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $dir)
+                }
+                'admin' {
+                    if ($null -ne $st.Tools -and $null -ne $st.Tools.OnRestartAdmin) { & $st.Tools.OnRestartAdmin }
+                }
+                default {
+                    $secs = 30
+                    if ([string]$ui.Duration.SelectedItem -match '^(\d+)') { $secs = [int]$Matches[1] }
+                    $ip = ([string]$ui.IP.Text).Trim()
+                    if ($ip -match '^(\S+)\s*\|') { $ip = $Matches[1] }
+                    $ui.Out.Clear()
+                    Start-NtToolJob 'capture' $Key 'Invoke-NtToolCapture' @{ Seconds = $secs; IP = $ip; Port = ([string]$ui.Port.Text).Trim(); Dir = (Get-NtDataFile -State $st -Name 'captures') }
+                }
+            }
+        }
+    }
+}
+
+# Walk test: turn a sample into a table row, save it, print the table.
+function Add-NtWalkRow {
+    param($Result)
+    if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Location']) { return }
+    $a = Get-NtWifiSummary $Result.Wifi1
+    $b = Get-NtWifiSummary $Result.Wifi2
+    $sig = -1
+    if ($a.Signal -ge 0 -and $b.Signal -ge 0) { $sig = [int](($a.Signal + $b.Signal) / 2) } elseif ($a.Signal -ge 0) { $sig = $a.Signal } else { $sig = $b.Signal }
+    $gw = $Result.Pings[[string]$Result.Gateway]
+    $net = $Result.Pings[[string]$Result.Probe]
+    $fmt = { param($v, $f) if ($null -eq $v -or [double]$v -lt 0) { '-' } else { ([double]$v).ToString($f) } }
+    $row = [pscustomobject]@{
+        Time = $Result.Time.ToString('yyyy-MM-dd HH:mm:ss'); Location = $Result.Location; SignalPct = $sig
+        RxMbps = $b.Rx; TxMbps = $b.Tx; Channel = $b.Channel; Band = $b.Band; BSSID = $b.BSSID
+        RouterMs = (& $fmt $gw.Avg 'F1'); RouterLossPct = (& $fmt $gw.Loss 'F0'); RouterJitterMs = (& $fmt $gw.Jitter 'F1')
+        InternetMs = (& $fmt $net.Avg 'F1'); InternetLossPct = (& $fmt $net.Loss 'F0')
+    }
+    [void]$script:WalkRows.Add($row)
+    try {
+        $f = Get-NtDataFile -State $script:TS -Name 'walktest.csv'
+        $csv = @($row | ConvertTo-Csv -NoTypeInformation)
+        if (Test-Path -LiteralPath $f) { $csv = @($csv | Select-Object -Skip 1) }
+        [System.IO.File]::AppendAllText($f, (($csv -join [Environment]::NewLine) + [Environment]::NewLine))
+    } catch { }
+    $ui = $script:UI['walk']
+    $ui.Out.Clear()
+    Add-NtToolOutput 'walk' ('{0,-18} {1,6} {2,8} {3,8} {4,5} {5,-8} {6,9} {7,7} {8,8} {9,9} {10,7}' -f 'LOCATION', 'SIGNAL', 'RX MBIT', 'TX MBIT', 'CH', 'BAND', 'ROUTER ms', 'LOSS %', 'JITTER', 'INET ms', 'LOSS %')
+    foreach ($r in $script:WalkRows) {
+        $loc = [string]$r.Location
+        if ($loc.Length -gt 18) { $loc = $loc.Substring(0, 17) + '~' }
+        Add-NtToolOutput 'walk' ('{0,-18} {1,5}% {2,8} {3,8} {4,5} {5,-8} {6,9} {7,7} {8,8} {9,9} {10,7}' -f $loc, $r.SignalPct, $r.RxMbps, $r.TxMbps, $r.Channel, $r.Band, $r.RouterMs, $r.RouterLossPct, $r.RouterJitterMs, $r.InternetMs, $r.InternetLossPct)
+    }
+    if ($script:WalkRows.Count -ge 2) {
+        $best = @($script:WalkRows | Sort-Object { [int]$_.SignalPct } -Descending)[0]
+        $worst = @($script:WalkRows | Sort-Object { [int]$_.SignalPct })[0]
+        Add-NtToolOutput 'walk' ''
+        Add-NtToolOutput 'walk' ('Strongest: {0} ({1}%)   weakest: {2} ({3}%). Below ~40% expect slow speeds and drop-outs; a mesh node or extender works best where the signal is still 50-70%.' -f $best.Location, $best.SignalPct, $worst.Location, $worst.SignalPct)
+    }
+    Add-NtToolOutput 'walk' ('(saved to Data\walktest.csv)')
+}
+
+# ============================================================================ build the tab
+
+function New-NtToolsTab {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $script:TS = $State
+    if ($null -eq $State.Tools) { $State.Tools = @{} }
+
+    $page = New-Object System.Windows.Forms.TabPage
+    $page.Text = 'Tools'
+    $page.BackColor = Get-NtColor 'Back'
+
+    $list = New-Object System.Windows.Forms.ListBox
+    $list.Dock = [System.Windows.Forms.DockStyle]::Left
+    $list.Width = 190
+    $list.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $list.BackColor = Get-NtColor 'Node'
+    $list.ForeColor = Get-NtColor 'Text'
+    $list.Font = New-NtThemeFont 10
+    $list.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+    $list.ItemHeight = 28
+    foreach ($t in $script:ToolList) { [void]$list.Items.Add([string]$t[1]) }
+    $list.Add_DrawItem({
+        param($sender, $e)
+        try {
+            if ($e.Index -lt 0) { return }
+            $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+            $bg = Get-NtColor 'Node'; $fg = Get-NtColor 'Text'
+            if ($sel) { $bg = Get-NtColor 'Text'; $fg = Get-NtColor 'Back' }
+            $b = New-Object System.Drawing.SolidBrush($bg)
+            try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
+            $txt = ('  ' + [string]$sender.Items[$e.Index])
+            [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $txt, $sender.Font, $e.Bounds, $fg,
+                ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left))
+        } catch { }
+    })
+
+    $host2 = New-Object System.Windows.Forms.Panel
+    $host2.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $host2.BackColor = Get-NtColor 'Back'
+    $page.Controls.Add($host2)
+    $page.Controls.Add($list)
+
+    # ---- Wake-on-LAN
+    $u = New-NtToolPanel 'wol' 'Wake-on-LAN' 'Wake a sleeping PC, NAS or console by sending it a "magic packet". Offline devices from earlier scans are listed too.'
+    $u.Device = New-NtTCombo -Width 420
+    $u.Device.Add_SelectionChangeCommitted({
+        param($sender, $e)
+        try { if ([string]$sender.SelectedItem -match '(([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2})\s*$') { $script:UI['wol'].Mac.Text = $Matches[1] } } catch { }
+    })
+    $u.Mac = New-NtTBox '' 160
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Device'), $u.Device, (New-NtTButton 'Refresh' 'wol' 'refresh'), (New-NtTLabel 'MAC'), $u.Mac, (New-NtTButton 'Wake up' 'wol' 'run')))
+    $script:UI['wol'] = $u
+
+    # ---- Port scan
+    $u = New-NtToolPanel 'ports' 'Port scan' 'Which TCP ports a device has open, with the service banner or TLS certificate behind each. Only scan devices you own or may test.'
+    $u.Target = New-NtTCombo -Width 320 -Editable $true
+    $u.Ports = New-NtTCombo -Items @('Top 100 common ports', 'All 1-1024', '1-65535') -Width 170 -Editable $true
+    $u.Ports.Text = 'Top 100 common ports'
+    $u.Timeout = New-NtTCombo -Items @('800 ms timeout', '300 ms timeout (LAN)', '2000 ms timeout (slow / internet)') -Width 200
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Target'), $u.Target, (New-NtTButton 'Devices' 'ports' 'refresh'), (New-NtTLabel 'Ports'), $u.Ports, $u.Timeout, (New-NtTButton 'Scan' 'ports' 'run'), (New-NtTButton 'Stop' 'ports' 'stop')))
+    $script:UI['ports'] = $u
+
+    # ---- DNS lookup
+    $u = New-NtToolPanel 'dns' 'DNS lookup' 'Look up any record type through any resolver, or compare what different resolvers answer. An IP address gives a reverse (PTR) lookup.'
+    $u.Name = New-NtTBox 'example.com' 240
+    $u.Type = New-NtTCombo -Items @('A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SOA', 'SRV', 'PTR') -Width 80
+    $u.Server = New-NtTCombo -Items @('Windows default resolver') -Width 260
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Name'), $u.Name, (New-NtTLabel 'Type'), $u.Type, (New-NtTLabel 'Resolver'), $u.Server, (New-NtTButton 'Look up' 'dns' 'run')))
+    $script:UI['dns'] = $u
+
+    # ---- IP / domain info
+    $u = New-NtToolPanel 'whois' 'IP / domain info' 'Who owns an address or domain: reverse name, network (ASN), registry record, abuse contact, registrar and dates. Uses public RDAP and Team Cymru lookups.'
+    $u.Query = New-NtTBox '' 300
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'IP or domain'), $u.Query, (New-NtTButton 'Look up' 'whois' 'run')))
+    $script:UI['whois'] = $u
+
+    # ---- Subnet calculator
+    $u = New-NtToolPanel 'subnet' 'Subnet calculator' 'Network, broadcast, host range and size for an address and mask (192.168.1.10/24 or 192.168.1.10 255.255.255.0).'
+    $u.Input = New-NtTBox '192.168.1.10/24' 260
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Address / mask'), $u.Input, (New-NtTButton 'Calculate' 'subnet' 'run')))
+    $script:UI['subnet'] = $u
+
+    # ---- LAN speed test
+    $u = New-NtToolPanel 'perf' 'LAN speed test' 'Real speed between two PCs on your network: run "Start server" on one PC, then "Run test" on the other with the first PC''s IP. Shows whether Wi-Fi/extender or the internet is the bottleneck.' 2
+    $u.Port = New-NtTBox '5201' 60
+    $u.Bars[0].Controls.AddRange(@((New-NtTLabel 'This PC as server - port'), $u.Port, (New-NtTButton 'Start server' 'perf' 'server'), (New-NtTButton 'Stop server' 'perf' 'serverstop')))
+    $u.Server = New-NtTCombo -Width 320 -Editable $true
+    $u.Duration = New-NtTCombo -Items @('10 s each way', '5 s each way', '20 s each way') -Width 140
+    $u.Bars[1].Controls.AddRange(@((New-NtTLabel 'Test against server'), $u.Server, $u.Duration, (New-NtTButton 'Run test' 'perf' 'run'), (New-NtTButton 'Stop' 'perf' 'stop')))
+    $script:UI['perf'] = $u
+
+    # ---- Wi-Fi walk test
+    $u = New-NtToolPanel 'walk' 'Wi-Fi walk test' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
+    $u.Location = New-NtTBox '' 220
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv')))
+    $script:UI['walk'] = $u
+
+    # ---- Packet capture
+    $u = New-NtToolPanel 'capture' 'Packet capture' 'Record network traffic with Windows'' built-in pktmon and save it as .pcapng for Wireshark. Needs administrator rights. Captures may contain private data - handle with care.' 2
+    $u.Duration = New-NtTCombo -Items @('30 s', '10 s', '60 s', '120 s', '300 s') -Width 80
+    $u.IP = New-NtTCombo -Width 260 -Editable $true
+    $u.Port = New-NtTBox '' 70
+    $u.Bars[0].Controls.AddRange(@((New-NtTLabel 'Duration'), $u.Duration, (New-NtTLabel 'Only IP (optional)'), $u.IP, (New-NtTLabel 'Only port'), $u.Port, (New-NtTButton 'Start capture' 'capture' 'run'), (New-NtTButton 'Stop' 'capture' 'stop')))
+    $u.AdminLabel = New-NtTLabel ''
+    $u.Bars[1].Controls.AddRange(@($u.AdminLabel, (New-NtTButton 'Restart as administrator' 'capture' 'admin'), (New-NtTButton 'Open captures folder' 'capture' 'folder')))
+    $script:UI['capture'] = $u
+
+    foreach ($t in $script:ToolList) {
+        $p = $script:UI[[string]$t[0]].Panel
+        $p.Visible = $false
+        $host2.Controls.Add($p)
+    }
+    $list.Add_SelectedIndexChanged({
+        param($sender, $e)
+        try { Show-NtToolPanel -Index $sender.SelectedIndex } catch { }
+    })
+    $State.Tools.List = $list
+    $State.Tools.Page = $page
+    $list.SelectedIndex = 0
+    $page
+}
+
+function Show-NtToolPanel {
+    param([int]$Index)
+    if ($Index -lt 0) { return }
+    $key = [string]$script:ToolList[$Index][0]
+    foreach ($t in $script:ToolList) { $script:UI[[string]$t[0]].Panel.Visible = ([string]$t[0] -eq $key) }
+    $ui = $script:UI[$key]
+    $st = $script:TS
+    # fill drop-downs with what the tool knows right now
+    switch ($key) {
+        'wol'   { if ($ui.Device.Items.Count -eq 0) { Set-NtComboItems $ui.Device (Get-NtToolDevices -IncludeOffline $true) } }
+        'ports' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
+        'dns'   { Set-NtComboItems $ui.Server (Get-NtDnsChoices) }
+        'perf'  { if ($ui.Server.Items.Count -eq 0) { Set-NtComboItems $ui.Server (Get-NtToolDevices) } }
+        'capture' {
+            if ($ui.IP.Items.Count -eq 0) { Set-NtComboItems $ui.IP (Get-NtToolDevices) }
+            if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'Running as administrator: yes' } else { $ui.AdminLabel.Text = 'Running as administrator: NO - capture needs it' }
+        }
+        'subnet' {
+            if ($ui.Out.Text -eq '') {
+                $n = @($st.IntelNets | Select-Object -First 1)
+                if ($n.Count -gt 0) { $ui.Input.Text = ('{0}/{1}' -f $n[0].IP, $n[0].Prefix) }
+            }
+        }
+    }
+}
+
+# ============================================================================ public
+
+# Main timer: move streamed lines into the output boxes, finish jobs, enable/disable buttons.
+function Update-NtToolsTab {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    foreach ($k in @($script:Jobs.Keys)) {
+        $j = $script:Jobs[$k]
+        $lines = $j.Sync.Lines
+        while ([int]$j.Shown -lt $lines.Count) {
+            Add-NtToolOutput $j.Tool ([string]$lines[[int]$j.Shown])
+            $j.Shown = [int]$j.Shown + 1
+        }
+        if (Test-NtWorkerDone $j.Worker) {
+            $res = $null
+            try { $res = Complete-NtWorker $j.Worker } catch { }
+            while ([int]$j.Shown -lt $lines.Count) {
+                Add-NtToolOutput $j.Tool ([string]$lines[[int]$j.Shown])
+                $j.Shown = [int]$j.Shown + 1
+            }
+            if ($k -eq 'walk') { try { Add-NtWalkRow $res } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } }
+            try { $j.Runspace.Dispose() } catch { }
+            $script:Jobs.Remove($k)
+        }
+    }
+}
+
+# Opens the Tools tab on one tool with a value filled in (used by the LAN details right-click menu).
+function Show-NtTool {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Key, [string]$Value = '')
+    $idx = -1
+    for ($i = 0; $i -lt $script:ToolList.Count; $i++) { if ([string]$script:ToolList[$i][0] -eq $Key) { $idx = $i } }
+    if ($idx -lt 0) { return }
+    $State.Tools.List.SelectedIndex = $idx
+    Show-NtToolPanel -Index $idx
+    $ui = $script:UI[$Key]
+    switch ($Key) {
+        'wol'     { $ui.Mac.Text = $Value }
+        'ports'   { $ui.Target.Text = $Value }
+        'dns'     { $ui.Name.Text = $Value }
+        'whois'   { $ui.Query.Text = $Value }
+        'perf'    { $ui.Server.Text = $Value }
+        'capture' { $ui.IP.Text = $Value }
+        'subnet'  { $ui.Input.Text = $Value }
+    }
+}
+
+function Invoke-NtTool {
+    [CmdletBinding()]
+    param([string]$Key)
+    Invoke-NtToolAction -Key $Key -Action 'run'
+}
+
+# Output of the tool that is currently visible (for "Export TXT").
+function Get-NtToolOutput {
+    [CmdletBinding()]
+    param()
+    foreach ($t in $script:ToolList) {
+        $ui = $script:UI[[string]$t[0]]
+        if ($ui.Panel.Visible) { return @{ Key = [string]$t[0]; Text = [string]$ui.Out.Text } }
+    }
+    @{ Key = 'tools'; Text = '' }
+}
+
+# After the theme pass: make input fields stand out and give outputs a monospace font.
+function Set-NtToolInputStyle {
+    [CmdletBinding()]
+    param()
+    $fill = [System.Drawing.ColorTranslator]::FromHtml('#0b3d1a')
+    foreach ($c in $script:Inputs) {
+        try {
+            $c.BackColor = $fill
+            $c.ForeColor = Get-NtColor 'Text'
+            $c.Font = New-NtThemeFont 9.5
+            if ($c -is [System.Windows.Forms.TextBox]) { $c.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle }
+            if ($c -is [System.Windows.Forms.ComboBox]) { $c.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard }
+        } catch { }
+    }
+    foreach ($t in $script:ToolList) {
+        $ui = $script:UI[[string]$t[0]]
+        try {
+            $ui.Out.Font = New-NtThemeFont 9.5
+            $ui.Head.Font = New-NtThemeFont 9.5
+            $ui.Head.ForeColor = Get-NtColor 'Text'
+        } catch { }
+    }
+}
+
+function Stop-NtAllToolJobs {
+    [CmdletBinding()]
+    param()
+    foreach ($k in @($script:Jobs.Keys)) {
+        try { $script:Jobs[$k].Sync.Cancel = $true } catch { }
+        try { Stop-NtWorker $script:Jobs[$k].Worker } catch { }
+        try { $script:Jobs[$k].Runspace.Dispose() } catch { }
+    }
+    $script:Jobs.Clear()
+}
+
+Export-ModuleMember -Function New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

@@ -8,6 +8,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Models.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Live.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Uptime.psm1') -DisableNameChecking
 
 function New-NtRect {
     [CmdletBinding()]
@@ -43,7 +44,7 @@ function New-NtHostNode {
             }
         }
         default {
-            $title = [string](Get-NtProp $entry 'Name' '')
+            $title = [string](Get-NtDisplayName -State $State -Device $Device -NoLabel).Name
             if ($title -eq '') { $title = [string]$Device.IP }
         }
     }
@@ -105,8 +106,10 @@ function Get-NtNodeDetail {
     $via = $method
     if ($method -eq 'pending') { $via = 'in progress...' }
     if ($method -eq 'none') { $via = 'not found (tried {0}x)' -f (ConvertTo-NtInt (Get-NtProp $entry 'Tried' 0) 0) }
-    $name = [string](Get-NtProp $entry 'Name' '')
+    $disp = Get-NtDisplayName -State $State -Device $d -NoLabel
+    $name = [string]$disp.Name
     if ($name -eq '') { $name = '-' }
+    if ($disp.Source -ne '' -and $disp.Source -ne $method) { $via = $disp.Source }
 
     $stat = $null
     if ($State.Stats.ContainsKey([string]$d.IP)) { $stat = $State.Stats[[string]$d.IP] }
@@ -123,6 +126,9 @@ function Get-NtNodeDetail {
     $userLabel = Get-NtDeviceLabel -State $State -Device $d
     if ($userLabel -ne '') { [void]$lines.Add(('Label:      {0}' -f $userLabel)) }
     [void]$lines.Add(('Name:       {0}' -f $name))
+    if ([string]$disp.Note -ne '') { [void]$lines.Add(('Note:       {0}' -f $disp.Note)) }
+    $others = [string](Get-NtProp $entry 'Others' '')
+    if ($others -ne '') { [void]$lines.Add(('Also seen:  {0}' -f $others)) }
     [void]$lines.Add(('IP:         {0}' -f $d.IP))
     [void]$lines.Add(('MAC:        {0}{1}' -f $d.Mac, $macNote))
     $vendor = $intel.Vendor
@@ -168,6 +174,7 @@ function Get-NtNodeDetail {
         [void]$lines.Add(('  avg:  {0} ms  min: {1}  max: {2}' -f $sum.Avg, $min, $sum.Max))
         [void]$lines.Add(('  loss: {0} %' -f $sum.LossPct))
     }
+    try { foreach ($u in @(Get-NtUptimeLines -State $State -Device $d -Stat $stat)) { [void]$lines.Add([string]$u) } } catch { }
     ($lines.ToArray() -join "`r`n")
 }
 

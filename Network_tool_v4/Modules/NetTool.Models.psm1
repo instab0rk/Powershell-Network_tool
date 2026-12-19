@@ -84,8 +84,8 @@ function New-NtTopology {
 
 function New-NtNameEntry {
     [CmdletBinding()]
-    param([string]$Name = '', [string]$Method = 'pending', [int]$Tried = 0)
-    @{ Name = $Name; Method = $Method; Tried = $Tried; Last = [DateTime]::UtcNow }
+    param([string]$Name = '', [string]$Method = 'pending', [int]$Tried = 0, [string]$Others = '')
+    @{ Name = $Name; Method = $Method; Tried = $Tried; Last = [DateTime]::UtcNow; Others = $Others }
 }
 
 # Always returns an entry, never $null.

@@ -489,6 +489,184 @@ function Test-NtRouterWan {
     @{ Check = (New-NtCheck 'router' 'Router WAN (UPnP)' $status $value ($parts.ToArray() -join ', ')); Raw = $raw }
 }
 
+
+# ============================================================================ IPv6 health
+
+function Test-NtIpv6 {
+    [CmdletBinding()]
+    param()
+    $global6 = New-Object System.Collections.ArrayList
+    $gw6 = $false
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ([string]$nic.OperationalStatus -ne 'Up' -or [string]$nic.NetworkInterfaceType -in 'Loopback', 'Tunnel') { continue }
+            $props = $nic.GetIPProperties()
+            foreach ($u in $props.UnicastAddresses) {
+                $a = $u.Address
+                if ([string]$a.AddressFamily -ne 'InterNetworkV6') { continue }
+                if ($a.IsIPv6LinkLocal -or $a.IsIPv6SiteLocal) { continue }
+                $t = $a.ToString()
+                if ($t -match '^(fd|fc)') { continue }           # unique local, not internet
+                if (-not $global6.Contains($t)) { [void]$global6.Add($t) }
+            }
+            foreach ($g in $props.GatewayAddresses) { if ([string]$g.Address.AddressFamily -eq 'InterNetworkV6') { $gw6 = $true } }
+        }
+    } catch { }
+    if ($global6.Count -eq 0) {
+        return (New-NtCheck 'ipv6' 'IPv6' 'info' 'not available' 'No public IPv6 address: your ISP or router does not provide IPv6. Everything works over IPv4; nothing to fix.')
+    }
+    $ping = {
+        param([string[]]$Targets)
+        $pg = New-Object System.Net.NetworkInformation.Ping
+        $ok = 0; $sum = 0; $n = 0
+        try {
+            foreach ($t in $Targets) {
+                for ($i = 0; $i -lt 3; $i++) {
+                    $n++
+                    try { $r = $pg.Send($t, 1500); if ([string]$r.Status -eq 'Success') { $ok++; $sum += [int]$r.RoundtripTime } } catch { }
+                }
+            }
+        } finally { $pg.Dispose() }
+        $avg = -1.0
+        if ($ok -gt 0) { $avg = $sum / [double]$ok }
+        @{ Ok = $ok; N = $n; Avg = $avg }
+    }
+    $v6 = & $ping @('2606:4700:4700::1111', '2001:4860:4860::8888')
+    $v4 = & $ping @('1.1.1.1', '8.8.8.8')
+    $pub6 = ''
+    try {
+        $req = [System.Net.HttpWebRequest]::Create('https://api6.ipify.org')
+        $req.Timeout = 5000
+        $resp = $req.GetResponse()
+        try { $pub6 = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd().Trim() } finally { $resp.Close() }
+    } catch { }
+    if ($v6.Ok -eq 0 -and $pub6 -eq '') {
+        return (New-NtCheck 'ipv6' 'IPv6' 'warn' 'BROKEN' ('This PC has an IPv6 address ({0}) but cannot reach the internet over IPv6. Apps try IPv6 first, so some sites start slowly or fail. Fix IPv6 on the router, or turn it off there.' -f $global6[0]))
+    }
+    $txt = ('works: public IPv6 {0}' -f $pub6)
+    if ($pub6 -eq '') { $txt = ('works ({0})' -f $global6[0]) }
+    $detail = ('IPv6 ping {0:N0} ms vs IPv4 {1:N0} ms; {2}/{3} IPv6 pings answered' -f $v6.Avg, $v4.Avg, $v6.Ok, $v6.N)
+    $status = 'ok'
+    if ($v6.Ok -lt $v6.N) { $status = 'warn'; $detail += '. Some IPv6 pings were lost.' }
+    if ($v4.Avg -gt 0 -and $v6.Avg -gt 0 -and $v6.Avg -gt $v4.Avg + 30) { $status = 'warn'; $detail += ' IPv6 is clearly slower than IPv4 (poor IPv6 routing at the ISP?).' }
+    if (-not $gw6) { $detail += ' (no IPv6 default gateway listed)' }
+    New-NtCheck 'ipv6' 'IPv6' $status $txt $detail
+}
+
+# ============================================================================ this PC's security settings
+
+function Test-NtPcSecurity {
+    [CmdletBinding()]
+    param()
+    $out = New-Object System.Collections.ArrayList
+    # firewall profiles
+    try {
+        $prof = @(Get-NetFirewallProfile -ErrorAction Stop)
+        $off = @($prof | Where-Object { -not [bool]$_.Enabled } | ForEach-Object { [string]$_.Name })
+        if ($off.Count -gt 0) { [void]$out.Add((New-NtCheck 'pcfw' 'PC: Windows Firewall' 'bad' ('OFF for ' + ($off -join ', ')) 'Turn the firewall on for every profile (Windows Security > Firewall & network protection), unless another firewall product manages it.')) }
+        else { [void]$out.Add((New-NtCheck 'pcfw' 'PC: Windows Firewall' 'ok' 'on' 'On for Domain, Private and Public profiles')) }
+    } catch { [void]$out.Add((New-NtCheck 'pcfw' 'PC: Windows Firewall' 'unknown' 'n/a' $_.Exception.Message)) }
+    # network profile (Private / Public)
+    try {
+        $cp = @(Get-NetConnectionProfile -ErrorAction Stop)
+        $txt = (@($cp | ForEach-Object { '{0} ({1}): {2}' -f $_.Name, $_.InterfaceAlias, $_.NetworkCategory }) -join '; ')
+        $pub = @($cp | Where-Object { [string]$_.NetworkCategory -eq 'Public' })
+        if ($pub.Count -gt 0) { [void]$out.Add((New-NtCheck 'pcprofile' 'PC: network profile' 'info' 'Public' ($txt + '. Public hides this PC and blocks sharing - right for cafes/hotels; at home "Private" lets you share files and printers.'))) }
+        else { [void]$out.Add((New-NtCheck 'pcprofile' 'PC: network profile' 'ok' 'Private' ($txt + '. Make sure untrusted networks (cafes, hotels) are set to Public.'))) }
+    } catch { }
+    # SMBv1
+    try {
+        $smb1 = $null
+        try { $smb1 = [bool](Get-SmbServerConfiguration -ErrorAction Stop).EnableSMB1Protocol } catch {
+            $v = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters' -Name SMB1 -ErrorAction SilentlyContinue).SMB1
+            if ($null -ne $v) { $smb1 = ([int]$v -ne 0) }
+        }
+        if ($smb1 -eq $true) { [void]$out.Add((New-NtCheck 'pcsmb1' 'PC: SMBv1 file sharing' 'bad' 'ENABLED' 'SMBv1 is obsolete and was used by WannaCry. Disable "SMB 1.0/CIFS File Sharing Support" in Windows Features.')) }
+        elseif ($smb1 -eq $false) { [void]$out.Add((New-NtCheck 'pcsmb1' 'PC: SMBv1 file sharing' 'ok' 'disabled' 'Obsolete SMBv1 protocol is off')) }
+        else { [void]$out.Add((New-NtCheck 'pcsmb1' 'PC: SMBv1 file sharing' 'ok' 'not enabled' 'No SMBv1 server setting found (off by default on current Windows)')) }
+    } catch { }
+    # Remote Desktop
+    try {
+        $deny = (Get-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -ErrorAction Stop).fDenyTSConnections
+        if ([int]$deny -eq 0) { [void]$out.Add((New-NtCheck 'pcrdp' 'PC: Remote Desktop' 'warn' 'ENABLED' 'Others can log in to this PC remotely. Fine if you use it, but never forward port 3389 on the router; use a VPN instead.')) }
+        else { [void]$out.Add((New-NtCheck 'pcrdp' 'PC: Remote Desktop' 'ok' 'off' 'Remote Desktop connections are not accepted')) }
+    } catch { }
+    # sharing / discovery open on Public networks (rule groups by resource id, so it works in any language)
+    try {
+        $risky = New-Object System.Collections.ArrayList
+        foreach ($g in @(@('@FirewallAPI.dll,-28502', 'file and printer sharing'), @('@FirewallAPI.dll,-32752', 'network discovery'))) {
+            $r = @(Get-NetFirewallRule -Group $g[0] -ErrorAction SilentlyContinue | Where-Object { [string]$_.Enabled -eq 'True' -and ([string]$_.Profile -match 'Public|Any') })
+            if ($r.Count -gt 0) { [void]$risky.Add($g[1]) }
+        }
+        if ($risky.Count -gt 0) { [void]$out.Add((New-NtCheck 'pcsharing' 'PC: sharing on public networks' 'warn' 'ON' (('{0} is allowed on Public networks: others on a cafe or hotel Wi-Fi can see this PC. Turn it off for Public in Advanced sharing settings.' -f ($risky.ToArray() -join ' and '))))) }
+        else { [void]$out.Add((New-NtCheck 'pcsharing' 'PC: sharing on public networks' 'ok' 'off' 'File sharing and network discovery are not allowed on Public networks')) }
+    } catch { }
+    # Microsoft Defender
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        $age = [int]$mp.AntivirusSignatureAge
+        if (-not [bool]$mp.AntivirusEnabled) { [void]$out.Add((New-NtCheck 'pcav' 'PC: antivirus' 'info' 'Defender off' 'Microsoft Defender is not the active antivirus (another product may be installed).')) }
+        elseif (-not [bool]$mp.RealTimeProtectionEnabled) { [void]$out.Add((New-NtCheck 'pcav' 'PC: antivirus' 'bad' 'REAL-TIME OFF' 'Defender real-time protection is switched off. Turn it on in Windows Security.')) }
+        elseif ($age -gt 7) { [void]$out.Add((New-NtCheck 'pcav' 'PC: antivirus' 'warn' ('signatures {0} days old' -f $age) 'Defender definitions are out of date. Run Windows Update.')) }
+        else { [void]$out.Add((New-NtCheck 'pcav' 'PC: antivirus' 'ok' 'Defender on' ('Real-time protection on, definitions {0} day(s) old' -f $age))) }
+    } catch { [void]$out.Add((New-NtCheck 'pcav' 'PC: antivirus' 'info' 'unknown' 'Defender status not available (another antivirus product, or Defender is disabled by policy).')) }
+    $out.ToArray()
+}
+
+# ============================================================================ HTTPS interception
+
+# Connects to well-known sites and follows each certificate chain to its root. Roots from the
+# public root programme are in Windows' "Third-Party Root CAs" (AuthRoot) store; a root that is
+# not (and is not Microsoft's own) was installed locally - antivirus, company proxy or malware
+# that decrypts HTTPS.
+function Test-NtTlsInterception {
+    [CmdletBinding()]
+    param([string[]]$Sites = @('www.google.com', 'www.microsoft.com', 'www.cloudflare.com', 'github.com'))
+    $auth = New-Object System.Security.Cryptography.X509Certificates.X509Store('AuthRoot', 'LocalMachine')
+    $known = @{}
+    try {
+        $auth.Open('ReadOnly')
+        foreach ($c in $auth.Certificates) { $known[$c.Thumbprint] = $true }
+    } catch { } finally { $auth.Close() }
+    $vendors = 'avast|avg |kaspersky|eset|bitdefender|norton|mcafee|trend micro|f-secure|fortinet|fortigate|zscaler|netskope|sophos|blue ?coat|palo alto|umbrella|cisco|check ?point|watchguard|sonicwall|untangle|mitmproxy|fiddler|charles|burp|do_not_trust|adguard|kidsafe|qustodio|netnanny'
+    $bad = New-Object System.Collections.ArrayList
+    $av = New-Object System.Collections.ArrayList
+    $tested = 0
+    foreach ($site in $Sites) {
+        $c = New-Object System.Net.Sockets.TcpClient
+        try {
+            $ar = $c.BeginConnect($site, 443, $null, $null)
+            if (-not $ar.AsyncWaitHandle.WaitOne(4000)) { continue }
+            $c.EndConnect($ar)
+            $cb = [System.Net.Security.RemoteCertificateValidationCallback] { param($s, $cert, $chain, $err) $true }
+            $ssl = New-Object System.Net.Security.SslStream($c.GetStream(), $false, $cb)
+            try {
+                $ssl.AuthenticateAsClient($site)
+                $leaf = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+                $ch = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+                $ch.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+                [void]$ch.Build($leaf)
+                $root = $ch.ChainElements[$ch.ChainElements.Count - 1].Certificate
+                $tested++
+                $rootName = $root.GetNameInfo('SimpleName', $false)
+                if ($rootName -match ('(?i)' + $vendors) -or $leaf.Issuer -match ('(?i)' + $vendors)) {
+                    [void]$av.Add(('{0} via "{1}"' -f $site, $rootName))
+                } elseif (-not $known.ContainsKey($root.Thumbprint) -and $root.Subject -notmatch 'Microsoft') {
+                    [void]$bad.Add(('{0} via "{1}"' -f $site, $rootName))
+                }
+            } finally { $ssl.Dispose() }
+        } catch { } finally { $c.Close() }
+    }
+    if ($tested -eq 0) { return (New-NtCheck 'tlsint' 'HTTPS interception' 'unknown' 'not tested' 'Could not open HTTPS connections to the test sites') }
+    if ($bad.Count -gt 0) {
+        return (New-NtCheck 'tlsint' 'HTTPS interception' 'bad' 'UNKNOWN CA' ('HTTPS traffic is decrypted by a locally installed certificate authority that is not a public one: {0}. If no antivirus or company software explains this, check installed root certificates (certmgr.msc) for malware.' -f ($bad.ToArray() -join '; ')))
+    }
+    if ($av.Count -gt 0) {
+        return (New-NtCheck 'tlsint' 'HTTPS interception' 'warn' 'by security software' ('Your antivirus/filter inspects HTTPS ({0}). Usually intentional, but it weakens certificate checks; consider turning HTTPS scanning off.' -f ($av.ToArray() -join '; ')))
+    }
+    New-NtCheck 'tlsint' 'HTTPS interception' 'ok' 'none' ('{0} sites checked: certificates come from public certificate authorities' -f $tested)
+}
+
 # ============================================================================ worker entry
 
 function Invoke-NtNetChecks {
@@ -509,6 +687,9 @@ function Invoke-NtNetChecks {
     foreach ($c in @(Test-NtProxyVpn)) { [void]$items.Add($c) }
     [void]$items.Add((Test-NtTimeOffset))
     if ($DoMtu) { [void]$items.Add((Test-NtPathMtu -Target $ProbeHost)) }
+    try { [void]$items.Add((Test-NtIpv6)) } catch { }
+    try { foreach ($c in @(Test-NtPcSecurity)) { [void]$items.Add($c) } } catch { }
+    try { [void]$items.Add((Test-NtTlsInterception)) } catch { }
     $router = Test-NtRouterWan -Location $IgdLocation -PublicIP $PublicIP
     [void]$items.Add($router.Check)
     [pscustomobject]@{ Items = $items.ToArray(); Router = $router.Raw; DhcpServers = $knownDhcp; Time = (Get-Date); DidMtu = $DoMtu }
@@ -544,5 +725,5 @@ function Start-NtChecksJob {
     }
 }
 
-Export-ModuleMember -Function Invoke-NtDnsLookupA, Test-NtDnsIntegrity, Test-NtCaptivePortal, Test-NtProxyVpn, Test-NtTimeOffset,
+Export-ModuleMember -Function Test-NtIpv6, Test-NtPcSecurity, Test-NtTlsInterception, Invoke-NtDnsLookupA, Test-NtDnsIntegrity, Test-NtCaptivePortal, Test-NtProxyVpn, Test-NtTimeOffset,
     Test-NtPathMtu, Test-NtDhcpServers, Test-NtIpConflicts, Invoke-NtUpnpAction, Test-NtRouterWan, Invoke-NtNetChecks, Start-NtChecksJob

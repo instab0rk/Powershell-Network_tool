@@ -25,6 +25,15 @@ function Get-NtPingStat {
             LastSent = [long]-100000
             Ttl      = 0
             Consec   = 0         # consecutive lost pings
+            # availability (app clock ms; -1 = not set). 3 lost pings in a row = down.
+            StartMs     = [long]$State.Clock.ElapsedMilliseconds
+            UpSinceMs   = [long]-1
+            DownSinceMs = [long]-1
+            FirstLossMs = [long]-1
+            DownTotalMs = [long]0
+            Drops       = 0
+            LastDropMs  = [long]-1
+            LastDropLenMs = [long]0
         }
     }
     $State.Stats[$IP]
@@ -121,6 +130,15 @@ function Update-NtLive {
             $rec.Sum = [long]$rec.Sum + $rtt
             $rec.Last = $rtt
             $rec.Consec = 0
+            $rec.FirstLossMs = [long]-1
+            if ([long]$rec.DownSinceMs -ge 0) {
+                $len = $now - [long]$rec.DownSinceMs
+                $rec.DownTotalMs = [long]$rec.DownTotalMs + $len
+                $rec.LastDropLenMs = $len
+                $rec.DownSinceMs = [long]-1
+                $rec.UpSinceMs = $now
+            }
+            if ([long]$rec.UpSinceMs -lt 0) { $rec.UpSinceMs = $now }
             if ([int]$rec.Min -lt 0 -or $rtt -lt [int]$rec.Min) { $rec.Min = $rtt }
             if ($rtt -gt [int]$rec.Max) { $rec.Max = $rtt }
             [void]$rec.Hist.Add($rtt)
@@ -128,6 +146,14 @@ function Update-NtLive {
             $rec.Lost = [int]$rec.Lost + 1
             $rec.Last = -1
             $rec.Consec = [int]$rec.Consec + 1
+            if ([int]$rec.Consec -eq 1) { $rec.FirstLossMs = $now }
+            if ([int]$rec.Consec -eq 3 -and [long]$rec.DownSinceMs -lt 0) {
+                $start = [long]$rec.FirstLossMs
+                if ($start -lt 0) { $start = $now }
+                if ([long]$rec.UpSinceMs -ge 0) { $rec.Drops = [int]$rec.Drops + 1; $rec.LastDropMs = $start }
+                $rec.DownSinceMs = $start
+                $rec.UpSinceMs = [long]-1
+            }
             [void]$rec.Hist.Add(-1)
         }
         if ($rec.Hist.Count -gt 60) { $rec.Hist.RemoveAt(0) }

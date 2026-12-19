@@ -112,9 +112,10 @@ function Get-NtInfoRows {
             $ip = [string]$d.IP
             if ($ip -eq '' -or $seen.ContainsKey($ip)) { continue }
             $seen[$ip] = $true
-            $entry = Get-NtNameEntry -Cache $State.Cache -Device $d
-            $name = [string](Get-NtProp $entry 'Name' '')
+            $disp = Get-NtDisplayName -State $State -Device $d -NoLabel
+            $name = [string]$disp.Name
             if ($name -eq '') { $name = '-' }
+            elseif ([string]$disp.Note -ne '') { $name = ('{0} (DNS name stale)' -f $name) }
             $intel = Get-NtHostIntel -State $State -Device $d
             $stat = $null
             if ($State.Stats.ContainsKey($ip)) { $stat = $State.Stats[$ip] }

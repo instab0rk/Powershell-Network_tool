@@ -1,0 +1,699 @@
+# NetTool.ToolsEngine
+# Work behind the Tools tab. Functions that take -Sync run in a background runspace and report
+# progress by adding lines to $Sync.Lines; they stop early when $Sync.Cancel is set.
+#   Wake-on-LAN, subnet calculator (both instant, GUI thread)
+#   port scan with service banners / TLS certificates
+#   DNS lookup (any record type, any resolver, compare resolvers)
+#   IP / domain info (reverse DNS, ASN via Team Cymru, RDAP registry data)
+#   LAN throughput test (server + client over TCP)
+#   Wi-Fi walk test sample
+#   packet capture with Windows pktmon -> .pcapng
+# ASCII only.
+
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
+
+function Write-NtToolLine {
+    param($Sync, [string]$Text)
+    if ($null -ne $Sync) { [void]$Sync.Lines.Add($Text) }
+}
+
+function New-NtToolSync {
+    [hashtable]::Synchronized(@{ Lines = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)); Cancel = $false; Result = $null })
+}
+
+# ============================================================================ Wake-on-LAN
+
+function Send-NtWakeOnLan {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Mac, [string[]]$Broadcasts = @())
+    $hex = ($Mac -replace '[^0-9A-Fa-f]', '')
+    if ($hex.Length -ne 12) { throw ('"{0}" is not a MAC address' -f $Mac) }
+    $macBytes = New-Object 'byte[]' 6
+    for ($i = 0; $i -lt 6; $i++) { $macBytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
+    $packet = New-Object 'byte[]' 102
+    for ($i = 0; $i -lt 6; $i++) { $packet[$i] = 255 }
+    for ($r = 1; $r -le 16; $r++) { [Array]::Copy($macBytes, 0, $packet, $r * 6, 6) }
+    $targets = @(@($Broadcasts) + '255.255.255.255' | Where-Object { $_ } | Select-Object -Unique)
+    $udp = New-Object System.Net.Sockets.UdpClient
+    $sent = New-Object System.Collections.ArrayList
+    try {
+        $udp.EnableBroadcast = $true
+        foreach ($t in $targets) {
+            foreach ($port in 9, 7) {
+                try {
+                    [void]$udp.Send($packet, $packet.Length, [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Parse($t), $port))
+                    [void]$sent.Add(('{0}:{1}' -f $t, $port))
+                } catch { }
+            }
+        }
+    } finally { $udp.Close() }
+    $pretty = (($hex.ToUpper() -split '(..)' | Where-Object { $_ }) -join '-')
+    ('Magic packet for {0} sent to {1}' -f $pretty, ($sent.ToArray() -join ', '))
+}
+
+# ============================================================================ subnet calculator
+
+function Get-NtSubnetInfo {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Text)
+    $t = $Text.Trim()
+    $ip = ''; $prefix = -1
+    if ($t -match '^(\d{1,3}(\.\d{1,3}){3})\s*/\s*(\d{1,2})$') { $ip = $Matches[1]; $prefix = [int]$Matches[3] }
+    elseif ($t -match '^(\d{1,3}(\.\d{1,3}){3})\s+(\d{1,3}(\.\d{1,3}){3})$') {
+        $ip = $Matches[1]
+        $maskL = ConvertTo-NtIPLong $Matches[3]
+        $bits = [Convert]::ToString([long]$maskL, 2).PadLeft(32, '0')
+        if ($bits -notmatch '^1*0*$') { throw 'That subnet mask is not contiguous' }
+        $prefix = ($bits.ToCharArray() | Where-Object { $_ -eq '1' }).Count
+    }
+    elseif ($t -match '^(\d{1,3}(\.\d{1,3}){3})$') { $ip = $Matches[1]; $prefix = 24 }
+    else { throw 'Use 192.168.1.10/24 or 192.168.1.10 255.255.255.0' }
+    if (-not (Test-NtIPv4 $ip)) { throw ('"{0}" is not a valid IPv4 address' -f $ip) }
+    if ($prefix -lt 0 -or $prefix -gt 32) { throw 'Prefix must be 0-32' }
+
+    $ipL = [long](ConvertTo-NtIPLong $ip)
+    $maskL = [long]0
+    if ($prefix -gt 0) { $maskL = ([long]4294967295 -shl (32 - $prefix)) -band [long]4294967295 }
+    $wild = (-bnot $maskL) -band [long]4294967295
+    $net = $ipL -band $maskL
+    $bc = $net -bor $wild
+    $total = [Math]::Pow(2, 32 - $prefix)
+    $first = $net + 1; $last = $bc - 1; $usable = $total - 2
+    if ($prefix -eq 32) { $first = $net; $last = $net; $usable = 1 }
+    elseif ($prefix -eq 31) { $first = $net; $last = $bc; $usable = 2 }
+    $kind = 'public internet address'
+    if ($ip -match '^10\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.') { $kind = 'private (RFC 1918)' }
+    elseif ($ip -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.') { $kind = 'carrier-grade NAT (RFC 6598)' }
+    elseif ($ip -match '^127\.') { $kind = 'loopback' }
+    elseif ($ip -match '^169\.254\.') { $kind = 'link-local (no DHCP answer)' }
+    elseif ($ip -match '^(22[4-9]|23\d)\.') { $kind = 'multicast' }
+    elseif ($ip -match '^(24\d|25[0-5])\.') { $kind = 'reserved' }
+    $bin = {
+        param([long]$v)
+        $s = [Convert]::ToString($v, 2).PadLeft(32, '0')
+        ('{0}.{1}.{2}.{3}' -f $s.Substring(0, 8), $s.Substring(8, 8), $s.Substring(16, 8), $s.Substring(24, 8))
+    }
+    @(
+        ('Address      {0}/{1}   ({2})' -f $ip, $prefix, $kind),
+        ('Netmask      {0}  =  /{1}' -f (ConvertFrom-NtIPLong $maskL), $prefix),
+        ('Wildcard     {0}' -f (ConvertFrom-NtIPLong $wild)),
+        ('Network      {0}/{1}' -f (ConvertFrom-NtIPLong $net), $prefix),
+        ('Broadcast    {0}' -f (ConvertFrom-NtIPLong $bc)),
+        ('First host   {0}' -f (ConvertFrom-NtIPLong $first)),
+        ('Last host    {0}' -f (ConvertFrom-NtIPLong $last)),
+        ('Usable hosts {0:N0}   (total addresses {1:N0})' -f $usable, $total),
+        '',
+        ('Address bits {0}' -f (& $bin $ipL)),
+        ('Mask bits    {0}' -f (& $bin $maskL)),
+        ('Network bits {0}' -f (& $bin $net))
+    )
+}
+
+# ============================================================================ port scan
+
+$script:TopPorts = @(7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143, 144, 179, 199,
+    389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646, 873, 990, 993, 995, 1025, 1026, 1027, 1028,
+    1029, 1110, 1433, 1720, 1723, 1755, 1883, 1900, 2000, 2001, 2049, 2121, 2717, 3000, 3128, 3306, 3389, 3986, 4899, 5000, 5009,
+    5051, 5060, 5101, 5190, 5357, 5432, 5631, 5666, 5800, 5900, 6000, 6001, 6646, 7000, 7070, 8000, 8008, 8009, 8080, 8081, 8443,
+    8888, 9000, 9100, 9999, 10000, 32400, 49152, 62078)
+
+function ConvertTo-NtPortList {
+    [CmdletBinding()]
+    param([string]$Spec)
+    $s = ([string]$Spec).Trim().ToLower()
+    if ($s -eq '' -or $s -like 'top*') { return , ([int[]]$script:TopPorts) }
+    $list = New-Object System.Collections.Generic.HashSet[int]
+    foreach ($part in $s.Split(',')) {
+        $p = $part.Trim()
+        if ($p -match '^(\d+)\s*-\s*(\d+)$') {
+            $a = [int]$Matches[1]; $b = [int]$Matches[2]
+            if ($b -lt $a) { $tmp = $a; $a = $b; $b = $tmp }
+            for ($i = [Math]::Max(1, $a); $i -le [Math]::Min(65535, $b); $i++) { [void]$list.Add($i) }
+        } elseif ($p -match '^\d+$') {
+            $v = [int]$p
+            if ($v -ge 1 -and $v -le 65535) { [void]$list.Add($v) }
+        } elseif ($p -ne '') { throw ('Cannot read port "{0}"' -f $p) }
+    }
+    if ($list.Count -gt 5000) { throw 'Please scan at most 5000 ports at a time' }
+    $arr = New-Object 'int[]' $list.Count
+    $list.CopyTo($arr)
+    [Array]::Sort($arr)
+    , $arr
+}
+
+function Get-NtServiceBanner {
+    [CmdletBinding()]
+    param([string]$Target, [int]$Port, [int]$TimeoutMs = 2000)
+    $tls = @(443, 465, 636, 853, 989, 990, 993, 995, 5986, 8443, 9443)
+    $http = @(80, 81, 3000, 5000, 7070, 8000, 8008, 8080, 8081, 8888, 9000, 9100, 10000, 32400)
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect($Target, $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($TimeoutMs)) { return '' }
+        $c.EndConnect($ar)
+        $ns = $c.GetStream()
+        $ns.ReadTimeout = $TimeoutMs
+        $ns.WriteTimeout = $TimeoutMs
+        if ($tls -contains $Port) {
+            $cb = [System.Net.Security.RemoteCertificateValidationCallback] { param($s, $cert, $chain, $err) $true }
+            $ssl = New-Object System.Net.Security.SslStream($ns, $false, $cb)
+            try {
+                $ssl.AuthenticateAsClient($Target)
+                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+                $days = [int]($cert.NotAfter - (Get-Date)).TotalDays
+                $warn = ''
+                if ($days -lt 0) { $warn = '  EXPIRED' } elseif ($days -lt 21) { $warn = '  (expires soon)' }
+                $self = ''
+                if ($cert.Subject -eq $cert.Issuer) { $self = ', self-signed' }
+                return ('TLS {0}, cert {1} by {2}{3}, expires {4} ({5} days){6}' -f $ssl.SslProtocol, $cert.GetNameInfo('SimpleName', $false), $cert.GetNameInfo('SimpleName', $true), $self, $cert.NotAfter.ToString('yyyy-MM-dd'), $days, $warn)
+            } finally { $ssl.Dispose() }
+        }
+        if ($http -contains $Port) {
+            $req = [System.Text.Encoding]::ASCII.GetBytes(('HEAD / HTTP/1.0{0}Host: {1}{0}User-Agent: NetworkTool{0}{0}' -f "`r`n", $Target))
+            $ns.Write($req, 0, $req.Length)
+        }
+        $buf = New-Object 'byte[]' 1024
+        $sb = New-Object System.Text.StringBuilder
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+        while ([DateTime]::UtcNow -lt $deadline -and $sb.Length -lt 1024) {
+            if ($ns.DataAvailable) {
+                $n = $ns.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                [void]$sb.Append([System.Text.Encoding]::ASCII.GetString($buf, 0, $n))
+                if ($http -notcontains $Port) { break }
+            } else { Start-Sleep -Milliseconds 50 }
+        }
+        $text = $sb.ToString()
+        if ($text -eq '') { return '' }
+        if ($text -match '^HTTP/') {
+            $status = ($text -split "`r?`n")[0]
+            $server = ''
+            if ($text -match '(?im)^Server:\s*(.+?)\s*$') { $server = ', server ' + $Matches[1] }
+            return ($status + $server)
+        }
+        $line = (($text -split "`r?`n") | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+        ($line -replace '[^\x20-\x7E]', '.').Trim()
+    } catch {
+        ''
+    } finally { $c.Close() }
+}
+
+function Invoke-NtToolPortScan {
+    [CmdletBinding()]
+    param($Sync, [string]$Target, [string]$PortSpec = 'top', [int]$TimeoutMs = 800)
+    try {
+        $ports = ConvertTo-NtPortList $PortSpec
+    } catch { Write-NtToolLine $Sync ('ERROR: ' + $_.Exception.Message); return }
+    $ip = $Target
+    try {
+        $tmp = $null
+        if (-not [System.Net.IPAddress]::TryParse($Target, [ref]$tmp)) {
+            $ip = (@([System.Net.Dns]::GetHostAddresses($Target) | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' })[0]).ToString()
+        }
+    } catch { Write-NtToolLine $Sync ('ERROR: cannot resolve {0}' -f $Target); return }
+    Write-NtToolLine $Sync ('Scanning {0} ({1}): {2} TCP port(s), timeout {3} ms' -f $Target, $ip, $ports.Count, $TimeoutMs)
+    $open = New-Object System.Collections.ArrayList
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $batch = 200
+    for ($b = 0; $b -lt $ports.Count; $b += $batch) {
+        if ($Sync.Cancel) { Write-NtToolLine $Sync 'Stopped.'; break }
+        $end = [Math]::Min($ports.Count, $b + $batch) - 1
+        $jobs = New-Object System.Collections.ArrayList
+        foreach ($p in $ports[$b..$end]) {
+            $c = New-Object System.Net.Sockets.TcpClient
+            try { [void]$jobs.Add(@{ Port = $p; Client = $c; Ar = $c.BeginConnect($ip, $p, $null, $null) }) } catch { $c.Close() }
+        }
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            $pending = @($jobs | Where-Object { -not $_.Ar.IsCompleted }).Count
+            if ($pending -eq 0) { break }
+            Start-Sleep -Milliseconds 30
+        }
+        foreach ($j in $jobs) {
+            try {
+                if ($j.Ar.IsCompleted) { $j.Client.EndConnect($j.Ar); if ($j.Client.Connected) { [void]$open.Add([int]$j.Port) } }
+            } catch { }
+            try { $j.Client.Close() } catch { }
+        }
+        $done = $end + 1
+        if ($ports.Count -gt $batch) { Write-NtToolLine $Sync ('  ... {0}/{1} ports checked, {2} open so far' -f $done, $ports.Count, $open.Count) }
+    }
+    Write-NtToolLine $Sync ''
+    if ($open.Count -eq 0) {
+        Write-NtToolLine $Sync ('No open ports found ({0:N1} s). The device may be off, firewalled, or not reachable.' -f $sw.Elapsed.TotalSeconds)
+        return
+    }
+    Write-NtToolLine $Sync ('{0} open port(s) - reading service banners:' -f $open.Count)
+    Write-NtToolLine $Sync ('PORT    SERVICE      BANNER / CERTIFICATE')
+    foreach ($p in ($open | Sort-Object)) {
+        if ($Sync.Cancel) { break }
+        $name = Get-NtPortName $p
+        if ($name -eq 'tcp') { $name = '' }
+        $banner = Get-NtServiceBanner -Target $ip -Port $p
+        Write-NtToolLine $Sync ('{0,-7} {1,-12} {2}' -f $p, $name, $banner)
+    }
+    $risk = Get-NtExposure -Ports ([int[]]$open.ToArray())
+    if (@($risk).Count -gt 0) { Write-NtToolLine $Sync ('Risky services: ' + (@($risk) -join ', ')) }
+    Write-NtToolLine $Sync ('Done in {0:N1} s.' -f $sw.Elapsed.TotalSeconds)
+}
+
+# ============================================================================ DNS lookup
+
+function Format-NtDnsRecord {
+    param($R)
+    $t = [string]$R.Type
+    $data = ''
+    switch ($t) {
+        'A'     { $data = [string]$R.IPAddress }
+        'AAAA'  { $data = [string]$R.IPAddress }
+        'CNAME' { $data = [string]$R.NameHost }
+        'NS'    { $data = [string]$R.NameHost }
+        'PTR'   { $data = [string]$R.NameHost }
+        'MX'    { $data = ('{0} {1}' -f $R.Preference, $R.NameExchange) }
+        'TXT'   { $data = ('"' + (@($R.Strings) -join '" "') + '"') }
+        'SRV'   { $data = ('{0} {1} {2}:{3}' -f $R.Priority, $R.Weight, $R.NameTarget, $R.Port) }
+        'SOA'   { $data = ('{0} {1} serial {2}' -f $R.PrimaryServer, $R.NameAdministrator, $R.SerialNumber) }
+        default { $data = (($R | Out-String).Trim() -replace '\s+', ' ') }
+    }
+    ('{0,-6} {1,-7} {2}' -f $t, ('ttl ' + $R.TTL), $data)
+}
+
+function Invoke-NtToolDns {
+    [CmdletBinding()]
+    param($Sync, [string]$Name, [string]$Type = 'A', [string[]]$Servers = @(''), [string[]]$Labels = @())
+    $n = $Name.Trim()
+    $tmp = $null
+    if ([System.Net.IPAddress]::TryParse($n, [ref]$tmp) -and $Type -in 'A', 'AAAA', 'PTR') {
+        $Type = 'PTR'
+        $b = $tmp.GetAddressBytes()
+        [Array]::Reverse($b)
+        $n = (($b | ForEach-Object { [string]$_ }) -join '.') + '.in-addr.arpa'
+        Write-NtToolLine $Sync ('{0} is an IP address: looking up its name (PTR {1})' -f $Name, $n)
+    }
+    for ($i = 0; $i -lt $Servers.Count; $i++) {
+        if ($Sync.Cancel) { break }
+        $srv = [string]$Servers[$i]
+        $label = 'Windows default resolver'
+        if ($srv -ne '') { $label = $srv }
+        if ($i -lt $Labels.Count -and [string]$Labels[$i] -ne '') { $label = $Labels[$i] }
+        Write-NtToolLine $Sync ''
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try {
+            $args2 = @{ Name = $n; Type = $Type; DnsOnly = $true; NoHostsFile = $true; ErrorAction = 'Stop' }
+            if ($srv -ne '') { $args2.Server = $srv; $args2.QuickTimeout = $true }
+            $res = @(Resolve-DnsName @args2)
+            $sw.Stop()
+            $answers = @($res | Where-Object { $null -eq $_.PSObject.Properties['Section'] -or [string]$_.Section -eq 'Answer' })
+            Write-NtToolLine $Sync ('{0}  ({1} ms, {2} record(s))' -f $label, $sw.ElapsedMilliseconds, $answers.Count)
+            foreach ($r in $answers) { Write-NtToolLine $Sync ('  ' + (Format-NtDnsRecord $r)) }
+        } catch {
+            $sw.Stop()
+            $msg = $_.Exception.Message
+            if ($msg -match 'does not exist|DNS name does not exist') { $msg = 'NXDOMAIN (name does not exist)' }
+            Write-NtToolLine $Sync ('{0}  ({1} ms): {2}' -f $label, $sw.ElapsedMilliseconds, $msg)
+        }
+    }
+}
+
+# ============================================================================ IP / domain info
+
+function Invoke-NtRdap {
+    param([string]$Url)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    $req = [System.Net.HttpWebRequest]::Create($Url)
+    $req.Accept = 'application/rdap+json, application/json'
+    $req.UserAgent = 'NetworkTool/1.0'
+    $req.Timeout = 12000
+    $req.AllowAutoRedirect = $true
+    $resp = $req.GetResponse()
+    try { $text = (New-Object System.IO.StreamReader($resp.GetResponseStream())).ReadToEnd() } finally { $resp.Close() }
+    $text | ConvertFrom-Json
+}
+
+function Get-NtVcardValue {
+    param($Entity, [string]$Field)
+    try {
+        foreach ($item in @($Entity.vcardArray[1])) {
+            if ([string]$item[0] -eq $Field) { return [string]$item[3] }
+        }
+    } catch { }
+    ''
+}
+
+function Get-NtRdapEntities {
+    param($Obj)
+    $out = New-Object System.Collections.ArrayList
+    foreach ($e in @($Obj.entities)) {
+        if ($null -eq $e) { continue }
+        [void]$out.Add($e)
+        foreach ($sub in @($e.entities)) { if ($null -ne $sub) { [void]$out.Add($sub) } }
+    }
+    $out.ToArray()
+}
+
+function Get-NtAsnInfo {
+    param([string]$IP, $Sync)
+    try {
+        $rev = ($IP.Split('.')[3..0]) -join '.'
+        $o = @(Resolve-DnsName -Name ($rev + '.origin.asn.cymru.com') -Type TXT -DnsOnly -ErrorAction Stop | Where-Object { [string]$_.Type -eq 'TXT' })
+        if ($o.Count -eq 0) { return }
+        $f = ((@($o[0].Strings) -join '') -split '\|') | ForEach-Object { $_.Trim() }
+        $asn = ($f[0] -split ' ')[0]
+        $name = ''
+        try {
+            $a = @(Resolve-DnsName -Name ('AS' + $asn + '.asn.cymru.com') -Type TXT -DnsOnly -ErrorAction Stop | Where-Object { [string]$_.Type -eq 'TXT' })
+            if ($a.Count -gt 0) { $name = (((@($a[0].Strings) -join '') -split '\|')[-1]).Trim() }
+        } catch { }
+        Write-NtToolLine $Sync ('Network (ASN)  AS{0} {1}' -f $asn, $name)
+        Write-NtToolLine $Sync ('Prefix         {0}   country {1}   registry {2}   allocated {3}' -f $f[1], $f[2], $f[3], $f[4])
+    } catch {
+        Write-NtToolLine $Sync 'Network (ASN)  lookup failed'
+    }
+}
+
+function Invoke-NtToolWhois {
+    [CmdletBinding()]
+    param($Sync, [string]$Query)
+    $q = $Query.Trim()
+    $tmp = $null
+    $isIP = [System.Net.IPAddress]::TryParse($q, [ref]$tmp)
+    if ($isIP) {
+        $ip = $tmp.ToString()
+        Write-NtToolLine $Sync ('IP address     {0}' -f $ip)
+        try { Write-NtToolLine $Sync ('Name (PTR)     {0}' -f [System.Net.Dns]::GetHostEntry($ip).HostName) } catch { Write-NtToolLine $Sync 'Name (PTR)     none' }
+        if ($ip -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.)') {
+            Write-NtToolLine $Sync 'This is a private/local address: it has no public owner record.'
+            return
+        }
+        Get-NtAsnInfo -IP $ip -Sync $Sync
+        try {
+            $r = Invoke-NtRdap ('https://rdap.org/ip/' + $ip)
+            Write-NtToolLine $Sync ('Registry name  {0}   handle {1}' -f $r.name, $r.handle)
+            Write-NtToolLine $Sync ('Range          {0} - {1}   country {2}' -f $r.startAddress, $r.endAddress, $r.country)
+            foreach ($e in (Get-NtRdapEntities $r)) {
+                $roles = (@($e.roles) -join ',')
+                $fn = Get-NtVcardValue $e 'fn'
+                $mail = Get-NtVcardValue $e 'email'
+                if ($fn -ne '' -or $mail -ne '') { Write-NtToolLine $Sync ('  {0,-22} {1} {2}' -f ('[' + $roles + ']'), $fn, $mail) }
+            }
+        } catch {
+            Write-NtToolLine $Sync ('Registry (RDAP) lookup failed: {0}' -f $_.Exception.Message)
+        }
+        return
+    }
+    # domain
+    $domain = $q.ToLower().TrimEnd('.')
+    if ($domain -match '^https?://([^/:]+)') { $domain = $Matches[1] }
+    Write-NtToolLine $Sync ('Domain         {0}' -f $domain)
+    $firstIP = ''
+    try {
+        $ips = @([System.Net.Dns]::GetHostAddresses($domain) | ForEach-Object { $_.ToString() })
+        Write-NtToolLine $Sync ('Addresses      {0}' -f ($ips -join ', '))
+        $firstIP = @($ips | Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' } | Select-Object -First 1)[0]
+    } catch { Write-NtToolLine $Sync 'Addresses      none (does not resolve)' }
+    $parts = $domain.Split('.')
+    $reg = $domain
+    if ($parts.Count -gt 2) { $reg = ($parts[-2..-1]) -join '.' }
+    if ($parts.Count -gt 2 -and $parts[-1].Length -eq 2 -and @('co', 'com', 'net', 'org', 'gov', 'ac', 'edu', 'ltd', 'plc', 'or', 'ne', 'go') -contains $parts[-2]) { $reg = ($parts[-3..-1]) -join '.' }      # e.g. example.co.uk
+    try {
+        $r = Invoke-NtRdap ('https://rdap.org/domain/' + $reg)
+        if ($reg -ne $domain) { Write-NtToolLine $Sync ('Registered as  {0}' -f $reg) }
+        foreach ($ev in @($r.events)) {
+            if ($null -eq $ev) { continue }
+            $d = [string]$ev.eventDate
+            if ($d.Length -ge 10) { $d = $d.Substring(0, 10) }
+            Write-NtToolLine $Sync ('{0,-14} {1}' -f ([string]$ev.eventAction), $d)
+        }
+        Write-NtToolLine $Sync ('Status         {0}' -f (@($r.status) -join ', '))
+        Write-NtToolLine $Sync ('Name servers   {0}' -f (@($r.nameservers | ForEach-Object { $_.ldhName }) -join ', '))
+        foreach ($e in (Get-NtRdapEntities $r)) {
+            $roles = (@($e.roles) -join ',')
+            $fn = Get-NtVcardValue $e 'fn'
+            if ($fn -ne '') { Write-NtToolLine $Sync ('  {0,-22} {1}' -f ('[' + $roles + ']'), $fn) }
+        }
+    } catch {
+        Write-NtToolLine $Sync ('Registry (RDAP) lookup failed for {0}: {1}' -f $reg, $_.Exception.Message)
+    }
+    if ($firstIP) {
+        Write-NtToolLine $Sync ''
+        Write-NtToolLine $Sync ('Hosted at {0}:' -f $firstIP)
+        Get-NtAsnInfo -IP $firstIP -Sync $Sync
+    }
+}
+
+# ============================================================================ LAN throughput test
+
+function Read-NtLine {
+    param($Stream, [int]$Max = 128)
+    $sb = New-Object System.Text.StringBuilder
+    while ($sb.Length -lt $Max) {
+        $b = $Stream.ReadByte()
+        if ($b -lt 0 -or $b -eq 10) { break }
+        if ($b -ne 13) { [void]$sb.Append([char]$b) }
+    }
+    $sb.ToString()
+}
+
+function Format-NtMbps {
+    param([double]$Bytes, [double]$Ms)
+    if ($Ms -le 0) { return '0' }
+    '{0:N0}' -f ($Bytes * 8.0 / ($Ms / 1000.0) / 1e6)
+}
+
+# Server: accepts test connections until $Sync.Cancel. Protocol (one line, then data):
+#   "UP <s>"   client sends for s seconds; server answers "RESULT <bytes> <ms>" after the client half-closes
+#   "DOWN <s>" server sends for s seconds, then closes
+function Invoke-NtToolPerfServer {
+    [CmdletBinding()]
+    param($Sync, [int]$Port = 5201)
+    $listener = $null
+    try {
+        $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $Port)
+        $listener.Start()
+    } catch {
+        Write-NtToolLine $Sync ('ERROR: cannot listen on port {0}: {1}' -f $Port, $_.Exception.Message)
+        return
+    }
+    $ips = @()
+    try {
+        $ips = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { [string]$_.OperationalStatus -eq 'Up' } |
+            ForEach-Object { $_.GetIPProperties().UnicastAddresses } | Where-Object { [string]$_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -notmatch '^(127|169\.254)\.' } |
+            ForEach-Object { $_.Address.ToString() })
+    } catch { }
+    Write-NtToolLine $Sync ('Server listening on TCP port {0}. On the other PC, enter one of: {1}' -f $Port, ($ips -join ', '))
+    Write-NtToolLine $Sync 'If Windows asks whether to allow PowerShell on the network, choose Allow (private networks).'
+    $buf = New-Object 'byte[]' 131072
+    (New-Object System.Random).NextBytes($buf)
+    try {
+        while (-not $Sync.Cancel) {
+            if (-not $listener.Pending()) { Start-Sleep -Milliseconds 100; continue }
+            $client = $listener.AcceptTcpClient()
+            $peer = [string]$client.Client.RemoteEndPoint
+            try {
+                $client.ReceiveBufferSize = 1048576
+                $client.SendBufferSize = 1048576
+                $ns = $client.GetStream()
+                $ns.ReadTimeout = 15000
+                $hdr = Read-NtLine $ns
+                if ($hdr -match '^UP (\d+)$') {
+                    $total = [long]0
+                    $sw = $null
+                    while ($true) {
+                        $n = $ns.Read($buf, 0, $buf.Length)
+                        if ($n -le 0) { break }
+                        if ($null -eq $sw) { $sw = [System.Diagnostics.Stopwatch]::StartNew() }
+                        $total += $n
+                    }
+                    $ms = 0.0
+                    if ($null -ne $sw) { $ms = $sw.Elapsed.TotalMilliseconds }
+                    $line = [System.Text.Encoding]::ASCII.GetBytes(('RESULT {0} {1}{2}' -f $total, [int]$ms, "`n"))
+                    $ns.Write($line, 0, $line.Length)
+                    Write-NtToolLine $Sync ('{0}  {1}: received {2:N1} MB -> {3} Mbit/s (client to this PC)' -f (Get-Date).ToString('HH:mm:ss'), $peer, ($total / 1MB), (Format-NtMbps $total $ms))
+                } elseif ($hdr -match '^DOWN (\d+)$') {
+                    $secs = [Math]::Min(60, [int]$Matches[1])
+                    $total = [long]0
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    while ($sw.Elapsed.TotalSeconds -lt $secs -and -not $Sync.Cancel) {
+                        $ns.Write($buf, 0, $buf.Length)
+                        $total += $buf.Length
+                    }
+                    Write-NtToolLine $Sync ('{0}  {1}: sent {2:N1} MB -> {3} Mbit/s (this PC to client)' -f (Get-Date).ToString('HH:mm:ss'), $peer, ($total / 1MB), (Format-NtMbps $total $sw.Elapsed.TotalMilliseconds))
+                } else {
+                    Write-NtToolLine $Sync ('{0}: unknown request "{1}"' -f $peer, $hdr)
+                }
+            } catch {
+                Write-NtToolLine $Sync ('{0}: {1}' -f $peer, $_.Exception.Message)
+            } finally { $client.Close() }
+        }
+    } finally {
+        $listener.Stop()
+        Write-NtToolLine $Sync 'Server stopped.'
+    }
+}
+
+function Invoke-NtToolPerfClient {
+    [CmdletBinding()]
+    param($Sync, [string]$Server, [int]$Port = 5201, [int]$Seconds = 10)
+    $buf = New-Object 'byte[]' 131072
+    (New-Object System.Random).NextBytes($buf)
+    Write-NtToolLine $Sync ('Testing against {0}:{1}, {2} s each way...' -f $Server, $Port, $Seconds)
+    # upload: this PC -> server
+    $up = ''
+    try {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $c.SendBufferSize = 1048576
+        $c.Connect($Server, $Port)
+        $ns = $c.GetStream()
+        $hdr = [System.Text.Encoding]::ASCII.GetBytes(('UP {0}{1}' -f $Seconds, "`n"))
+        $ns.Write($hdr, 0, $hdr.Length)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $total = [long]0; $mark = [long]0; $nextTick = 1.0
+        while ($sw.Elapsed.TotalSeconds -lt $Seconds -and -not $Sync.Cancel) {
+            $ns.Write($buf, 0, $buf.Length)
+            $total += $buf.Length
+            if ($sw.Elapsed.TotalSeconds -ge $nextTick) {
+                Write-NtToolLine $Sync ('  upload   {0,2} s  {1,6} Mbit/s' -f [int]$nextTick, (Format-NtMbps ($total - $mark) 1000))
+                $mark = $total; $nextTick += 1
+            }
+        }
+        $c.Client.Shutdown([System.Net.Sockets.SocketShutdown]::Send)
+        $ns.ReadTimeout = 15000
+        $res = Read-NtLine $ns
+        $c.Close()
+        if ($res -match '^RESULT (\d+) (\d+)$') { $up = Format-NtMbps ([double]$Matches[1]) ([double]$Matches[2]) }
+        else { $up = Format-NtMbps $total $sw.Elapsed.TotalMilliseconds }
+    } catch {
+        Write-NtToolLine $Sync ('ERROR: could not reach the server: {0}' -f $_.Exception.Message)
+        Write-NtToolLine $Sync 'Is "Start server" running on the other PC, and did Windows Firewall allow it?'
+        return
+    }
+    if ($Sync.Cancel) { Write-NtToolLine $Sync 'Stopped.'; return }
+    # download: server -> this PC
+    $down = ''
+    try {
+        $c = New-Object System.Net.Sockets.TcpClient
+        $c.ReceiveBufferSize = 1048576
+        $c.Connect($Server, $Port)
+        $ns = $c.GetStream()
+        $ns.ReadTimeout = 15000
+        $hdr = [System.Text.Encoding]::ASCII.GetBytes(('DOWN {0}{1}' -f $Seconds, "`n"))
+        $ns.Write($hdr, 0, $hdr.Length)
+        $total = [long]0; $mark = [long]0; $nextTick = 1.0
+        $sw = $null
+        while (-not $Sync.Cancel) {
+            $n = $ns.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            if ($null -eq $sw) { $sw = [System.Diagnostics.Stopwatch]::StartNew() }
+            $total += $n
+            if ($sw.Elapsed.TotalSeconds -ge $nextTick) {
+                Write-NtToolLine $Sync ('  download {0,2} s  {1,6} Mbit/s' -f [int]$nextTick, (Format-NtMbps ($total - $mark) 1000))
+                $mark = $total; $nextTick += 1
+            }
+        }
+        $c.Close()
+        if ($null -ne $sw) { $down = Format-NtMbps $total $sw.Elapsed.TotalMilliseconds }
+    } catch {
+        Write-NtToolLine $Sync ('ERROR during download: {0}' -f $_.Exception.Message)
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('RESULT  this PC -> {0}: {1} Mbit/s    {0} -> this PC: {2} Mbit/s' -f $Server, $up, $down)
+    $Sync.Result = @{ Server = $Server; Up = $up; Down = $down }
+}
+
+# ============================================================================ Wi-Fi walk test sample
+
+function Invoke-NtToolWalk {
+    [CmdletBinding()]
+    param($Sync, [string]$Location, [string]$Gateway = '', [string]$Probe = '1.1.1.1', [int]$Count = 20)
+    Write-NtToolLine $Sync ('Measuring at "{0}" ({1} pings each to router and internet)...' -f $Location, $Count)
+    $w1 = @{}
+    try { $w1 = Get-NtWifiInfo } catch { }
+    $pg = New-Object System.Net.NetworkInformation.Ping
+    $res = @{}
+    foreach ($t in @($Gateway, $Probe)) {
+        if ([string]$t -eq '') { continue }
+        $ok = 0; $sum = 0; $vals = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $Count -and -not $Sync.Cancel; $i++) {
+            try {
+                $r = $pg.Send($t, 1000)
+                if ([string]$r.Status -eq 'Success') { $ok++; $sum += [int]$r.RoundtripTime; [void]$vals.Add([int]$r.RoundtripTime) }
+            } catch { }
+            Start-Sleep -Milliseconds 150
+        }
+        $jit = 0.0
+        for ($i = 1; $i -lt $vals.Count; $i++) { $jit += [Math]::Abs($vals[$i] - $vals[$i - 1]) }
+        if ($vals.Count -gt 1) { $jit = $jit / ($vals.Count - 1) }
+        $avg = -1.0
+        if ($ok -gt 0) { $avg = $sum / [double]$ok }
+        $res[$t] = @{ Avg = $avg; Loss = (100.0 * ($Count - $ok) / $Count); Jitter = $jit }
+    }
+    $pg.Dispose()
+    $w2 = @{}
+    try { $w2 = Get-NtWifiInfo } catch { }
+    [pscustomobject]@{ Time = (Get-Date); Location = $Location; Wifi1 = $w1; Wifi2 = $w2; Pings = $res; Gateway = $Gateway; Probe = $Probe }
+}
+
+# ============================================================================ packet capture (pktmon)
+
+function Test-NtIsAdmin {
+    try {
+        $p = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
+        $p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch { $false }
+}
+
+function Invoke-NtPktmon {
+    param($Sync, [string[]]$Arguments)
+    $exe = Join-Path $env:SystemRoot 'System32\PktMon.exe'
+    $out = @(& $exe @Arguments 2>&1 | ForEach-Object { [string]$_ })
+    foreach ($l in ($out | Where-Object { $_.Trim() -ne '' } | Select-Object -First 6)) { Write-NtToolLine $Sync ('  pktmon: ' + $l.Trim()) }
+    $LASTEXITCODE
+}
+
+function Invoke-NtToolCapture {
+    [CmdletBinding()]
+    param($Sync, [int]$Seconds = 30, [string]$IP = '', [string]$Port = '', [string]$Dir = '')
+    if (-not (Test-NtIsAdmin)) { Write-NtToolLine $Sync 'ERROR: packet capture needs administrator rights. Use "Restart as administrator".'; return }
+    if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\PktMon.exe'))) { Write-NtToolLine $Sync 'ERROR: pktmon is not available (needs Windows 10 2004 or newer).'; return }
+    if (-not (Test-Path -LiteralPath $Dir)) { [void](New-Item -ItemType Directory -Path $Dir -Force) }
+    $stamp = (Get-Date).ToString('yyyy-MM-dd_HHmmss')
+    $etl = Join-Path $Dir ('capture_' + $stamp + '.etl')
+    $pcap = Join-Path $Dir ('capture_' + $stamp + '.pcapng')
+    [void](Invoke-NtPktmon $Sync @('filter', 'remove'))
+    $fargs = New-Object System.Collections.ArrayList
+    if ($IP -ne '') { [void]$fargs.AddRange(@('-i', $IP)) }
+    if ($Port -ne '') { [void]$fargs.AddRange(@('-p', $Port)) }
+    if ($fargs.Count -gt 0) {
+        Write-NtToolLine $Sync ('Filter: {0}' -f ($fargs.ToArray() -join ' '))
+        [void](Invoke-NtPktmon $Sync (@('filter', 'add', 'NetworkTool') + $fargs.ToArray()))
+    } else { Write-NtToolLine $Sync 'Filter: none (all traffic on all adapters)' }
+    Write-NtToolLine $Sync ('Capturing for {0} s...' -f $Seconds)
+    $rc = Invoke-NtPktmon $Sync @('start', '--capture', '--comp', 'nics', '--pkt-size', '0', '--file-name', $etl)
+    if ($rc -ne 0) {
+        Write-NtToolLine $Sync 'Retrying with the older pktmon syntax...'
+        $rc = Invoke-NtPktmon $Sync @('start', '--etw', '-p', '0', '-f', $etl)
+        if ($rc -ne 0) { Write-NtToolLine $Sync 'ERROR: pktmon could not start.'; [void](Invoke-NtPktmon $Sync @('filter', 'remove')); return }
+    }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $next = 5
+    while ($sw.Elapsed.TotalSeconds -lt $Seconds -and -not $Sync.Cancel) {
+        Start-Sleep -Milliseconds 250
+        if ($sw.Elapsed.TotalSeconds -ge $next) { Write-NtToolLine $Sync ('  {0} s' -f $next); $next += 5 }
+    }
+    [void](Invoke-NtPktmon $Sync @('stop'))
+    [void](Invoke-NtPktmon $Sync @('filter', 'remove'))
+    if (-not (Test-Path -LiteralPath $etl)) { Write-NtToolLine $Sync 'ERROR: no capture file was written.'; return }
+    Write-NtToolLine $Sync 'Converting to .pcapng (opens in Wireshark)...'
+    [void](Invoke-NtPktmon $Sync @('etl2pcap', $etl, '--out', $pcap))
+    if (Test-Path -LiteralPath $pcap) {
+        Write-NtToolLine $Sync ('Saved {0} ({1:N1} MB)' -f $pcap, ((Get-Item -LiteralPath $pcap).Length / 1MB))
+        try { Remove-Item -LiteralPath $etl -Force } catch { }
+    } else {
+        Write-NtToolLine $Sync ('Saved {0} (conversion to pcapng failed; open the .etl with Microsoft Network Monitor or convert with "pktmon etl2pcap")' -f $etl)
+    }
+}
+
+Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
+    Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
+    Test-NtIsAdmin, Invoke-NtToolCapture

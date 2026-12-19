@@ -826,9 +826,11 @@ $State.Hooks.Restart = {
             try { Save-NtPresence -State $State } catch { }
             try { Save-NtApStats -State $State } catch { }
         }
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
+        # hidden: no console window for the new copy (the GUI is the only window)
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $scriptPath)
+        # ReallyExit makes FormClosing skip the hide-to-tray step; the "close to tray" setting itself
+        # must stay untouched, or the new copy would start with it switched off
         $script:ReallyExit = $true
-        $miCloseTray.Checked = $false
         $form.Close()
     } catch { Write-GuiError 'Restart' $_ }
 }
@@ -1034,9 +1036,8 @@ $State.Tools.OnRestartAdmin = {
     try {
         $scriptPath = $PSCommandPath
         if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
-        $script:ReallyExit = $true
-        $miCloseTray.Checked = $false        # make sure this copy really exits instead of hiding to the tray
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $scriptPath)
+        $script:ReallyExit = $true           # this copy really exits (FormClosing skips hide-to-tray); the setting stays as it is
         $form.Close()
     } catch { Write-GuiError 'Restart as administrator' $_ }
 }

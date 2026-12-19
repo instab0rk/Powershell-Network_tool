@@ -1,0 +1,28 @@
+[
+    {
+        "Name":  "Router",
+        "Target":  "{GATEWAY}",
+        "Type":  "ping"
+    },
+    {
+        "Port":  53,
+        "Name":  "Cloudflare DNS",
+        "Target":  "1.1.1.1",
+        "Type":  "tcp"
+    },
+    {
+        "Url":  "https://www.google.com/generate_204",
+        "Name":  "Google",
+        "Type":  "http"
+    },
+    {
+        "Url":  "https://www.microsoft.com/",
+        "Name":  "Microsoft",
+        "Type":  "http"
+    },
+    {
+        "Url":  "https://github.com/",
+        "Name":  "GitHub",
+        "Type":  "http"
+    }
+]

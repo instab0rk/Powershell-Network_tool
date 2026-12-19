@@ -41,6 +41,9 @@ function Get-NtDefaultSettings {
         DailySummary     = $true
         DailySummaryTime = '08:00'
         Theme            = 'green'
+        DashboardEnabled = $false
+        DashboardPort    = 8787
+        DashboardKey     = ''
     }
 }
 
@@ -127,6 +130,10 @@ $script:Spec = @(
     @{ Key = 'NtfyUrl'; Label = 'ntfy topic URL (e.g. https://ntfy.sh/your-secret-topic)'; Type = 'text'; Width = 420 },
     @{ Key = 'NtfyToken'; Label = 'ntfy access token (optional)'; Type = 'secret'; Width = 300 },
     @{ Key = 'RemoteMinLevel'; Label = 'Minimum level sent to the phone'; Type = 'choice'; Items = @('info', 'warn', 'bad') },
+    @{ Section = 'PHONE DASHBOARD (read-only page for phones on your Wi-Fi; link in the tray menu and the Log)' },
+    @{ Key = 'DashboardEnabled'; Label = 'Serve the phone dashboard on the local network'; Type = 'bool' },
+    @{ Key = 'DashboardPort'; Label = 'Port'; Type = 'int'; Min = 1024; Max = 65535 },
+    @{ Key = 'DashboardKey'; Label = 'Secret part of the address (empty = new random one)'; Type = 'text'; Width = 160 },
     @{ Section = 'DAILY SUMMARY' },
     @{ Key = 'DailySummary'; Label = 'Send a summary of yesterday every day'; Type = 'bool' },
     @{ Key = 'DailySummaryTime'; Label = 'Send at (HH:mm)'; Type = 'time' }
@@ -163,7 +170,7 @@ function New-NtSettingsTab {
     $bar.BackColor = Get-NtColor 'Node'
     $actions = @(
         @('Save and apply', 'save'), @('Undo changes', 'reload'), @('Test Discord', 'discord'), @('Test ntfy', 'ntfy'),
-        @('Send daily summary now', 'summary'), @('Open settings.json', 'file')
+        @('Send daily summary now', 'summary'), @('Open settings.json', 'file'), @('Back up...', 'backup'), @('Restore...', 'restore')
     )
     foreach ($a in $actions) {
         $b = New-Object System.Windows.Forms.Button
@@ -302,11 +309,99 @@ function Write-NtSettingsFromUi {
     ($errors.ToArray() -join '; ')
 }
 
+# ============================================================================ backup / restore
+
+# Zips the Data folder (settings, labels, inventory, history, timeline, Wi-Fi / AP data ...)
+# without packet captures and old backups. Returns the number of files.
+function Export-NtBackup {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $dir = [string]$State.Mon.DataDir
+    if ($null -ne $State.Hooks -and $null -ne $State.Hooks.FlushData) { try { & $State.Hooks.FlushData } catch { } }
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    $zip = [System.IO.Compression.ZipFile]::Open($Path, [System.IO.Compression.ZipArchiveMode]::Create)
+    $n = 0
+    try {
+        $root = (Resolve-Path -LiteralPath $dir).Path.TrimEnd('\') + '\'
+        foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File -ErrorAction SilentlyContinue)) {
+            $rel = $f.FullName.Substring($root.Length)
+            if ($rel -match '^(captures|backups)\\' -or $rel -like '*.etl' -or $rel -like '*.pcapng') { continue }
+            try {
+                # copy through a shared read so files the tool is writing can still be backed up
+                $entry = $zip.CreateEntry(($rel -replace '\\', '/'), [System.IO.Compression.CompressionLevel]::Optimal)
+                $es = $entry.Open()
+                try {
+                    $fs = New-Object System.IO.FileStream($f.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    try { $fs.CopyTo($es) } finally { $fs.Dispose() }
+                } finally { $es.Dispose() }
+                $n++
+            } catch { Write-NtLog -Level Warn -Message ('Backup skipped {0}: {1}' -f $rel, $_.Exception.Message) }
+        }
+        $m = $zip.CreateEntry('backup-info.txt')
+        $w = New-Object System.IO.StreamWriter($m.Open())
+        try { $w.WriteLine(('Network tool backup {0} from {1}, {2} files' -f (Get-Date).ToString('yyyy-MM-dd HH:mm'), [Environment]::MachineName, $n)) } finally { $w.Dispose() }
+    } finally { $zip.Dispose() }
+    Write-NtLog ('Backup written: {0} ({1} files)' -f $Path, $n)
+    $n
+}
+
+# Restores a backup zip into the Data folder (after saving the current data as a backup too).
+# Returns '' on success or an error text. The caller restarts the tool afterwards.
+function Import-NtBackup {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $dir = [string]$State.Mon.DataDir
+    $zip = $null
+    try { $zip = [System.IO.Compression.ZipFile]::OpenRead($Path) } catch { return ('cannot open the file: ' + $_.Exception.Message) }
+    try {
+        $names = @($zip.Entries | ForEach-Object { $_.FullName })
+        if (-not ($names -contains 'settings.json' -or $names -contains 'devices.json' -or $names -contains 'backup-info.txt')) { return 'this is not a Network tool backup' }
+        $safeDir = Join-Path $dir 'backups'
+        if (-not (Test-Path -LiteralPath $safeDir)) { [void](New-Item -ItemType Directory -Path $safeDir -Force) }
+        [void](Export-NtBackup -State $State -Path (Join-Path $safeDir ('before-restore_{0}.zip' -f (Get-Date).ToString('yyyy-MM-dd_HHmmss'))))
+        $full = (Resolve-Path -LiteralPath $dir).Path.TrimEnd('\') + '\'
+        foreach ($e in $zip.Entries) {
+            if ($e.FullName -eq 'backup-info.txt' -or $e.Name -eq '') { continue }
+            $target = [System.IO.Path]::GetFullPath((Join-Path $dir ($e.FullName -replace '/', '\')))
+            if (-not $target.StartsWith($full, [StringComparison]::OrdinalIgnoreCase)) { continue }      # no paths outside Data
+            $tdir = Split-Path -Parent $target
+            if (-not (Test-Path -LiteralPath $tdir)) { [void](New-Item -ItemType Directory -Path $tdir -Force) }
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
+        }
+    } catch { return $_.Exception.Message } finally { $zip.Dispose() }
+    Write-NtLog ('Backup restored from {0}' -f $Path)
+    ''
+}
+
 function Invoke-NtSettingsAction {
     param([string]$Action)
     $st = $script:TS
     switch ($Action) {
         'reload' { Read-NtSettingsIntoUi; Set-NtSettingsStatus 'Changes undone.' }
+        'backup' {
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog
+            $dlg.Filter = 'Backup (zip)|*.zip'
+            $dlg.FileName = ('network-tool-backup_{0}_{1}.zip' -f [Environment]::MachineName, (Get-Date).ToString('yyyy-MM-dd'))
+            if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            $n = Export-NtBackup -State $st -Path $dlg.FileName
+            Set-NtSettingsStatus ('Backup saved ({0} files): {1}' -f $n, $dlg.FileName)
+        }
+        'restore' {
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog
+            $dlg.Filter = 'Backup (zip)|*.zip'
+            if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            $ans = [System.Windows.Forms.MessageBox]::Show('Replace the current settings, labels, history and other data with this backup? The current data is saved to Data\backups first, and the tool restarts.', 'Restore backup', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning)
+            if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            if ($null -ne $st.Hooks -and $null -ne $st.Hooks.PauseAll) { & $st.Hooks.PauseAll }
+            $err = Import-NtBackup -State $st -Path $dlg.FileName
+            if ($err -ne '') { Set-NtSettingsStatus ('Restore failed: ' + $err); if ($null -ne $st.Hooks.ResumeAll) { & $st.Hooks.ResumeAll }; return }
+            $st.SkipSave = $true
+            & $st.Hooks.Restart
+        }
         'file' {
             Save-NtAppSettings -State $st
             Start-Process -FilePath 'notepad.exe' -ArgumentList ('"{0}"' -f (Get-NtSettingsPath $st))
@@ -357,4 +452,4 @@ function Update-NtSettingsUi {
     Read-NtSettingsIntoUi
 }
 
-Export-ModuleMember -Function Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi
+Export-ModuleMember -Function Export-NtBackup, Import-NtBackup, Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi

@@ -151,7 +151,8 @@ function Add-NtAlert {
 function Get-NtAlertCategory {
     param([string]$Text)
     if ($Text -match 'unreachable|stopped answering|lookups failing|back after|WAN connection restarted') { return 'Outages' }
-    if ($Text -match '^New device|Device left|back online| moved from ') { return 'Devices' }
+    if ($Text -match '^New device|Device left|back online| moved from |^Watched device') { return 'Devices' }
+    if ($Text -match 'cable (un)?plugged|turned (off|on)|adapter disabled|disconnected \(|connected \(') { return 'Adapters' }
     if ($Text -match '^Service ') { return 'Services' }
     if ($Text -match 'Wi-Fi|access point|Evil twin|encryption|roamed') { return 'Wifi' }
     if ($Text -match 'Link speed|^Adapter |packet errors') { return 'Adapters' }
@@ -774,6 +775,7 @@ function Import-NtInventory {
             $m.Inventory[$key] = @{
                 Key = $key; Mac = [string]$it.Mac; IP = [string]$it.IP; Name = [string]$it.Name; Label = [string]$it.Label
                 Vendor = [string]$it.Vendor; FirstSeen = $first; LastSeen = $last; Present = $null
+                WatchOn = [bool]$it.WatchOn; WatchOff = [bool]$it.WatchOff
             }
         }
         $m.InvBaseline = ($m.Inventory.Count -gt 0)
@@ -793,6 +795,7 @@ function Save-NtInventory {
             [pscustomobject]@{
                 Key = $e.Key; Mac = $e.Mac; IP = $e.IP; Name = $e.Name; Label = $e.Label; Vendor = $e.Vendor
                 FirstSeen = ([DateTime]$e.FirstSeen).ToString('s'); LastSeen = ([DateTime]$e.LastSeen).ToString('s')
+                WatchOn = [bool]$e['WatchOn']; WatchOff = [bool]$e['WatchOff']
             }
         }
         $json = @($rows) | ConvertTo-Json -Depth 3
@@ -913,6 +916,83 @@ function Reset-NtNetworkContext {
     $m.Checks = [ordered]@{}
     $m.ChecksTime = [DateTime]::MinValue
     $m.Ver = [int]$m.Ver + 1
+}
+
+
+# ============================================================================ per-device watch alerts
+# "Tell me when this device comes online / goes offline" (LAN details right-click). Online is
+# reported at once; offline after 2 minutes away, so a phone dozing off does not spam you.
+
+function Set-NtDeviceWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device, [ValidateSet('On', 'Off')][string]$Which, [bool]$Enabled)
+    if ($null -eq $Device) { return }
+    $key = Get-NtInventoryKey $Device
+    $m = $State.Mon
+    if (-not $m.Inventory.ContainsKey($key)) {
+        $m.Inventory[$key] = @{ Key = $key; Mac = [string]$Device.Mac; IP = [string]$Device.IP; Name = ''; Label = ''; Vendor = ''; FirstSeen = (Get-Date); LastSeen = (Get-Date); Present = $true }
+    }
+    $m.Inventory[$key]['Watch' + $Which] = $Enabled
+    Save-NtInventory -State $State
+    Write-NtLog -Message ('Watch "{0}" for {1}: {2}' -f $Which, $Device.IP, $Enabled)
+}
+
+function Get-NtDeviceWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device)
+    $r = @{ On = $false; Off = $false }
+    if ($null -eq $Device) { return $r }
+    $key = Get-NtInventoryKey $Device
+    if ($State.Mon.Inventory.ContainsKey($key)) {
+        $e = $State.Mon.Inventory[$key]
+        $r.On = [bool]$e['WatchOn']
+        $r.Off = [bool]$e['WatchOff']
+    }
+    $r
+}
+
+function Update-NtDeviceWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    if ($m.ContainsKey('WatchTick') -and ($now - [DateTime]$m.WatchTick).TotalSeconds -lt 15) { return }
+    $m.WatchTick = $now
+    if (-not $m.ContainsKey('WatchState')) { $m.WatchState = @{} }
+    $watched = @($m.Inventory.Values | Where-Object { [bool]$_['WatchOn'] -or [bool]$_['WatchOff'] })
+    if ($watched.Count -eq 0 -or -not $State.HasData) { return }
+    $here = @{}
+    foreach ($s in @($State.Topology.Subnets)) {
+        foreach ($d in (@($s.Hosts) + $s.Hub)) {
+            if ($null -eq $d -or [string]$d.IP -eq '') { continue }
+            $on = $true
+            $ip = [string]$d.IP
+            if ($State.Stats.ContainsKey($ip)) { $st = $State.Stats[$ip]; if ([int]$st.Ok -gt 0 -and [int]$st.Consec -ge 3) { $on = $false } }
+            if ($on) { $here[(Get-NtInventoryKey $d)] = $ip }
+        }
+    }
+    foreach ($e in $watched) {
+        $k = [string]$e.Key
+        $isOn = $here.ContainsKey($k)
+        $name = Get-NtDeviceDisplayName $e
+        if (-not $m.WatchState.ContainsKey($k)) { $m.WatchState[$k] = @{ On = $isOn; Away = $null; Told = $isOn }; continue }
+        $w = $m.WatchState[$k]
+        if ($isOn) {
+            $w.Away = $null
+            if (-not $w.On) {
+                $w.On = $true
+                if ([bool]$e['WatchOn'] -and -not $w.Told) { Add-NtAlert -State $State -Level 'warn' -Text ('Watched device {0} came online ({1})' -f $name, $here[$k]) }
+                $w.Told = $true
+            }
+        } else {
+            if ($null -eq $w.Away) { $w.Away = $now }
+            if ($w.On -and ($now - [DateTime]$w.Away).TotalSeconds -ge 120) {
+                $w.On = $false
+                if ([bool]$e['WatchOff'] -and $w.Told) { Add-NtAlert -State $State -Level 'warn' -Text ('Watched device {0} went offline (last seen {1})' -f $name, ([DateTime]$w.Away).ToString('HH:mm')) }
+                $w.Told = $false
+            }
+        }
+    }
 }
 
 function Set-NtDeviceLabel {
@@ -1767,6 +1847,64 @@ function New-NtCheckItem {
     [pscustomobject]@{ Key = $Key; Name = $Name; Status = $Status; Value = $Value; Detail = $Detail }
 }
 
+
+# ============================================================================ IoT / smart-home check
+# Smart plugs, cameras, TVs, speakers and similar gadgets rarely get security updates. On the same
+# network as PCs and phones, a hacked one can see and attack them. This lists them with what makes
+# each one risky, and recommends the guest / IoT network.
+
+$script:IotVendorRx = '(?i)espressif|tuya|shelly|allterco|itead|sonoff|xiaomi|yeelight|lumi united|signify|philips lighting|nest labs|ring llc|wyze|hikvision|dahua|reolink|ezviz|amcrest|foscam|ubiquiti.*camera|arlo|eufy|anker|meross|broadlink|lifx|nanoleaf|ikea|tp-link.*(kasa|tapo)|roku|vizio|tcl|hisense|sonos|ecobee|tado|netatmo|withings|irobot|ecovacs|roborock|dreame|wiz connected|govee|switchbot|aqara|hue'
+$script:IotTypeRx = '(?i)chromecast|google tv|android tv|fire tv|apple tv|homepod|media player|\btv\b|smart-home|smart plug|homekit|matter|esphome|camera|hue|sonos|speaker|echo|alexa|thread|light|plug|relay|vacuum|thermostat'
+$script:IotRiskPorts = @{ 23 = 'Telnet open (often default passwords)'; 21 = 'FTP open'; 554 = 'camera stream (RTSP) open'; 1883 = 'unencrypted MQTT'; 8080 = 'web admin over plain HTTP'; 80 = 'web admin over plain HTTP'; 5555 = 'Android debug (ADB) open' }
+
+function Update-NtIotCheck {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $ver = '{0}|{1}' -f $State.IntelVer, $State.ScanNo
+    if ([string]$m['IotVer'] -eq $ver) { return }
+    $m.IotVer = $ver
+    $fwd = @{}
+    try { foreach ($pm in @($State.IntelPortMaps.Maps)) { if ($null -ne $pm -and [string]$pm.Client -ne '') { $fwd[[string]$pm.Client] = ('{0} {1}' -f $pm.Protocol, $pm.External) } } } catch { }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($s in @($State.Topology.Subnets)) {
+        foreach ($d in (@($s.Hosts) + $s.Hub)) {
+            if ($null -eq $d -or [string]$d.Role -in 'This PC', 'Gateway' -or [string]$d.IP -eq '') { continue }
+            $intel = Get-NtHostIntel -State $State -Device $d
+            $why = ''
+            if ([string]$intel.Vendor -match $script:IotVendorRx) { $why = 'maker ' + $intel.Vendor }
+            elseif ([string]$intel.Type -match $script:IotTypeRx -and [string]$intel.Type -notmatch '(?i)game console|router|printer') { $why = [string]$intel.Type }
+            elseif ([string]$intel.MdnsServices -match '(?i)HomeKit|Matter|ESPHome|Shelly|Hue|Cast|Sonos|Fire TV|Thread') { $why = 'announces ' + $intel.MdnsServices }
+            if ($why -eq '') { continue }
+            $risks = New-Object System.Collections.ArrayList
+            foreach ($p in @($intel.Ports)) { if ($script:IotRiskPorts.ContainsKey([int]$p)) { [void]$risks.Add([string]$script:IotRiskPorts[[int]$p]) } }
+            if ($fwd.ContainsKey([string]$d.IP)) { [void]$risks.Insert(0, ('OPENED A PORT TO THE INTERNET via UPnP ({0})' -f $fwd[[string]$d.IP])) }
+            $name = Get-NtDeviceLabel -State $State -Device $d
+            if ($name -eq '') { $name = [string](Get-NtDisplayName -State $State -Device $d -NoLabel).Name }
+            if ($name -eq '') { $name = [string]$d.IP }
+            $level = 'ok'
+            if ($risks.Count -gt 0) { $level = 'warn' }
+            if ($fwd.ContainsKey([string]$d.IP) -or @($intel.Ports) -contains 23) { $level = 'bad' }
+            [void]$rows.Add([pscustomobject]@{ Name = $name; IP = [string]$d.IP; Kind = [string]$intel.Type; Why = $why; Risks = ($risks.ToArray() -join '; '); Level = $level })
+        }
+    }
+    $m.Iot = @($rows.ToArray() | Sort-Object @{ Expression = { @{ bad = 0; warn = 1; ok = 2 }[$_.Level] } }, IP)
+    $n = $rows.Count
+    $risky = @($rows | Where-Object { $_.Level -ne 'ok' }).Count
+    $status = 'ok'; $value = 'none found'; $detail = 'No smart-home / IoT gadgets recognised on this network.'
+    if ($n -gt 0) {
+        $status = 'info'
+        $value = ('{0} device(s)' -f $n)
+        $detail = 'Smart-home gadgets share the network with your PCs and phones; put them on the router''s guest / IoT network if it has one.'
+        if ($risky -gt 0) {
+            $status = 'warn'
+            if (@($rows | Where-Object { $_.Level -eq 'bad' }).Count -gt 0) { $status = 'bad' }
+            $detail = ('{0} of them expose risky services (see IOT DEVICES below). Update their firmware, turn off what you do not use, and move them to a guest / IoT network.' -f $risky)
+        }
+    }
+    Set-NtCheck -State $State -Check (New-NtCheckItem 'iot' 'IoT / smart-home devices' $status $value $detail)
+}
+
 # ============================================================================ ARP poisoning
 
 # One MAC address answering for several IPs. When one of those IPs is the router, someone is very
@@ -2174,7 +2312,7 @@ function Initialize-NtMonitor {
     Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

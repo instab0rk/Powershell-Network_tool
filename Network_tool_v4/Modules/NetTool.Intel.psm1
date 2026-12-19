@@ -51,7 +51,13 @@ function Import-NtOuiFile {
     param([string]$Path)
     $map = @{}
     try {
-        if ($Path -and (Test-Path -LiteralPath $Path)) {
+        if ($Path -and $Path.EndsWith('.tsv') -and (Test-Path -LiteralPath $Path)) {
+            # compact cache written by Update-NtOuiDatabase: HEX6<TAB>Vendor
+            foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+                $t = $line.IndexOf("`t")
+                if ($t -eq 6) { $map[$line.Substring(0, 6)] = $line.Substring(7) }
+            }
+        } elseif ($Path -and (Test-Path -LiteralPath $Path)) {
             foreach ($line in [System.IO.File]::ReadLines($Path)) {
                 if ($line -match '^\s*([0-9A-Fa-f]{2})[-:]?([0-9A-Fa-f]{2})[-:]?([0-9A-Fa-f]{2})\s+(?:\(hex\)\s+|\(base 16\)\s+)?(\S.*)$') {
                     $key = ('{0}{1}{2}' -f $Matches[1], $Matches[2], $Matches[3]).ToUpper()
@@ -66,6 +72,45 @@ function Import-NtOuiFile {
     $script:OuiFileCount = $map.Count
     if ($map.Count -gt 0) { Write-NtLog -Message ('Loaded {0} vendor prefixes from oui.txt' -f $map.Count) }
 }
+
+# Downloads the official IEEE vendor list (MA-L, ~38 000 prefixes; Wireshark's list as a fallback)
+# and writes Data\oui.tsv. Runs in a background runspace. Returns the number of prefixes (0 = failed).
+function Update-NtOuiDatabase {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$OutPath)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $wc = New-Object System.Net.WebClient
+    $wc.Headers.Add('User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) NetworkTool/1.0')
+    try {
+        $csv = $wc.DownloadString('https://standards-oui.ieee.org/oui/oui.csv')
+        foreach ($m in [regex]::Matches($csv, '(?m)^MA-L,([0-9A-Fa-f]{6}),(?:"((?:[^"]|"")*)"|([^,\r\n]*))')) {
+            $name = $m.Groups[2].Value
+            if ($name -eq '') { $name = $m.Groups[3].Value }
+            $name = ($name -replace '""', '"').Trim()
+            if ($name -ne '') { $lines.Add(("{0}`t{1}" -f $m.Groups[1].Value.ToUpper(), $name)) }
+        }
+    } catch { Write-NtLog -Level Warn -Message ('IEEE vendor list download failed: {0}' -f $_.Exception.Message) }
+    if ($lines.Count -lt 1000) {
+        $lines.Clear()
+        try {
+            $txt = $wc.DownloadString('https://www.wireshark.org/download/automated/data/manuf')
+            foreach ($m in [regex]::Matches($txt, '(?m)^([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2}):([0-9A-Fa-f]{2})\t([^\t\r\n]*)(?:\t([^\r\n]*))?$')) {
+                $name = $m.Groups[5].Value
+                if ($name -eq '') { $name = $m.Groups[4].Value }
+                $lines.Add(("{0}{1}{2}`t{3}" -f $m.Groups[1].Value.ToUpper(), $m.Groups[2].Value.ToUpper(), $m.Groups[3].Value.ToUpper(), $name.Trim()))
+            }
+        } catch { Write-NtLog -Level Warn -Message ('Wireshark vendor list download failed: {0}' -f $_.Exception.Message) }
+    }
+    $wc.Dispose()
+    if ($lines.Count -lt 1000) { return 0 }
+    $dir = Split-Path -Parent $OutPath
+    if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+    [System.IO.File]::WriteAllLines($OutPath, $lines.ToArray())
+    $lines.Count
+}
+
+function Get-NtOuiCount { [int]$script:OuiFileCount }
 
 # Returns '' when unknown. OuiPath is only used on the first call.
 function Get-NtVendor {
@@ -348,7 +393,8 @@ function Get-NtDeviceGuess {
 function Get-NtHostIntel {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, $Device, [string]$OuiPath = '')
-    $r = @{ Vendor = ''; Type = ''; Ports = [int[]]@(); PortText = ''; UpnpName = ''; UpnpModel = ''; UpnpMaker = ''; UpnpServer = '' }
+    $r = @{ Vendor = ''; Type = ''; Ports = [int[]]@(); PortText = ''; UpnpName = ''; UpnpModel = ''; UpnpMaker = ''; UpnpServer = ''
+            MdnsName = ''; MdnsModel = ''; MdnsKind = ''; MdnsServices = '' }
     if ($null -eq $Device) { return $r }
     $mac = [string](Get-NtProp $Device 'Mac' '')
     $ip = [string](Get-NtProp $Device 'IP' '')
@@ -373,6 +419,15 @@ function Get-NtHostIntel {
     $r.PortText = ($names -join ', ')
     if ($r.Vendor -eq '' -and $r.UpnpMaker -ne '') { $r.Vendor = $r.UpnpMaker }
     $r.Type = Get-NtDeviceGuess -Role $role -Vendor $r.Vendor -Mac $mac -Ports $r.Ports -Upnp $upnp
+    # what the device announces about itself over mDNS / DNS-SD (service discovery)
+    if ($ip -ne '' -and $null -ne $State.Mdns -and $State.Mdns.ContainsKey($ip)) {
+        $md = $State.Mdns[$ip]
+        $r.MdnsName = [string]$md.Name
+        $r.MdnsModel = [string]$md.Model
+        $r.MdnsKind = [string]$md.Kind
+        $r.MdnsServices = (@($md.Services) -join ', ')
+        if ($r.MdnsKind -ne '' -and $role -ne 'Gateway' -and $r.Type -notmatch '^(Router|Game console)') { $r.Type = $r.MdnsKind }
+    }
     $r
 }
 
@@ -412,6 +467,13 @@ function Get-NtDisplayName {
     $name = [string](Get-NtProp $entry 'Name' '')
     $method = [string](Get-NtProp $entry 'Method' '')
     $intel = Get-NtHostIntel -State $State -Device $Device
+    # the friendly name the device announces itself (e.g. "Living Room TV", "Kevin's iPhone") wins
+    if ([string]$intel.MdnsName -ne '') {
+        $r.Name = [string]$intel.MdnsName
+        $r.Source = 'mDNS service (device itself)'
+        if ($name -ne '' -and $method -match 'DNS' -and (Get-NtShortHostName $name) -ne $r.Name) { $r.Note = ('DNS says "{0}"' -f $name) }
+        return $r
+    }
     $upnp = [string]$intel.UpnpName
     $vendor = [string]$intel.Vendor
     if ($name -ne '' -and $method -match 'DNS') {
@@ -604,5 +666,5 @@ function Merge-NtIntelResult {
     Write-NtLog -Message ('Intel scan done: {0} hosts probed, {1} with open ports' -f @($Result.Hosts.Keys).Count, $withPorts)
 }
 
-Export-ModuleMember -Function Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
+Export-ModuleMember -Function Import-NtOuiFile, Update-NtOuiDatabase, Get-NtOuiCount, Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
     Get-NtDeviceGuess, Get-NtHostIntel, Get-NtUpnpPortMaps, Get-NtExposure, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult

@@ -1,0 +1,11 @@
+{
+    "Values":  {
+                   "Public IP":  "85.165.103.16",
+                   "Gateway":  "10.0.0.138",
+                   "Access point":  "3c:64:cf:49:5e:89",
+                   "DNS servers":  "148.122.16.252, 148.122.164.252",
+                   "DHCP server":  "10.0.0.138",
+                   "Wi-Fi network":  "5.0_EXT"
+               },
+    "LastSummary":  "2026-12-19"
+}

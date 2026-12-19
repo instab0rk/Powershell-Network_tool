@@ -52,7 +52,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' -and 
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -79,7 +79,9 @@ $State.Runspaces = @{
     Wifi    = (New-NtRunspace)
     History = (New-NtRunspace)
     Checks  = (New-NtRunspace)
+    Mdns    = (New-NtRunspace)
 }
+$State.Mdns = @{}
 
 # monitoring: Data folder holds devices.json, services.json, speed-history.csv, outages.csv, alerts.log
 $dataDir = Join-Path $root 'Data'
@@ -106,6 +108,9 @@ $State.Web.Runspace = $State.Runspaces.Misc
 $script:ScanJob = $null
 $script:ResJob = $null
 $script:IntelJob = $null
+$script:MdnsJob = $null
+$script:LastMdns = [DateTime]::MinValue
+$script:FirstDataAt = [DateTime]::MinValue
 $script:LastIntel = [DateTime]::MinValue
 $script:LogShown = -1
 $script:HealthJob = $null
@@ -131,8 +136,14 @@ $script:RescanNow = $false
 $script:LinkErrShown = $false
 $script:ReallyExit = $false
 
-# vendor lookup: loads oui.txt (full IEEE list) from the project folder when present
-[void](Get-NtVendor -Mac '' -OuiPath (Join-Path $root 'oui.txt'))
+# vendor lookup: Data\oui.tsv (downloaded IEEE list, refreshed every 60 days), else oui.txt next to
+# the script, else the small built-in table
+$ouiTsv = Join-Path $dataDir 'oui.tsv'
+if (Test-Path -LiteralPath $ouiTsv) { [void](Get-NtVendor -Mac '' -OuiPath $ouiTsv) }
+else { [void](Get-NtVendor -Mac '' -OuiPath (Join-Path $root 'oui.txt')) }
+$script:OuiJob = $null
+$script:OuiRs = $null
+$script:OuiTried = $false
 
 Write-NtLog ('Network tool started (PowerShell {0}, root {1})' -f $PSVersionTable.PSVersion, $root)
 
@@ -711,6 +722,22 @@ $miCloseTray.CheckOnClick = $true
 $miCloseTray.Checked = [bool]$State.Settings.CloseToTray
 [void]$trayMenu.Items.Add($miCloseTray)
 $miCloseTray.Add_CheckedChanged({ try { $State.Settings.CloseToTray = [bool]$miCloseTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
+$miDash = New-Object System.Windows.Forms.ToolStripMenuItem('Phone dashboard')
+$miDashCopy = New-Object System.Windows.Forms.ToolStripMenuItem('Copy link')
+$miDashOpen = New-Object System.Windows.Forms.ToolStripMenuItem('Open in browser')
+$miDashOn = New-Object System.Windows.Forms.ToolStripMenuItem('Enabled')
+[void]$miDash.DropDownItems.AddRange(@($miDashOn, $miDashCopy, $miDashOpen))
+$miDash.Add_DropDownOpening({ try { $miDashOn.Checked = [bool]$State.Settings['DashboardEnabled']; $miDashCopy.Enabled = $miDashOn.Checked; $miDashOpen.Enabled = $miDashOn.Checked } catch { } })
+$miDashOn.Add_Click({
+    try {
+        $State.Settings['DashboardEnabled'] = -not [bool]$State.Settings['DashboardEnabled']
+        & $State.Hooks.SaveSettings
+        Sync-NtDashboard -State $State
+    } catch { Write-GuiError 'Phone dashboard' $_ }
+})
+$miDashCopy.Add_Click({ try { [System.Windows.Forms.Clipboard]::SetText((Get-NtDashUrl -State $State)); $State.Summary = 'Dashboard link copied: ' + (Get-NtDashUrl -State $State) } catch { } })
+$miDashOpen.Add_Click({ try { Start-Process (Get-NtDashUrl -State $State) } catch { } })
+[void]$trayMenu.Items.Add($miDash)
 $miTheme = New-Object System.Windows.Forms.ToolStripMenuItem('Colour theme')
 foreach ($tn in (Get-NtThemeNames)) {
     $mi = New-Object System.Windows.Forms.ToolStripMenuItem($tn)
@@ -774,6 +801,7 @@ $State.Hooks.ApplySettings = {
     $mon.Health.Notify.Checked = [bool]$set.DesktopNotify
     $State.PGUi.Box.Text = [string]$set.PingTargets
     Set-NtPingTargets -State $State -Spec ([string]$set.PingTargets)
+    try { Sync-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
     Write-NtLog 'Settings applied'
     # a new colour theme needs a fresh start (every module caches its colours)
     $want = ([string]$set.Theme).ToLower()
@@ -782,12 +810,22 @@ $State.Hooks.ApplySettings = {
         if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { & $State.Hooks.Restart }
     }
 }
+$State.Hooks.FlushData = {
+    try { Save-NtAppSettings -State $State } catch { }
+    try { Save-NtInventory -State $State } catch { }
+    try { Save-NtPresence -State $State } catch { }
+    try { Save-NtApStats -State $State } catch { }
+}
+$State.Hooks.PauseAll = { try { $timer.Stop() } catch { } }
+$State.Hooks.ResumeAll = { try { $timer.Start() } catch { } }
 $State.Hooks.Restart = {
     try {
         $scriptPath = $PSCommandPath
         if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
-        try { Save-NtPresence -State $State } catch { }
-        try { Save-NtApStats -State $State } catch { }
+        if (-not $State.SkipSave) {
+            try { Save-NtPresence -State $State } catch { }
+            try { Save-NtApStats -State $State } catch { }
+        }
         Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -File "{0}"' -f $scriptPath)
         $script:ReallyExit = $true
         $miCloseTray.Checked = $false
@@ -809,6 +847,7 @@ $State.Hooks.SendSummary = {
     } catch { }
     Write-NtLog ('Daily summary: ' + $sum.Short)
 }
+try { Sync-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
 $mon.Health.Notify.Checked = [bool]$State.Settings.DesktopNotify
 $State.Mon.NotifyOn = [bool]$State.Settings.DesktopNotify
 
@@ -942,7 +981,23 @@ $miTrace = $infoMenu.Items.Add('Trace path (Path tab)')
 $miPerf = $infoMenu.Items.Add('LAN speed test against this device')
 $miCap = $infoMenu.Items.Add('Capture this device''s traffic')
 $miCopyIp = $infoMenu.Items.Add('Copy IP address')
+[void]$infoMenu.Items.Add('-')
+$miWatchOn = New-Object System.Windows.Forms.ToolStripMenuItem('Alert me when it comes online')
+$miWatchOff = New-Object System.Windows.Forms.ToolStripMenuItem('Alert me when it goes offline')
+[void]$infoMenu.Items.Add($miWatchOn)
+[void]$infoMenu.Items.Add($miWatchOff)
 $State.Info.List.ContextMenuStrip = $infoMenu
+$infoMenu.Add_Opening({
+    try {
+        $r = Get-SelectedInfoRow
+        $wst = Get-NtDeviceWatch -State $State -Device $(if ($null -ne $r) { $r.Device } else { $null })
+        $miWatchOn.Checked = [bool]$wst.On
+        $miWatchOff.Checked = [bool]$wst.Off
+        $miWatchOn.Enabled = ($null -ne $r); $miWatchOff.Enabled = ($null -ne $r)
+    } catch { }
+})
+$miWatchOn.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State $State -Device $r.Device -Which 'On' -Enabled (-not $miWatchOn.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
+$miWatchOff.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State $State -Device $r.Device -Which 'Off' -Enabled (-not $miWatchOff.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
 $State.Info.List.Add_MouseDown({
     param($sender, $e)
     try {
@@ -991,6 +1046,54 @@ $State.Info.List.Add_DoubleClick({
 })
 
 
+
+# ---- keyboard shortcuts (F1 lists them)
+$script:HotkeyHelp = @(
+    'F1            this list',
+    'F5            scan now',
+    'Ctrl+E        export the current tab (PNG / TXT)',
+    'Ctrl+T        run the speed + loss test',
+    'Ctrl+1 .. 9   switch to tab 1-9 (Ctrl+0 = tab 10)',
+    'Ctrl+Tab      next tab (Windows default)',
+    'Ctrl+L        Log tab',
+    'Ctrl+H        Health tab',
+    'Ctrl+D        LAN details tab',
+    'Ctrl+M        minimize to the tray',
+    'Ctrl+R        rename the selected device (LAN details)'
+) -join "`r`n"
+$form.KeyPreview = $true
+$form.Add_KeyDown({
+    param($sender, $e)
+    try {
+        $handled = $true
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
+            [void][System.Windows.Forms.MessageBox]::Show($script:HotkeyHelp, 'Keyboard shortcuts')
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
+            Reset-NtNameRetry -State $State
+            Start-Scan $true
+        } elseif ($e.Control -and -not $e.Alt) {
+            $k = [int]$e.KeyCode
+            if ($k -ge [int][System.Windows.Forms.Keys]::D0 -and $k -le [int][System.Windows.Forms.Keys]::D9) {
+                $n = $k - [int][System.Windows.Forms.Keys]::D0
+                $idx = $n - 1
+                if ($n -eq 0) { $idx = 9 }
+                if ($idx -lt $tabs.TabPages.Count) { $tabs.SelectedIndex = $idx }
+            } else {
+                switch ($e.KeyCode) {
+                    ([System.Windows.Forms.Keys]::E) { if ($btnExport.Enabled) { $btnExport.PerformClick() } }
+                    ([System.Windows.Forms.Keys]::T) { $script:SpeedTrigger = 'Manual'; $tabs.SelectedTab = $pageSuite; Start-NtSpeedRun -State $State }
+                    ([System.Windows.Forms.Keys]::L) { $tabs.SelectedTab = $pageLog }
+                    ([System.Windows.Forms.Keys]::H) { $tabs.SelectedTab = $pageHealth }
+                    ([System.Windows.Forms.Keys]::D) { $tabs.SelectedTab = $pageInfo }
+                    ([System.Windows.Forms.Keys]::M) { Hide-ToTray }
+                    ([System.Windows.Forms.Keys]::R) { if ($tabs.SelectedTab -eq $pageInfo) { Edit-DeviceLabel } else { $handled = $false } }
+                    default { $handled = $false }
+                }
+            }
+        } else { $handled = $false }
+        if ($handled) { $e.Handled = $true; $e.SuppressKeyPress = $true }
+    } catch { Write-GuiError 'Shortcut' $_ }
+})
 
 $btnScan.Add_Click({
     try {
@@ -1239,6 +1342,43 @@ $timer.Add_Tick({
         }
         $State.Info.Rescan.Enabled = ($null -eq $script:IntelJob)
 
+        # full vendor list: download in the background when missing or older than 60 days
+        if ($null -ne $script:OuiJob) {
+            if (Test-NtWorkerDone $script:OuiJob) {
+                $n = ConvertTo-NtInt (Complete-NtWorker $script:OuiJob) 0
+                $script:OuiJob = $null
+                try { $script:OuiRs.Dispose() } catch { }
+                if ($n -gt 0) {
+                    Import-NtOuiFile -Path $ouiTsv
+                    $State.IntelVer = [int]$State.IntelVer + 1
+                    Write-NtLog ('Vendor database updated: {0} manufacturers' -f $n)
+                    if ($State.HasData) { Update-Canvas }
+                } else { Write-NtLog -Level Warn -Message 'Vendor database download failed; using the built-in list (will retry next start)' }
+            }
+        } elseif (-not $script:OuiTried -and $State.HasData -and $script:FirstDataAt -ne [DateTime]::MinValue -and ((Get-Date) - $script:FirstDataAt).TotalSeconds -ge 30) {
+            $script:OuiTried = $true
+            $stale = $true
+            if (Test-Path -LiteralPath $ouiTsv) { $stale = (((Get-Date) - (Get-Item -LiteralPath $ouiTsv).LastWriteTime).TotalDays -gt 60) }
+            if ($stale) {
+                $script:OuiRs = New-NtRunspace
+                $script:OuiJob = Start-NtWorker -Runspace $script:OuiRs -Modules @((Get-NtCoreModulePath), (Join-Path $root 'Modules\NetTool.Intel.psm1')) -Command 'Update-NtOuiDatabase' -Arguments @{ OutPath = $ouiTsv }
+            }
+        }
+
+        # service discovery (mDNS): 15 s after the first scan, then every 5 minutes
+        if ($State.HasData -and $script:FirstDataAt -eq [DateTime]::MinValue) { $script:FirstDataAt = Get-Date }
+        if ($null -ne $script:MdnsJob) {
+            if (Test-NtWorkerDone $script:MdnsJob) {
+                $w = $script:MdnsJob
+                $script:MdnsJob = $null
+                Merge-NtMdnsResult -State $State -Result (Complete-NtWorker $w)
+                if ($State.HasData) { Update-Canvas }
+            }
+        } elseif ($State.HasData -and -not $State.Paused -and ((Get-Date) - $script:FirstDataAt).TotalSeconds -ge 15 -and ((Get-Date) - $script:LastMdns).TotalSeconds -ge 300) {
+            $script:LastMdns = Get-Date
+            $script:MdnsJob = Start-NtMdnsJob -Runspace $State.Runspaces.Mdns
+        }
+
         # names streamed in -> rebuild the layout
         $ver = [int]$State.Sync.CacheVer
         if ($ver -ne [int]$State.RenderedVer) {
@@ -1304,6 +1444,9 @@ $timer.Add_Tick({
     try {
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
         if (Update-NtPresence -State $State) { if ($tabs.SelectedTab -eq $pagePres) { $State.PresUi.Canvas.Invalidate() } }
+        if ($State.HasData) { try { Update-NtIotCheck -State $State } catch { Write-GuiError 'IoT check' $_ } }
+        try { Update-NtDeviceWatch -State $State } catch { Write-GuiError 'Device watch' $_ }
+        try { Update-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
         Update-NtOutages -State $State
         Update-NtNicStats -State $State
         if ($null -ne $script:HealthJob) {
@@ -1438,10 +1581,13 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:ChecksJob
         try { Stop-NtAllToolJobs } catch { }
         try { Stop-NtPingGraph -State $State } catch { }
-        try { Save-NtPresence -State $State } catch { }
-        try { Save-NtApStats -State $State } catch { }
+        if (-not $State.SkipSave) {
+            try { Save-NtPresence -State $State } catch { }
+            try { Save-NtApStats -State $State } catch { }
+        }
+        try { Stop-NtDashboard -State $State } catch { }
         try { Stop-NtPath -State $State } catch { }
-        try { Save-NtInventory -State $State } catch { }
+        if (-not $State.SkipSave) { try { Save-NtInventory -State $State } catch { } }
         try { $notify.Visible = $false; $notify.Dispose() } catch { }
         Remove-NtWebTabs -State $State
         Remove-NtSpeedTab -State $State

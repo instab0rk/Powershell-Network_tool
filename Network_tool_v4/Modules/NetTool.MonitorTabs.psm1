@@ -303,6 +303,23 @@ function Invoke-NtDrawHealth {
         $ny = Invoke-NtPara $g ([string]$c.Detail) 510 $y ($W - 522) 'Sub' 'S'
         $y = [Math]::Max([Math]::Max($y + 18, $ny), $vy)
     }
+
+    # ---- IoT / smart-home devices
+    $iot = @($m['Iot'])
+    if ($iot.Count -gt 0 -and $null -ne $iot[0]) {
+        $y += 6
+        $y = Invoke-NtSection $g ('IOT / SMART-HOME DEVICES ON THIS NETWORK  ({0})' -f $iot.Count) $y $W
+        $rows = New-Object System.Collections.ArrayList
+        foreach ($r in $iot) {
+            $col = 'Text'
+            if ($r.Level -eq 'warn') { $col = 'Gw' } elseif ($r.Level -eq 'bad') { $col = 'Bad' }
+            $risk = [string]$r.Risks
+            if ($risk -eq '') { $risk = 'nothing risky seen' }
+            [void]$rows.Add(@{ Cells = @($r.Name, $r.IP, $r.Kind, $r.Why, $risk); Color = $col })
+        }
+        $y = Invoke-NtTable $g 12 $y @(@('Device', 200), @('IP', 110), @('Looks like', 190), @('Why IoT', 220), @('Risks', 420)) $rows.ToArray() $W
+        $y = Invoke-NtPara $g 'Best practice: give smart-home gadgets their own network (most routers call it "guest" or "IoT" network) so a hacked plug or camera cannot reach your PCs, keep their apps/firmware updated, and turn off UPnP on devices that do not need it. Note: casting from your phone to a TV/Chromecast only works when both are on the same network.' 12 ($y + 4) ($W - 24) 'Sub' 'S'
+    }
     $y += 10
 
     # ---- outage timeline

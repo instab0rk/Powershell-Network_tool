@@ -12,6 +12,7 @@
 
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Checks.psm1') -DisableNameChecking
 
 function Write-NtToolLine {
     param($Sync, [string]$Text)
@@ -993,6 +994,255 @@ function Invoke-NtToolFix {
     }
 }
 
+
+# ============================================================================ NAT type (Xbox style) and double NAT
+
+# One STUN binding request (RFC 5389) from an existing UDP socket. Returns @{ Ok; Server; ServerIP; MappedIP; MappedPort; Ms; Error }.
+function Invoke-NtStun {
+    param([System.Net.Sockets.UdpClient]$Udp, [string]$Server, [int]$Port = 3478, [int]$TimeoutMs = 1500)
+    $r = @{ Ok = $false; Server = $Server; ServerIP = ''; MappedIP = ''; MappedPort = 0; Ms = -1; Error = '' }
+    try {
+        $addr = @([System.Net.Dns]::GetHostAddresses($Server) | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' })[0]
+        if ($null -eq $addr) { $r.Error = 'no IPv4 address'; return $r }
+        $r.ServerIP = $addr.ToString()
+        $tx = New-Object byte[] 12
+        (New-Object System.Random).NextBytes($tx)
+        $req = New-Object byte[] 20
+        $req[0] = 0x00; $req[1] = 0x01; $req[2] = 0; $req[3] = 0
+        $req[4] = 0x21; $req[5] = 0x12; $req[6] = 0xA4; $req[7] = 0x42
+        [Array]::Copy($tx, 0, $req, 8, 12)
+        $ep = New-Object System.Net.IPEndPoint($addr, $Port)
+        $Udp.Client.ReceiveTimeout = $TimeoutMs
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        [void]$Udp.Send($req, $req.Length, $ep)
+        while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+            $from = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+            $b = $Udp.Receive([ref]$from)
+            if ($b.Length -lt 20) { continue }
+            $same = $true
+            for ($i = 0; $i -lt 12; $i++) { if ($b[8 + $i] -ne $tx[$i]) { $same = $false; break } }
+            if (-not $same) { continue }
+            $r.Ms = [int]$sw.ElapsedMilliseconds
+            $pos = 20
+            $end = 20 + ([int]$b[2] * 256 + [int]$b[3])
+            while ($pos + 4 -le $end -and $pos + 4 -le $b.Length) {
+                $type = [int]$b[$pos] * 256 + [int]$b[$pos + 1]
+                $len = [int]$b[$pos + 2] * 256 + [int]$b[$pos + 3]
+                $v = $pos + 4
+                if (($type -eq 0x0020 -or $type -eq 0x8020) -and $len -ge 8 -and $b[$v + 1] -eq 1) {
+                    $r.MappedPort = ([int]$b[$v + 2] * 256 + [int]$b[$v + 3]) -bxor 0x2112
+                    $r.MappedIP = '{0}.{1}.{2}.{3}' -f ($b[$v + 4] -bxor 0x21), ($b[$v + 5] -bxor 0x12), ($b[$v + 6] -bxor 0xA4), ($b[$v + 7] -bxor 0x42)
+                    $r.Ok = $true
+                } elseif ($type -eq 0x0001 -and $len -ge 8 -and $b[$v + 1] -eq 1 -and -not $r.Ok) {
+                    $r.MappedPort = [int]$b[$v + 2] * 256 + [int]$b[$v + 3]
+                    $r.MappedIP = '{0}.{1}.{2}.{3}' -f $b[$v + 4], $b[$v + 5], $b[$v + 6], $b[$v + 7]
+                    $r.Ok = $true
+                }
+                $pos = $v + $len + ((4 - ($len % 4)) % 4)
+            }
+            return $r
+        }
+        $r.Error = 'timeout'
+    } catch { $r.Error = $_.Exception.Message }
+    $r
+}
+
+function Test-NtCgnatOrPrivate {
+    param([string]$IP)
+    if ($IP -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.') { return 'cgnat' }
+    if ($IP -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)') { return 'private' }
+    ''
+}
+
+# NAT behaviour as games see it: mapping type via STUN, UPnP availability, double NAT / CGNAT.
+function Invoke-NtToolNat {
+    [CmdletBinding()]
+    param($Sync, [string]$IgdLocation = '', [string]$Gateway = '', [string]$PublicIP = '')
+    Write-NtToolLine $Sync 'NAT TYPE CHECK'
+    Write-NtToolLine $Sync ''
+    $udp = New-Object System.Net.Sockets.UdpClient(0)
+    $localPort = ([System.Net.IPEndPoint]$udp.Client.LocalEndPoint).Port
+    $localIP = ''
+    try {
+        $s = New-Object System.Net.Sockets.Socket([System.Net.Sockets.AddressFamily]::InterNetwork, [System.Net.Sockets.SocketType]::Dgram, [System.Net.Sockets.ProtocolType]::Udp)
+        $s.Connect('1.1.1.1', 53); $localIP = ([System.Net.IPEndPoint]$s.LocalEndPoint).Address.ToString(); $s.Close()
+    } catch { }
+    $servers = @(@('stun.l.google.com', 19302), @('stun.cloudflare.com', 3478), @('stun1.l.google.com', 19302), @('global.stun.twilio.com', 3478))
+    $res = New-Object System.Collections.ArrayList
+    foreach ($sv in $servers) {
+        if ($Sync.Cancel) { break }
+        $r = Invoke-NtStun -Udp $udp -Server $sv[0] -Port $sv[1]
+        [void]$res.Add($r)
+        if ($r.Ok) { Write-NtToolLine $Sync ('  STUN {0,-24} -> you appear as {1}:{2}  ({3} ms)' -f ('{0}:{1}' -f $sv[0], $sv[1]), $r.MappedIP, $r.MappedPort, $r.Ms) }
+        else { Write-NtToolLine $Sync ('  STUN {0,-24} -> no answer ({1})' -f ('{0}:{1}' -f $sv[0], $sv[1]), $r.Error) }
+    }
+    $udp.Close()
+    $ok = @($res | Where-Object { $_.Ok })
+    Write-NtToolLine $Sync ('  this PC: {0}, UDP port {1}' -f $localIP, $localPort)
+    Write-NtToolLine $Sync ''
+
+    $mapping = 'unknown'
+    if ($ok.Count -eq 0) {
+        $mapping = 'blocked'
+    } else {
+        $ips = @($ok | ForEach-Object { $_.MappedIP } | Select-Object -Unique)
+        $ports = @($ok | ForEach-Object { $_.MappedPort } | Select-Object -Unique)
+        $difServers = @($ok | ForEach-Object { $_.ServerIP } | Select-Object -Unique).Count
+        if ($ips.Count -eq 1 -and $ips[0] -eq $localIP) { $mapping = 'none' }
+        elseif ($ips.Count -eq 1 -and $ports.Count -eq 1 -and $difServers -ge 2) { $mapping = 'cone' }
+        elseif ($ips.Count -eq 1 -and $ports.Count -eq 1) { $mapping = 'cone?' }
+        else { $mapping = 'symmetric' }
+    }
+    $mappedIP = ''
+    if ($ok.Count -gt 0) { $mappedIP = [string]$ok[0].MappedIP }
+
+    # UPnP on the router (what the Xbox uses to open ports by itself)
+    $upnp = $false; $wanIP = ''
+    if ($IgdLocation -ne '') {
+        try {
+            $ext = Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WAN(IP|PPP)Connection:\d' -Action 'GetExternalIPAddress'
+            if ($null -ne $ext) { $upnp = $true; $wanIP = [string]$ext['NewExternalIPAddress'] }
+        } catch { }
+    }
+    # second hop: a private address right after your router = another router in front of it
+    $hop2 = ''
+    try {
+        $p = New-Object System.Net.NetworkInformation.Ping
+        $opt = New-Object System.Net.NetworkInformation.PingOptions(2, $true)
+        $rep = $p.Send('1.1.1.1', 1500, (New-Object byte[] 32), $opt)
+        if ($null -ne $rep.Address) { $hop2 = $rep.Address.ToString() }
+    } catch { }
+
+    $double = $false; $cgnat = $false
+    $notes = New-Object System.Collections.ArrayList
+    if ($wanIP -ne '') {
+        $k = Test-NtCgnatOrPrivate $wanIP
+        if ($k -eq 'cgnat') { $cgnat = $true; [void]$notes.Add(('Router WAN address {0} is in the carrier-grade NAT range: your ISP shares one public address between customers.' -f $wanIP)) }
+        elseif ($k -eq 'private') { $double = $true; [void]$notes.Add(('Router WAN address {0} is private: there is another router/modem in front of yours (double NAT).' -f $wanIP)) }
+        elseif ($mappedIP -ne '' -and $wanIP -ne $mappedIP) { [void]$notes.Add(('Router WAN {0} differs from the address the internet sees ({1}): VPN, or NAT further upstream.' -f $wanIP, $mappedIP)) }
+    }
+    if ($hop2 -ne '' -and $hop2 -ne $Gateway) {
+        $k = Test-NtCgnatOrPrivate $hop2
+        if ($k -eq 'private' -and -not $double) { $double = $true; [void]$notes.Add(('The hop after your router ({0}) is a private address: double NAT (modem/router in router mode + your router).' -f $hop2)) }
+        if ($k -eq 'cgnat' -and -not $cgnat) { $cgnat = $true; [void]$notes.Add(('The hop after your router ({0}) is in the carrier-grade NAT range (CGNAT).' -f $hop2)) }
+    }
+
+    Write-NtToolLine $Sync ('Mapping behaviour   : {0}' -f @{ none = 'no NAT (public address on this PC)'; cone = 'endpoint-independent ("cone") - good for games'; 'cone?' = 'probably endpoint-independent (only one STUN server answered from a different address)'; symmetric = 'SYMMETRIC - a new public port per server, peer-to-peer connections struggle'; blocked = 'UDP to STUN servers blocked (firewall?)'; unknown = 'unknown' }[$mapping])
+    Write-NtToolLine $Sync ('UPnP on the router  : {0}' -f $(if ($upnp) { 'yes (consoles and games can open ports themselves)' } elseif ($IgdLocation -ne '') { 'found but not answering' } else { 'not found (off, or not scanned yet)' }))
+    Write-NtToolLine $Sync ('Double NAT          : {0}' -f $(if ($double) { 'YES' } else { 'not detected' }))
+    Write-NtToolLine $Sync ('Carrier-grade NAT   : {0}' -f $(if ($cgnat) { 'YES' } else { 'not detected' }))
+    foreach ($n in $notes) { Write-NtToolLine $Sync ('  - ' + $n) }
+    Write-NtToolLine $Sync ''
+
+    $xbox = 'Moderate'
+    $why = ''
+    if ($mapping -eq 'none') { $xbox = 'Open'; $why = 'no NAT in the way' }
+    elseif ($mapping -eq 'blocked') { $xbox = 'Strict (or unavailable)'; $why = 'UDP is blocked; multiplayer and party chat will fail' }
+    elseif ($mapping -eq 'symmetric') { $xbox = 'Strict'; $why = 'symmetric NAT gives every server a different port' }
+    elseif ($cgnat) { $xbox = 'Moderate to Strict'; $why = 'CGNAT: nobody can open ports for you; ask the ISP for a public IPv4 address' }
+    elseif ($double -and $upnp) { $xbox = 'Moderate'; $why = 'double NAT: UPnP on your router cannot open the outer router' }
+    elseif ($double) { $xbox = 'Strict'; $why = 'double NAT without UPnP' }
+    elseif ($upnp) { $xbox = 'Open'; $why = 'cone NAT + UPnP on the router' }
+    else { $xbox = 'Moderate'; $why = 'cone NAT but no UPnP: turn UPnP on in the router, or forward UDP 3074 to the console' }
+    Write-NtToolLine $Sync ('LIKELY XBOX NAT TYPE: {0}   ({1})' -f $xbox.ToUpper(), $why)
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'Fixes, in order:'
+    if ($double) { Write-NtToolLine $Sync '  1. Put the ISP modem/router in bridge mode, or put your router in its DMZ, so only one device does NAT.' }
+    if ($cgnat) { Write-NtToolLine $Sync '  1. Ask the ISP for a public IPv4 address (many do it for free or a small fee; Telenor/Altibox/Telia have options).' }
+    if (-not $upnp) { Write-NtToolLine $Sync '  - Enable UPnP in the router, or reserve the console''s IP and forward UDP 3074 (Xbox) / UDP 3478-3479 (PlayStation) to it.' }
+    Write-NtToolLine $Sync '  - On the Xbox: Settings -> General -> Network settings -> Test NAT type shows the console''s own view.'
+    Write-NtToolLine $Sync 'This PC sits behind the same router as the console, so the router-level results apply to it too; port forwards made for the console do not show up here.'
+}
+
+# ============================================================================ game server ping
+
+$script:GameTargets = @(
+    @('Xbox network (sign-in)', 'xsts.auth.xboxlive.com', 443),
+    @('Xbox network (titles)', 'title.mgt.xboxlive.com', 443),
+    @('PlayStation Network', 'auth.api.sonyentertainmentnetwork.com', 443),
+    @('Steam', 'api.steampowered.com', 443),
+    @('Epic Games', 'account-public-service-prod.ol.epicgames.com', 443),
+    @('Battle.net (EU)', 'eu.battle.net', 443),
+    @('Riot Games', 'auth.riotgames.com', 443),
+    @('EA app', 'accounts.ea.com', 443),
+    @('AWS Stockholm', 'dynamodb.eu-north-1.amazonaws.com', 443),
+    @('AWS Frankfurt', 'dynamodb.eu-central-1.amazonaws.com', 443),
+    @('AWS Ireland', 'dynamodb.eu-west-1.amazonaws.com', 443),
+    @('AWS London', 'dynamodb.eu-west-2.amazonaws.com', 443),
+    @('AWS Paris', 'dynamodb.eu-west-3.amazonaws.com', 443),
+    @('AWS US East (Virginia)', 'dynamodb.us-east-1.amazonaws.com', 443),
+    @('AWS US West (Oregon)', 'dynamodb.us-west-2.amazonaws.com', 443)
+)
+
+# TCP connect time (one round trip) to platform front doors and cloud regions where game servers run.
+function Invoke-NtToolGamePing {
+    [CmdletBinding()]
+    param($Sync, [int]$Rounds = 8, [string]$Extra = '')
+    $targets = New-Object System.Collections.ArrayList
+    foreach ($t in $script:GameTargets) { [void]$targets.Add(@{ Label = $t[0]; Host = $t[1]; Port = [int]$t[2]; Ip = $null; Ms = (New-Object System.Collections.ArrayList); Fail = 0 }) }
+    foreach ($x in @($Extra -split '[,;\s]+' | Where-Object { $_ -ne '' })) {
+        $h = $x; $pt = 443
+        if ($x -match '^(.+):(\d+)$') { $h = $Matches[1]; $pt = [int]$Matches[2] }
+        [void]$targets.Add(@{ Label = ('custom ' + $h); Host = $h; Port = $pt; Ip = $null; Ms = (New-Object System.Collections.ArrayList); Fail = 0 })
+    }
+    Write-NtToolLine $Sync ('Resolving {0} targets...' -f $targets.Count)
+    foreach ($t in $targets) {
+        try { $t.Ip = @([System.Net.Dns]::GetHostAddresses($t.Host) | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' })[0] } catch { $t.Ip = $null }
+    }
+    Write-NtToolLine $Sync ('Measuring ({0} TCP handshakes each)...' -f $Rounds)
+    for ($round = 0; $round -lt $Rounds -and -not $Sync.Cancel; $round++) {
+        $pending = New-Object System.Collections.ArrayList
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        foreach ($t in $targets) {
+            if ($null -eq $t.Ip) { continue }
+            $c = New-Object System.Net.Sockets.TcpClient
+            try { [void]$pending.Add(@{ T = $t; C = $c; Task = $c.ConnectAsync($t.Ip, $t.Port); Done = $false }) } catch { $t.Fail++; $c.Close() }
+        }
+        while ($sw.ElapsedMilliseconds -lt 2000 -and @($pending | Where-Object { -not $_.Done }).Count -gt 0) {
+            foreach ($p in $pending) {
+                if ($p.Done -or -not $p.Task.IsCompleted) { continue }
+                $p.Done = $true
+                if ([string]$p.Task.Status -eq 'RanToCompletion') { [void]$p.T.Ms.Add([int]$sw.ElapsedMilliseconds) } else { $p.T.Fail++ }
+            }
+            Start-Sleep -Milliseconds 2
+        }
+        foreach ($p in $pending) { if (-not $p.Done) { $p.T.Fail++ }; try { $p.C.Close() } catch { } }
+        Start-Sleep -Milliseconds 150
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0,-26} {1,-46} {2,7} {3,6} {4,7} {5,5}  {6}' -f 'TARGET', 'HOST', 'MEDIAN', 'MIN', 'JITTER', 'FAIL', 'FOR GAMING')
+    $rows = foreach ($t in $targets) {
+        $v = @($t.Ms | Sort-Object)
+        $med = -1; $min = -1; $jit = -1
+        if ($v.Count -gt 0) {
+            $med = [int]$v[[int][Math]::Floor($v.Count / 2)]
+            $min = [int]$v[0]
+            $d = 0.0
+            for ($i = 1; $i -lt $t.Ms.Count; $i++) { $d += [Math]::Abs([int]$t.Ms[$i] - [int]$t.Ms[$i - 1]) }
+            if ($t.Ms.Count -gt 1) { $jit = [Math]::Round($d / ($t.Ms.Count - 1), 1) }
+        }
+        [pscustomobject]@{ T = $t; Med = $med; Min = $min; Jit = $jit }
+    }
+    foreach ($r in @($rows | Sort-Object @{ Expression = { if ($_.Med -lt 0) { 99999 } else { $_.Med } } })) {
+        $t = $r.T
+        $verdict = 'no answer'
+        if ($null -eq $t.Ip) { $verdict = 'name not found' }
+        elseif ($r.Med -ge 0) {
+            if ($r.Med -lt 30) { $verdict = 'excellent' } elseif ($r.Med -lt 60) { $verdict = 'good' } elseif ($r.Med -lt 100) { $verdict = 'playable' } else { $verdict = 'laggy' }
+            if ($r.Jit -ge 15) { $verdict += ', unstable' }
+        }
+        $med = '-'; if ($r.Med -ge 0) { $med = ('{0} ms' -f $r.Med) }
+        $min = '-'; if ($r.Min -ge 0) { $min = [string]$r.Min }
+        $jit = '-'; if ($r.Jit -ge 0) { $jit = [string]$r.Jit }
+        $hostTxt = [string]$t.Host
+        if ($hostTxt.Length -gt 46) { $hostTxt = $hostTxt.Substring(0, 45) + '~' }
+        Write-NtToolLine $Sync ('{0,-26} {1,-46} {2,7} {3,6} {4,7} {5,5}  {6}' -f $t.Label, $hostTxt, $med, $min, $jit, $t.Fail, $verdict)
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'Platform rows are the services'' front doors (sign-in, store); the AWS region rows show how far the data centres are where many game servers run.'
+    Write-NtToolLine $Sync 'Measured as TCP handshake time (one round trip), which works even where ping is blocked. Add your own servers as host:port in the box.'
+}
+
 Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
     Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
-    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix
+    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing

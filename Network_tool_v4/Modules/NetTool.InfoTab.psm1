@@ -14,13 +14,13 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameCheckin
 
 $script:InfoCols = @(
     @('IP', 110), @('Label', 140), @('Name', 170), @('Vendor', 130), @('Looks like', 150), @('MAC', 135),
-    @('Open ports', 190), @('Risk', 170), @('UPnP / model', 190), @('Ping', 70), @('Loss', 50), @('OS hint', 150), @('First seen', 130)
+    @('Open ports', 190), @('Risk', 170), @('UPnP / model', 190), @('Services (mDNS)', 220), @('Ping', 70), @('Loss', 50), @('OS hint', 150), @('First seen', 130)
 )
 
 # Values of a row in column order (keep in step with $script:InfoCols).
 function Get-NtInfoCells {
     param($Row)
-    [string[]]@($Row.IP, $Row.Label, $Row.Name, $Row.Vendor, $Row.Type, $Row.Mac, $Row.Ports, $Row.Risk, $Row.Upnp, $Row.Ping, $Row.Loss, $Row.Os, $Row.FirstSeen)
+    [string[]]@($Row.IP, $Row.Label, $Row.Name, $Row.Vendor, $Row.Type, $Row.Mac, $Row.Ports, $Row.Risk, $Row.Upnp, $Row.Services, $Row.Ping, $Row.Loss, $Row.Os, $Row.FirstSeen)
 }
 
 function New-NtInfoTab {
@@ -130,6 +130,8 @@ function Get-NtInfoRows {
             if ($ttl -le 0) { $ttl = [int]$d.Ttl }
             $up = ''
             if ($intel.UpnpName -ne '' -or $intel.UpnpModel -ne '') { $up = ('{0} {1}' -f $intel.UpnpName, $intel.UpnpModel).Trim() }
+            if ($up -eq '' -and [string]$intel.MdnsModel -ne '') { $up = [string]$intel.MdnsModel }
+            $svc = [string]$intel.MdnsServices
             $type = $intel.Type
             if ($type -eq '') { $type = [string]$d.Role }
             $portText = $intel.PortText
@@ -144,7 +146,7 @@ function Get-NtInfoRows {
 
             [void]$rows.Add([pscustomobject]@{
                 IP = $ip; Label = $label; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
-                Ports = $portText; Risk = (@($risk) -join ', '); Upnp = $up; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
+                Ports = $portText; Risk = (@($risk) -join ', '); Upnp = $up; Services = $svc; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
                 FirstSeen = $first; Device = $d
                 Sort = (ConvertTo-NtIPLong $ip)
             })

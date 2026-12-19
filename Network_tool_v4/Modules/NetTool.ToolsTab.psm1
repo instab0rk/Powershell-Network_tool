@@ -20,6 +20,7 @@ $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Models.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Intel.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Checks.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1')
 )
 
@@ -39,7 +40,9 @@ $script:ToolList = @(
     @('capture', 'Packet capture'),
     @('conns', 'Connections (this PC)'),
     @('listen', 'Open ports (this PC)'),
-    @('fixit', 'Fix-it')
+    @('fixit', 'Fix-it'),
+    @('nat', 'NAT type (gaming)'),
+    @('gameping', 'Game server ping')
 )
 
 # ============================================================================ small control helpers
@@ -357,6 +360,28 @@ function Invoke-NtToolAction {
             $wait = ([string]$ui.Mode.SelectedItem -like '*closing*')
             Start-NtToolJob 'conns' $Key 'Invoke-NtToolConnections' @{ IncludeWaiting = $wait; Filter = ([string]$ui.Filter.Text).Trim() }
         }
+        'nat' {
+            $ui.Out.Clear()
+            $loc = ''
+            foreach ($ip in @($st.Intel.Keys)) {
+                $u = $st.Intel[$ip].Upnp
+                if ($null -eq $u) { continue }
+                if ([string]$u.Type -match 'InternetGatewayDevice' -or $ip -eq [string]$st.GwIP) {
+                    if ([string]$u.Location -ne '') { $loc = [string]$u.Location }
+                    if ([string]$u.Type -match 'InternetGatewayDevice') { break }
+                }
+            }
+            $pub = ''
+            if ($null -ne $st.Public -and $st.Public.Found) { $pub = [string]$st.Public.IP }
+            Start-NtToolJob 'nat' $Key 'Invoke-NtToolNat' @{ IgdLocation = $loc; Gateway = [string]$st.GwIP; PublicIP = $pub }
+        }
+        'gameping' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'gameping'; return }
+            $ui.Out.Clear()
+            $rounds = 8
+            if ([string]$ui.Rounds.SelectedItem -match '^(\d+)') { $rounds = [int]$Matches[1] }
+            Start-NtToolJob 'gameping' $Key 'Invoke-NtToolGamePing' @{ Rounds = $rounds; Extra = ([string]$ui.Extra.Text).Trim() }
+        }
         'listen' {
             $ui.Out.Clear()
             Start-NtToolJob 'listen' $Key 'Invoke-NtToolListening' @{}
@@ -561,6 +586,18 @@ function New-NtToolsTab {
     $u = New-NtToolPanel 'listen' 'Open ports (this PC)' 'What this PC offers to the network: every listening port with its program, whether other devices can reach it, and what the firewall says. Sensitive services open to the LAN are flagged.'
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Check this PC' 'listen' 'run')))
     $script:UI['listen'] = $u
+
+    # ---- NAT type
+    $u = New-NtToolPanel 'nat' 'NAT type (gaming)' 'What consoles and games see: NAT mapping behaviour (via public STUN servers), UPnP on the router, double NAT and carrier-grade NAT, translated into the likely Xbox NAT type (Open / Moderate / Strict) with fixes.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check NAT type' 'nat' 'run')))
+    $script:UI['nat'] = $u
+
+    # ---- Game server ping
+    $u = New-NtToolPanel 'gameping' 'Game server ping' 'Round-trip time and jitter to Xbox network, PlayStation Network, Steam, Epic, Battle.net, Riot, EA and the cloud regions where many game servers run.'
+    $u.Rounds = New-NtTCombo -Items @('8 rounds', '4 rounds (quick)', '20 rounds (steadier)') -Width 170
+    $u.Extra = New-NtTBox '' 260
+    $u.Bar.Controls.AddRange(@($u.Rounds, (New-NtTLabel 'Extra servers (host:port)'), $u.Extra, (New-NtTButton 'Measure' 'gameping' 'run'), (New-NtTButton 'Stop' 'gameping' 'stop')))
+    $script:UI['gameping'] = $u
 
     # ---- Fix-it
     $u = New-NtToolPanel 'fixit' 'Fix-it' 'Standard Windows network repairs, from harmless to drastic. Start with "Quick diagnosis". Actions that drop the connection ask first; some need administrator rights.' 2

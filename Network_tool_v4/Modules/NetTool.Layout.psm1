@@ -155,6 +155,12 @@ function Get-NtNodeDetail {
     } else {
         [void]$lines.Add('Open ports: scanning...')
     }
+    if ([string]$intel.MdnsServices -ne '' -or [string]$intel.MdnsName -ne '') {
+        [void]$lines.Add('Announces (mDNS):')
+        if ([string]$intel.MdnsName -ne '')  { [void]$lines.Add(('  name:     {0}' -f $intel.MdnsName)) }
+        if ([string]$intel.MdnsModel -ne '') { [void]$lines.Add(('  model:    {0}' -f $intel.MdnsModel)) }
+        if ([string]$intel.MdnsServices -ne '') { [void]$lines.Add(('  services: {0}' -f $intel.MdnsServices)) }
+    }
     if ($intel.UpnpName -ne '' -or $intel.UpnpModel -ne '' -or $intel.UpnpServer -ne '') {
         [void]$lines.Add('UPnP:')
         if ($intel.UpnpName -ne '')   { [void]$lines.Add(('  name:  {0}' -f $intel.UpnpName)) }

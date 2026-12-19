@@ -356,3 +356,50 @@ COLOUR THEMES
   Settings -> WINDOW -> Colour theme, or tray menu -> Colour theme:
   green, amber, blue, white phosphor. AIKO is recoloured too. The tool restarts
   to apply it.
+
+GAMING: NAT TYPE + GAME SERVER PING (Tools tab)
+  NAT type (gaming): asks public STUN servers how your router maps UDP (cone vs
+  symmetric), checks UPnP on the router, double NAT (private address on the WAN
+  side or right after the router) and CGNAT, and translates it into the likely
+  Xbox NAT type (Open / Moderate / Strict) with fixes.
+  Game server ping: TCP handshake time and jitter to Xbox network, PSN, Steam,
+  Epic, Battle.net, Riot, EA and AWS regions (Stockholm, Frankfurt, Ireland ...).
+  Add your own servers as host:port.
+
+SERVICE DISCOVERY (mDNS / Bonjour)
+  Every 5 minutes the tool asks the LAN which services exist (AirPlay, Chromecast,
+  printers, Spotify Connect, HomeKit, Matter, Sonos, Hue ...). Names a device
+  announces itself ("Living Room TV") beat router DNS names; types and models
+  are shown in LAN details ("Services (mDNS)") and the topology details.
+
+FULL VENDOR DATABASE
+  About 30 s after start the official IEEE manufacturer list is downloaded to
+  Data\oui.tsv (Wireshark's list as fallback) and refreshed every 60 days.
+
+IOT CHECK (Health tab)
+  Smart-home gadgets on the same network as your PCs are listed with what makes
+  each risky (Telnet, open camera streams, unencrypted MQTT, ports opened to the
+  internet via UPnP). Advice: put them on a guest / IoT network.
+
+PHONE DASHBOARD
+  Settings -> PHONE DASHBOARD -> enable (or tray menu -> Phone dashboard ->
+  Enabled). Then tray -> Phone dashboard -> Copy link, and open it on a phone on
+  the same Wi-Fi: http://<PC IP>:8787/<secret key>. Read-only: status, router and
+  internet ping, link/Wi-Fi, latest alerts, last speed test, devices. Only
+  local-network addresses get an answer. The first time, Windows asks whether
+  PowerShell may accept connections: allow it for PRIVATE networks.
+  /<key>/json gives the same data as JSON.
+
+PER-DEVICE ALERTS
+  LAN details -> right-click a device -> "Alert me when it comes online" /
+  "... goes offline" (offline after 2 minutes away). Alerts go to the desktop and
+  to Discord / ntfy like other warnings.
+
+KEYBOARD SHORTCUTS (F1 shows them)
+  F5 scan, Ctrl+E export, Ctrl+T speed test, Ctrl+1..9/0 tabs, Ctrl+L log,
+  Ctrl+H health, Ctrl+D LAN details, Ctrl+M tray, Ctrl+R rename device.
+
+BACKUP / RESTORE
+  Settings -> "Back up..." saves settings, labels, inventory, history, timeline and
+  Wi-Fi data as one zip. "Restore..." loads one (the current data is saved to
+  Data\backups first) and restarts the tool. Use it to move to a new PC.

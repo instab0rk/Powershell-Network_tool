@@ -7,7 +7,7 @@
         "Label":  "",
         "Vendor":  "Zyxel Communications Corp.",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "88-70-15-11-E5-00",
@@ -17,7 +17,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "7A-A4-FB-5C-86-88",
@@ -27,7 +27,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "CA-76-83-DA-53-FC",
@@ -57,17 +57,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
-    },
-    {
-        "Key":  "CC-E9-FA-1F-11-44",
-        "Mac":  "CC-E9-FA-1F-11-44",
-        "IP":  "10.0.0.7",
-        "Name":  "kristoffer-sin-tab-a9.home",
-        "Label":  "",
-        "Vendor":  "",
-        "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "32-B5-E4-43-74-E9",
@@ -77,7 +67,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "98-39-10-DA-60-5C",
@@ -87,7 +77,7 @@
         "Label":  "",
         "Vendor":  "KaonMedia",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "00-13-A1-25-E0-23",
@@ -97,7 +87,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "AA-A7-AB-36-25-3D",
@@ -107,7 +97,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "3C-64-CF-49-5E-8B",
@@ -117,7 +107,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "82-6A-6E-C5-80-61",
@@ -127,17 +117,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
-    },
-    {
-        "Key":  "CA-5B-3D-69-48-A5",
-        "Mac":  "CA-5B-3D-69-48-A5",
-        "IP":  "10.0.0.107",
-        "Name":  "iphone.home",
-        "Label":  "",
-        "Vendor":  "",
-        "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "1C-1A-DF-69-98-07",
@@ -147,7 +127,27 @@
         "Label":  "",
         "Vendor":  "Microsoft Corporation",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
+    },
+    {
+        "Key":  "CA-5B-3D-69-48-A5",
+        "Mac":  "CA-5B-3D-69-48-A5",
+        "IP":  "10.0.0.107",
+        "Name":  "iphone.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T20:50:26",
+        "LastSeen":  "2026-12-19T21:13:05"
+    },
+    {
+        "Key":  "CC-E9-FA-1F-11-44",
+        "Mac":  "CC-E9-FA-1F-11-44",
+        "IP":  "10.0.0.7",
+        "Name":  "kristoffer-sin-tab-a9.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T20:50:26",
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "44-46-48-6C-6B-5B",
@@ -157,7 +157,7 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     },
     {
         "Key":  "92-86-C3-73-78-72",
@@ -167,6 +167,6 @@
         "Label":  "",
         "Vendor":  "",
         "FirstSeen":  "2026-12-19T20:50:26",
-        "LastSeen":  "2026-12-19T21:05:56"
+        "LastSeen":  "2026-12-19T21:13:05"
     }
 ]

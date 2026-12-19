@@ -166,3 +166,28 @@ ISP report
    and latency to router vs internet, speed tests against the subscription, a verdict on whether the
    problem is local or on the ISP side, daily table, hour-of-day grid, outage list, speed tests and the
    current Path verdict if a trace is running.
+
+
+Network checks (added)
+----------------------
+Health tab -> "Network checks" section; runs about a minute after start and then every 5 minutes
+("Run checks" runs it now). Problems also raise alerts.
+ - DHCP servers: sends one DHCP "discover" (no address is taken) and lists every server that answers.
+   More than one = rogue DHCP (e.g. a second router plugged in the wrong way). Also alerts when the
+   adapter's DHCP server changes. If Windows Firewall blocks the replies, the check just shows the
+   adapter's DHCP server instead.
+ - Duplicate IP: Windows "IP address conflict" events from the last 24 h, plus addresses that flip
+   between two MAC addresses during scans (two devices claiming one IP).
+ - DNS answers genuine: one.one.one.one and dns.google must resolve to their real addresses through
+   your DNS servers (else possible DNS hijacking), and a random non-existent name must return
+   "not found" (else your DNS redirects typos to a search/ad page).
+ - Captive portal / interception: Microsoft's and Google's connectivity test URLs must return their
+   expected answers (else a login page or web filter is in the way).
+ - Proxy and VPN: reports a system/WinHTTP proxy or an active VPN adapter, since both change what the
+   tests measure.
+ - Clock: offset against time.cloudflare.com (fallback time.windows.com / pool.ntp.org). Over 2 s is a
+   warning, over 30 s an error (HTTPS, VPN and sign-ins can fail).
+ - Path MTU: largest packet that reaches the probe host unfragmented (every 6 h and on "Run checks").
+   1500 is normal, 1492 typical for PPPoE, lower usually means a VPN/tunnel.
+ - Router WAN (UPnP): connection status, WAN uptime, line rate, WAN IP. Uptime going backwards raises a
+   "router WAN connection restarted" alert; a private WAN IP means your ISP uses CGNAT.

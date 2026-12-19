@@ -52,7 +52,7 @@ if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' -and 
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -78,6 +78,7 @@ $State.Runspaces = @{
     Health  = (New-NtRunspace)
     Wifi    = (New-NtRunspace)
     History = (New-NtRunspace)
+    Checks  = (New-NtRunspace)
 }
 
 # monitoring: Data folder holds devices.json, services.json, speed-history.csv, outages.csv, alerts.log
@@ -103,6 +104,9 @@ $script:SpeedTrigger = 'Manual'
 $script:SpeedWasRunning = $false
 $script:LastSecondBit = 0
 $script:HistJob = $null
+$script:ChecksJob = $null
+$script:LastChecks = (Get-Date).AddSeconds(-240)       # first network checks about a minute after start
+$script:LastMtu = [DateTime]::MinValue
 $script:TrayHintShown = $false
 $script:ReallyExit = $false
 if ($SpeedTestHours -le 0) { $SpeedTestHours = 24 }
@@ -423,6 +427,17 @@ function Start-Health {
     $script:HealthJob = Start-NtHealthJob -State $State -Runspace $State.Runspaces.Health
 }
 
+function Start-Checks {
+    param([bool]$Force)
+    if ($null -ne $script:ChecksJob) { return }
+    if (-not $Force -and (((Get-Date) - $script:LastChecks).TotalSeconds -lt 300)) { return }
+    if (Test-NtSpeedRunning $State) { return }
+    $doMtu = $Force -or (((Get-Date) - $script:LastMtu).TotalHours -ge 6)
+    if ($doMtu) { $script:LastMtu = Get-Date }
+    $script:LastChecks = Get-Date
+    $script:ChecksJob = Start-NtChecksJob -State $State -Runspace $State.Runspaces.Checks -DoMtu ([bool]$doMtu)
+}
+
 function Start-Wifi {
     param([bool]$ForceNets)
     if ($null -ne $script:WifiJob) { return }
@@ -642,6 +657,9 @@ $mon.Path.Target.Add_KeyDown({
             $mon.Path.Start.PerformClick()
         }
     } catch { }
+})
+$mon.Health.RunChecks.Add_Click({
+    try { Start-Checks $true } catch { Write-GuiError 'Run checks' $_ }
 })
 $mon.Health.Check.Add_Click({
     try { Start-Health $true } catch { Write-GuiError 'Check now' $_ }
@@ -956,6 +974,14 @@ $timer.Add_Tick({
                 Merge-NtHealthResult -State $State -Result (Complete-NtWorker $w)
             }
         } else { Start-Health $false }
+        if ($null -ne $script:ChecksJob) {
+            if (Test-NtWorkerDone $script:ChecksJob) {
+                $w = $script:ChecksJob
+                $script:ChecksJob = $null
+                Merge-NtChecksResult -State $State -Result (Complete-NtWorker $w)
+            }
+        } elseif ($State.HasData) { Start-Checks $false }
+        $mon.Health.RunChecks.Enabled = ($null -eq $script:ChecksJob)
         if ($null -ne $script:WifiJob) {
             if (Test-NtWorkerDone $script:WifiJob) {
                 $w = $script:WifiJob
@@ -1060,6 +1086,7 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:HealthJob
         Stop-NtWorker $script:WifiJob
         Stop-NtWorker $script:HistJob
+        Stop-NtWorker $script:ChecksJob
         try { Stop-NtPath -State $State } catch { }
         try { Save-NtInventory -State $State } catch { }
         try { $notify.Visible = $false; $notify.Dispose() } catch { }

@@ -246,6 +246,41 @@ function Invoke-NtDrawHealth {
     $y = Invoke-NtPara $g (Get-NtVerdict -State $State) 12 $y ($W - 24) 'Text' 'B'
     $y += 6
 
+    # ---- network checks (DHCP, duplicate IP, DNS integrity, captive portal, proxy/VPN, clock, MTU, router)
+    $when = 'first run about a minute after start'
+    if ($m.ChecksTime -gt [DateTime]::MinValue) { $when = 'last run ' + $m.ChecksTime.ToString('HH:mm:ss') + ', every 5 min; MTU every 6 h' }
+    $y = Invoke-NtSection $g ('NETWORK CHECKS  (' + $when + ')') $y $W
+    $checkRows = New-Object System.Collections.ArrayList
+    foreach ($k in @($m.Checks.Keys)) { [void]$checkRows.Add($m.Checks[$k]) }
+    $flap = @($m.DupIP.Keys)
+    if ($flap.Count -gt 0) {
+        $txt = (@($flap | ForEach-Object { '{0} ({1})' -f $_, $m.DupIP[$_].Macs }) -join '; ')
+        [void]$checkRows.Add([pscustomobject]@{ Name = 'Duplicate IP (ARP)'; Status = 'bad'; Value = ('{0} address(es)' -f $flap.Count); Detail = ('Several devices answer for: ' + $txt) })
+    } elseif ($State.HasData) {
+        [void]$checkRows.Add([pscustomobject]@{ Name = 'Duplicate IP (ARP)'; Status = 'ok'; Value = 'none'; Detail = 'No address has flipped between devices this session' })
+    }
+    if ($checkRows.Count -eq 0) {
+        Invoke-NtText $g '(waiting for the first run)' 12 $y 'Sub'
+        $y += 20
+    }
+    foreach ($c in $checkRows) {
+        $col = 'Text'
+        switch ([string]$c.Status) {
+            'warn'    { $col = 'Gw' }
+            'bad'     { $col = 'Bad' }
+            'info'    { $col = 'Pc' }
+            'unknown' { $col = 'Sub' }
+        }
+        $mark = @{ ok = '[ OK ]'; warn = '[WARN]'; bad = '[FAIL]'; info = '[INFO]'; unknown = '[ -- ]' }[[string]$c.Status]
+        if ($null -eq $mark) { $mark = '[ -- ]' }
+        Invoke-NtText $g $mark 12 $y $col 'B'
+        Invoke-NtText $g ([string]$c.Name) 70 $y 'Text'
+        Invoke-NtText $g ([string]$c.Value) 290 $y $col 'B'
+        $ny = Invoke-NtPara $g ([string]$c.Detail) 440 $y ($W - 452) 'Sub' 'S'
+        $y = [Math]::Max($y + 18, $ny)
+    }
+    $y += 10
+
     # ---- outage timeline
     $y = Invoke-NtSection $g 'OUTAGE TIMELINE (LAST 24 H, 1 PX = MINUTES)' $y $W
     $left = 90
@@ -783,16 +818,17 @@ function New-NtMonitorTabs {
     $btnEdit = New-NtButton 'Edit services' 110
     $btnFolder = New-NtButton 'Open data folder' 130
     $btnReport = New-NtButton 'ISP report' 100
+    $btnChecks = New-NtButton 'Run checks' 100
     $chkNotify = New-Object System.Windows.Forms.CheckBox
     $chkNotify.Text = 'Desktop notifications'
     $chkNotify.AutoSize = $true
     $chkNotify.Checked = $true
     $chkNotify.Margin = New-Object System.Windows.Forms.Padding(14, 6, 0, 0)
-    $bar.Controls.AddRange(@($btnCheck, $btnEdit, $btnFolder, $btnReport, $chkNotify))
+    $bar.Controls.AddRange(@($btnCheck, $btnChecks, $btnEdit, $btnFolder, $btnReport, $chkNotify))
     $sc = New-NtScrollCanvas
     $page.Controls.Add($sc.Scroll)
     $page.Controls.Add($bar)
-    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Report = $btnReport; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
+    $ui.Health = @{ Page = $page; Check = $btnCheck; Edit = $btnEdit; Folder = $btnFolder; Report = $btnReport; RunChecks = $btnChecks; Notify = $chkNotify; Scroll = $sc.Scroll; Canvas = $sc.Canvas; LastVer = -1 }
 
     # ---- Wi-Fi
     $page = New-Object System.Windows.Forms.TabPage

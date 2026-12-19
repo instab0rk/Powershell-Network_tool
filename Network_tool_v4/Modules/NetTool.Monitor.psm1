@@ -66,6 +66,13 @@ function New-NtMonitorState {
         FlushMin     = [DateTime]::MinValue
         HistoryLoaded = $false
         NextSpeed    = $null
+        # network checks (NetTool.Checks)
+        Checks       = [ordered]@{}
+        ChecksTime   = [DateTime]::MinValue
+        RouterUptime = -1
+        LastDhcp     = ''
+        MacHist      = @{}
+        DupIP        = @{}
     }
 }
 
@@ -794,6 +801,18 @@ function Update-NtInventory {
             if ($mac -match '^([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}$') {
                 $norm = $mac.ToUpper().Replace(':', '-')
                 if ($m.MacByIP.ContainsKey($ip) -and [string]$m.MacByIP[$ip] -ne $norm) {
+                    # flapping between MACs for one IP = two devices claiming the same address
+                    if (-not $m.MacHist.ContainsKey($ip)) { $m.MacHist[$ip] = New-Object System.Collections.ArrayList }
+                    $hist = $m.MacHist[$ip]
+                    [void]$hist.Add(@{ Mac = [string]$m.MacByIP[$ip]; T = $now })
+                    while ($hist.Count -gt 0 -and ($now - [DateTime]$hist[0].T).TotalMinutes -gt 60) { $hist.RemoveAt(0) }
+                    $wasBefore = @($hist | Where-Object { [string]$_.Mac -eq $norm }).Count -gt 0
+                    if ($wasBefore) {
+                        $macs = (@(@($hist | ForEach-Object { [string]$_.Mac }) + $norm) | Select-Object -Unique) -join ', '
+                        $first = -not $m.DupIP.ContainsKey($ip)
+                        $m.DupIP[$ip] = @{ Macs = $macs; T = $now }
+                        if ($first) { Add-NtAlert -State $State -Level 'bad' -Text ('Possible duplicate IP: {0} is answered by several devices ({1})' -f $ip, $macs) }
+                    }
                     if ($ip -eq [string]$State.GwIP) {
                         Add-NtAlert -State $State -Level 'bad' -Text ('Router MAC address changed from {0} to {1}: possible ARP spoofing (or a replaced router)' -f $m.MacByIP[$ip], $norm)
                     } else {
@@ -1298,6 +1317,49 @@ function Import-NtSpeedHistory {
 }
 
 
+
+# ============================================================================ network checks (results from NetTool.Checks)
+
+function Merge-NtChecksResult {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Items']) { return }
+    $m = $State.Mon
+    foreach ($c in @($Result.Items)) {
+        $key = [string]$c.Key
+        $prev = $null
+        if ($m.Checks.Contains($key)) { $prev = $m.Checks[$key] }
+        $isProblem = ([string]$c.Status -eq 'warn' -or [string]$c.Status -eq 'bad')
+        $wasProblem = ($null -ne $prev -and ([string]$prev.Status -eq 'warn' -or [string]$prev.Status -eq 'bad'))
+        if ($isProblem -and ($null -eq $prev -or [string]$prev.Status -ne [string]$c.Status)) {
+            Add-NtAlert -State $State -Level ([string]$c.Status) -Text ('{0}: {1} - {2}' -f $c.Name, $c.Value, $c.Detail)
+        } elseif ($wasProblem -and -not $isProblem -and [string]$c.Status -eq 'ok') {
+            Add-NtAlert -State $State -Level 'info' -Text ('{0}: back to normal' -f $c.Name)
+        }
+        $m.Checks[$key] = $c
+    }
+    # router WAN restarts: uptime went backwards
+    $raw = $Result.Router
+    if ($null -ne $raw -and [int]$raw.Uptime -ge 0) {
+        if ([int]$m.RouterUptime -ge 0 -and ([int]$raw.Uptime + 120) -lt [int]$m.RouterUptime) {
+            Add-NtAlert -State $State -Level 'warn' -Text ('Router WAN connection restarted about {0} ago (uptime reset)' -f (Format-NtDuration ([int]$raw.Uptime)))
+            $ev = [pscustomobject]@{ Scope = 'Router'; Start = (Get-Date).AddSeconds(-[int]$raw.Uptime); End = (Get-Date).AddSeconds(-[int]$raw.Uptime); Seconds = 0 }
+            [void]$m.Events.Insert(0, $ev)
+        }
+        $m.RouterUptime = [int]$raw.Uptime
+    }
+    # the adapter's DHCP server changed
+    $ds = (@($Result.DhcpServers) -join ', ')
+    if ($ds -ne '') {
+        if ([string]$m.LastDhcp -ne '' -and $ds -ne [string]$m.LastDhcp) {
+            Add-NtAlert -State $State -Level 'warn' -Text ('DHCP server changed from {0} to {1}' -f $m.LastDhcp, $ds)
+        }
+        $m.LastDhcp = $ds
+    }
+    $m.ChecksTime = Get-Date
+    $m.Ver = [int]$m.Ver + 1
+}
+
 # ============================================================================ settings (Data\settings.json)
 
 function Get-NtSettings {
@@ -1376,7 +1438,7 @@ function Initialize-NtMonitor {
     Import-NtSpeedHistory -State $State
 }
 
-Export-ModuleMember -Function Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

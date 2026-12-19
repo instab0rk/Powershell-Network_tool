@@ -13,9 +13,15 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Render.psm1') -DisableNameChecki
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
 
 $script:InfoCols = @(
-    @('IP', 110), @('Name', 170), @('Vendor', 130), @('Looks like', 150), @('MAC', 135),
-    @('Open ports', 190), @('UPnP / model', 190), @('Ping', 70), @('Loss', 50), @('OS hint', 150)
+    @('IP', 110), @('Label', 140), @('Name', 170), @('Vendor', 130), @('Looks like', 150), @('MAC', 135),
+    @('Open ports', 190), @('Risk', 170), @('UPnP / model', 190), @('Ping', 70), @('Loss', 50), @('OS hint', 150), @('First seen', 130)
 )
+
+# Values of a row in column order (keep in step with $script:InfoCols).
+function Get-NtInfoCells {
+    param($Row)
+    [string[]]@($Row.IP, $Row.Label, $Row.Name, $Row.Vendor, $Row.Type, $Row.Mac, $Row.Ports, $Row.Risk, $Row.Upnp, $Row.Ping, $Row.Loss, $Row.Os, $Row.FirstSeen)
+}
 
 function New-NtInfoTab {
     [CmdletBinding()]
@@ -86,6 +92,7 @@ function New-NtInfoTab {
         Copy      = $btnCopy
         Csv       = $btnCsv
         LastKey   = ''
+        Force     = 0
         LastTick  = [long]-5000
         Rows      = @()
     }
@@ -126,10 +133,18 @@ function Get-NtInfoRows {
             if ($type -eq '') { $type = [string]$d.Role }
             $portText = $intel.PortText
             if ($portText -eq '' -and -not $State.Intel.ContainsKey($ip)) { $portText = '(scanning...)' }
+            $risk = Get-NtExposure -Ports $intel.Ports -Role ([string]$d.Role)
+            $label = Get-NtDeviceLabel -State $State -Device $d
+            $first = ''
+            $invKey = Get-NtInventoryKey $d
+            if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory -and $State.Mon.Inventory.ContainsKey($invKey)) {
+                $first = ([DateTime]$State.Mon.Inventory[$invKey].FirstSeen).ToString('yyyy-MM-dd HH:mm')
+            }
 
             [void]$rows.Add([pscustomobject]@{
-                IP = $ip; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
-                Ports = $portText; Upnp = $up; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
+                IP = $ip; Label = $label; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
+                Ports = $portText; Risk = (@($risk) -join ', '); Upnp = $up; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
+                FirstSeen = $first; Device = $d
                 Sort = (ConvertTo-NtIPLong $ip)
             })
         }
@@ -173,6 +188,31 @@ function Get-NtInfoNetText {
     [void]$L.Add('')
     if ($p.Found) { [void]$L.Add(('Public {0}   {1}   {2}' -f $p.IP, $p.Org, $p.Location)) }
     else { [void]$L.Add('Public IP not known (yet)') }
+
+    # router port forwards (UPnP) and risky services
+    $pm = $State.IntelPortMaps
+    [void]$L.Add('')
+    if ($null -ne $pm -and [bool]$pm.Found) {
+        $maps = @($pm.Maps)
+        if ($maps.Count -eq 0) { [void]$L.Add(('Router UPnP ({0}): on, no port forwards open' -f $pm.Router)) }
+        else {
+            [void]$L.Add(('Router UPnP ({0}): {1} port forward(s) open to the internet:' -f $pm.Router, $maps.Count))
+            foreach ($mp in ($maps | Select-Object -First 12)) {
+                [void]$L.Add(('  {0}/{1} -> {2}:{3}  {4}' -f $mp.External, $mp.Protocol, $mp.Client, $mp.Internal, $mp.Description))
+            }
+        }
+    } else {
+        $why = 'not found'
+        if ($null -ne $pm -and [string]$pm.Error -ne '') { $why = [string]$pm.Error }
+        [void]$L.Add(('Router UPnP port forwards: unknown ({0}); UPnP may be off, which is safer' -f $why))
+    }
+    $riskyHosts = New-Object System.Collections.ArrayList
+    foreach ($ip in @($State.Intel.Keys)) {
+        $flags = Get-NtExposure -Ports @($State.Intel[$ip].Ports)
+        if (@($flags).Count -gt 0) { [void]$riskyHosts.Add(('{0} ({1})' -f $ip, (@($flags) -join ', '))) }
+    }
+    if ($riskyHosts.Count -gt 0) { [void]$L.Add(('Risky services on the LAN: ' + ($riskyHosts.ToArray() -join '; '))) }
+    else { [void]$L.Add('Risky services on the LAN: none found by the port probe') }
     $subs = @($State.Topology.Subnets)
     foreach ($s in $subs) {
         [void]$L.Add(('Subnet {0} on {1}   {2} devices' -f $s.Cidr, $s.Interface, (@($s.Hosts).Count + 1)))
@@ -186,7 +226,7 @@ function ConvertTo-NtInfoTsv {
     $out = New-Object System.Collections.ArrayList
     [void]$out.Add((@($script:InfoCols | ForEach-Object { $_[0] }) -join "`t"))
     foreach ($r in @($Rows)) {
-        [void]$out.Add((@($r.IP, $r.Name, $r.Vendor, $r.Type, $r.Mac, $r.Ports, $r.Upnp, $r.Ping, $r.Loss, $r.Os) -join "`t"))
+        [void]$out.Add(((Get-NtInfoCells $r) -join "`t"))
     }
     ($out.ToArray() -join "`r`n")
 }
@@ -203,7 +243,9 @@ function Update-NtInfoTab {
 
     $rows = @(Get-NtInfoRows -State $State)
     $info.Rows = $rows
-    $key = ('{0}|{1}|{2}' -f $State.IntelVer, $State.ScanNo, (@($rows | ForEach-Object { '{0}{1}{2}' -f $_.IP, $_.Name, $_.Ping }) -join ';'))
+    $monVer = 0
+    if ($null -ne $State.Mon -and $null -ne $State.Mon.Ver) { $monVer = [int]$State.Mon.Ver }
+    $key = ('{0}|{1}|{2}|{3}|{4}' -f $State.IntelVer, $State.ScanNo, $monVer, $info.Force, (@($rows | ForEach-Object { '{0}{1}{2}' -f $_.IP, $_.Name, $_.Ping }) -join ';'))
     if ($key -eq $info.LastKey) { return }
     $info.LastKey = $key
 
@@ -212,10 +254,10 @@ function Update-NtInfoTab {
     try {
         $list.Items.Clear()
         foreach ($r in $rows) {
-            $item = New-Object System.Windows.Forms.ListViewItem([string]$r.IP)
-            foreach ($v in @($r.Name, $r.Vendor, $r.Type, $r.Mac, $r.Ports, $r.Upnp, $r.Ping, $r.Loss, $r.Os)) {
-                [void]$item.SubItems.Add([string]$v)
-            }
+            $cells = Get-NtInfoCells $r
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$cells[0])
+            for ($ci = 1; $ci -lt $cells.Count; $ci++) { [void]$item.SubItems.Add([string]$cells[$ci]) }
+            $item.Tag = [string]$r.IP
             [void]$list.Items.Add($item)
         }
     } finally { $list.EndUpdate() }
@@ -235,7 +277,7 @@ function New-NtInfoBitmap {
     $cells = New-Object System.Collections.ArrayList
     [void]$cells.Add([string[]]@($script:InfoCols | ForEach-Object { ([string]$_[0]).ToUpper() }))
     foreach ($r in $rows) {
-        [void]$cells.Add([string[]]@($r.IP, $r.Name, $r.Vendor, $r.Type, $r.Mac, $r.Ports, $r.Upnp, $r.Ping, $r.Loss, $r.Os))
+        [void]$cells.Add((Get-NtInfoCells $r))
     }
     $nCols = $script:InfoCols.Count
     $widths = New-Object 'int[]' $nCols
@@ -299,4 +341,4 @@ function New-NtInfoBitmap {
     $bmp
 }
 
-Export-ModuleMember -Function New-NtInfoBitmap, New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab
+Export-ModuleMember -Function Get-NtInfoCells, New-NtInfoBitmap, New-NtInfoTab, Get-NtInfoRows, Get-NtInfoNetText, ConvertTo-NtInfoTsv, Update-NtInfoTab

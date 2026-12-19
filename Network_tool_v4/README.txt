@@ -88,3 +88,52 @@ Troubleshooting: the Log tab shows "Assistant ready" and "Assistant: first paint
 box itself shows the error text in red.
 Tabs are a strip of "[ Name ]" buttons that size to their text and follow renamed/added tabs
 (change a TabPage .Text and the button updates within a quarter second).
+
+
+Monitoring features (added)
+---------------------------
+New tabs: Health, Path and Wi-Fi. Everything below is saved in the Data folder next to Network_tool.ps1
+(created on first run): devices.json, services.json, speed-history.csv, outages.csv, alerts.log.
+
+Health tab
+ - Status boxes for router / internet / DNS plus a plain-language verdict ("is it me, my router or my ISP?").
+ - Outage timeline for the last 24 h (one column per minute: green ok, amber some loss, red no answer)
+   and a list of outages with start time and duration (also appended to Data\outages.csv).
+ - DNS health every 60 s: timed lookups against your DNS servers, the router, Cloudflare, Google and Quad9,
+   plus the Windows resolver.
+ - Service checks every 60 s from Data\services.json (ping, tcp or http). "Edit services" opens the file
+   in Notepad; changes are picked up on the next check. Example entries:
+     { "Name": "NAS", "Type": "ping", "Target": "192.168.1.20" }
+     { "Name": "Game server", "Type": "tcp", "Target": "example.com", "Port": 25565 }
+     { "Name": "Intranet", "Type": "http", "Url": "https://intranet.local/" }
+   "{GATEWAY}" as Target means your router.
+ - Alerts list (new device joined, device left / back, MAC address changed - flagged as possible ARP
+   spoofing when it is the router -, outages, services down/up, link speed changes, adapter errors,
+   weak Wi-Fi). Warnings also pop up as Windows notifications (tray icon); untick "Desktop notifications"
+   to stop them.
+ - Speed + loss history chart and table.
+
+Path tab
+ - MTR-style trace: finds every hop with TTL-limited pings, then pings each hop once a second and shows
+   loss, last/avg/best/worst, jitter and a 60-second graph per hop, with a verdict about where loss starts.
+
+Wi-Fi tab
+ - Current connection (SSID, BSSID, signal, channel, band, link rates) with one hour of history,
+   nearby networks (scanned every 60 s while the tab is open, or with "Scan networks"),
+   2.4 GHz channel crowding with a suggested channel, and per-adapter error/discard counters and link
+   changes since the tool started.
+
+LAN details additions
+ - Double-click a device to give it your own name; the label is used on the topology map too and is
+   kept in Data\devices.json together with when the device was first seen.
+ - Risk column flags Telnet, FTP, RDP, VNC, SMB, MQTT, RTSP and router admin over plain HTTP.
+ - Router UPnP port forwards are listed in the top block (read from the router over UPnP).
+
+Scheduled speed + loss test
+ - Runs automatically once every 24 hours, the first time 24 hours after the tool was launched.
+   Change the interval with -SpeedTestHours (e.g. -SpeedTestHours 12). "Start test" on the
+   Speed + loss test tab still runs it manually at any time. Every finished test (manual or scheduled)
+   is added to Data\speed-history.csv.
+
+Export
+ - "Export PNG" also works on the Health, Path and Wi-Fi tabs.

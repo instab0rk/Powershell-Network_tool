@@ -1,0 +1,122 @@
+[
+    {
+        "Key":  "82-6A-6E-C5-80-61",
+        "Mac":  "82-6A-6E-C5-80-61",
+        "IP":  "10.0.0.8",
+        "Name":  "macbookair.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:52:15",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "32-B5-E4-43-74-E9",
+        "Mac":  "32-B5-E4-43-74-E9",
+        "IP":  "10.0.0.5",
+        "Name":  "device-881.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "5E-90-A4-D3-81-B9",
+        "Mac":  "5E-90-A4-D3-81-B9",
+        "IP":  "10.0.0.3",
+        "Name":  "kristoffer-sin-z-fold7.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "88-70-15-11-E5-00",
+        "Mac":  "88-70-15-11-E5-00",
+        "IP":  "10.0.0.16",
+        "Name":  "kevinsiniphone.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "44-46-48-6C-6B-5B",
+        "Mac":  "44-46-48-6C-6B-5B",
+        "IP":  "10.0.0.130",
+        "Name":  "SILDENWIN",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "00-13-A1-25-E0-23",
+        "Mac":  "00-13-A1-25-E0-23",
+        "IP":  "10.0.0.4",
+        "Name":  "alarm25e023.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "92-86-C3-73-78-72",
+        "Mac":  "92-86-C3-73-78-72",
+        "IP":  "10.0.0.125",
+        "Name":  "device-852.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "1C-1A-DF-69-98-07",
+        "Mac":  "1C-1A-DF-69-98-07",
+        "IP":  "10.0.0.131",
+        "Name":  "kevinsiniphone.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "90-9F-22-73-69-20",
+        "Mac":  "90-9F-22-73-69-20",
+        "IP":  "10.0.0.138",
+        "Name":  "lan.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "3C-64-CF-49-5E-8B",
+        "Mac":  "3C-64-CF-49-5E-8B",
+        "IP":  "10.0.0.1",
+        "Name":  "re705x.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "CC-E9-FA-1F-11-44",
+        "Mac":  "CC-E9-FA-1F-11-44",
+        "IP":  "10.0.0.7",
+        "Name":  "kristoffer-sin-tab-a9.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    },
+    {
+        "Key":  "98-39-10-DA-60-5C",
+        "Mac":  "98-39-10-DA-60-5C",
+        "IP":  "10.0.0.73",
+        "Name":  "device-462.home",
+        "Label":  "",
+        "Vendor":  "",
+        "FirstSeen":  "2026-12-19T18:51:44",
+        "LastSeen":  "2026-12-19T18:53:46"
+    }
+]

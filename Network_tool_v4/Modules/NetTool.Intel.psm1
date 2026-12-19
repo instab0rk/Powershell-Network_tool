@@ -227,6 +227,7 @@ function Invoke-NtSsdp {
     foreach ($ipText in $hits.Keys) {
         $d = Get-NtUpnpDescription -Url $hits[$ipText].Location
         $d.Server = [string]$hits[$ipText].Server
+        $d.Location = [string]$hits[$ipText].Location
         $out[$ipText] = $d
     }
     $out
@@ -375,16 +376,116 @@ function Get-NtHostIntel {
 # ---------------------------------------------------------------------------- job
 
 # Runs in a worker. Targets: IPs to probe. LocalIPs: this PC's addresses (for SSDP).
+
+# ---------------------------------------------------------------------------- router UPnP port forwards
+
+# Reads the router's UPnP description, finds the WAN connection service and lists its port mappings.
+# Returns @{ Found = bool; Maps = @(...); Error = '' }.
+function Get-NtUpnpPortMaps {
+    [CmdletBinding()]
+    param([string]$Location, [int]$TimeoutMs = 3000)
+    $res = @{ Found = $false; Maps = @(); Error = '' }
+    try {
+        if ($Location -notmatch '^(http://[^/]+)') { $res.Error = 'no description URL'; return $res }
+        $base = $Matches[1]
+        $req = [System.Net.HttpWebRequest]::Create($Location)
+        $req.Timeout = $TimeoutMs
+        $resp = $req.GetResponse()
+        try {
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $xml = $sr.ReadToEnd()
+        } finally { $resp.Close() }
+
+        $svcType = ''
+        $ctrl = ''
+        foreach ($t in 'WANIPConnection', 'WANPPPConnection') {
+            $m = [regex]::Match($xml, ('<serviceType>\s*(urn:schemas-upnp-org:service:{0}:\d)\s*</serviceType>.*?<controlURL>\s*([^<]+?)\s*</controlURL>' -f $t), 'Singleline,IgnoreCase')
+            if ($m.Success) { $svcType = $m.Groups[1].Value; $ctrl = $m.Groups[2].Value; break }
+        }
+        if ($ctrl -eq '') { $res.Error = 'no WAN connection service'; return $res }
+        if ($ctrl -notmatch '^http') {
+            if (-not $ctrl.StartsWith('/')) { $ctrl = '/' + $ctrl }
+            $ctrl = $base + $ctrl
+        }
+        $res.Found = $true
+
+        $maps = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt 64; $i++) {
+            $body = '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>' +
+                ('<u:GetGenericPortMappingEntry xmlns:u="{0}"><NewPortMappingIndex>{1}</NewPortMappingIndex></u:GetGenericPortMappingEntry>' -f $svcType, $i) +
+                '</s:Body></s:Envelope>'
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            $q = [System.Net.HttpWebRequest]::Create($ctrl)
+            $q.Method = 'POST'
+            $q.Timeout = $TimeoutMs
+            $q.ContentType = 'text/xml; charset="utf-8"'
+            $q.Headers.Add('SOAPAction', ('"{0}#GetGenericPortMappingEntry"' -f $svcType))
+            $q.ContentLength = $bytes.Length
+            $text = ''
+            try {
+                $st = $q.GetRequestStream()
+                try { $st.Write($bytes, 0, $bytes.Length) } finally { $st.Close() }
+                $r = $q.GetResponse()
+                try { $text = (New-Object System.IO.StreamReader($r.GetResponseStream())).ReadToEnd() } finally { $r.Close() }
+            } catch {
+                break      # SOAP fault (index out of range) or error: end of the list
+            }
+            $get = {
+                param($tag)
+                $mm = [regex]::Match($text, ('<{0}>\s*([^<]*?)\s*</{0}>' -f $tag), 'IgnoreCase')
+                if ($mm.Success) { $mm.Groups[1].Value } else { '' }
+            }
+            [void]$maps.Add([pscustomobject]@{
+                External    = (& $get 'NewExternalPort')
+                Protocol    = (& $get 'NewProtocol')
+                Internal    = (& $get 'NewInternalPort')
+                Client      = (& $get 'NewInternalClient')
+                Enabled     = (& $get 'NewEnabled')
+                Description = (& $get 'NewPortMappingDescription')
+            })
+        }
+        $res.Maps = $maps.ToArray()
+    } catch {
+        $res.Error = $_.Exception.Message
+    }
+    $res
+}
+
+# Risky services from the open-port list. Returns short flags, e.g. 'Telnet', 'RDP'.
+function Get-NtExposure {
+    [CmdletBinding()]
+    param([int[]]$Ports = @(), [string]$Role = '')
+    $f = New-Object System.Collections.ArrayList
+    if ($Ports -contains 23) { [void]$f.Add('Telnet (plaintext)') }
+    if ($Ports -contains 21) { [void]$f.Add('FTP (plaintext)') }
+    if ($Ports -contains 3389) { [void]$f.Add('RDP') }
+    if ($Ports -contains 5900) { [void]$f.Add('VNC') }
+    if ($Ports -contains 445 -or $Ports -contains 139) { [void]$f.Add('SMB file sharing') }
+    if ($Ports -contains 1883) { [void]$f.Add('MQTT (often no auth)') }
+    if ($Role -eq 'Gateway' -and $Ports -contains 80 -and -not ($Ports -contains 443)) { [void]$f.Add('Router admin over HTTP only') }
+    if ($Ports -contains 554) { [void]$f.Add('RTSP camera stream') }
+    , ([string[]]$f.ToArray())
+}
+
 function Invoke-NtIntel {
     [CmdletBinding()]
-    param([string[]]$Targets = @(), [string[]]$LocalIPs = @(), [bool]$DoPorts = $true, [bool]$DoSsdp = $true)
+    param([string[]]$Targets = @(), [string[]]$LocalIPs = @(), [bool]$DoPorts = $true, [bool]$DoSsdp = $true, [string]$Gateway = '')
     $hosts = @{}
+    $portMaps = @{ Found = $false; Maps = @(); Error = 'router UPnP not found'; Router = '' }
     foreach ($t in $Targets) { $hosts[$t] = @{ Ports = [int[]]@(); Upnp = $null } }
 
     if ($DoSsdp) {
         $ss = Invoke-NtSsdp -LocalIPs $LocalIPs
         foreach ($ip in $ss.Keys) {
             if ($hosts.ContainsKey($ip)) { $hosts[$ip].Upnp = $ss[$ip] }
+        }
+        # router port forwards (UPnP IGD)
+        foreach ($ip in $ss.Keys) {
+            $u = $ss[$ip]
+            if ([string]$u.Type -match 'InternetGatewayDevice' -or ($Gateway -ne '' -and $ip -eq $Gateway)) {
+                $pm = Get-NtUpnpPortMaps -Location ([string]$u.Location)
+                if ($pm.Found) { $pm.Router = $ip; $portMaps = $pm; break }
+            }
         }
     }
     if ($DoPorts -and $Targets.Count -gt 0) {
@@ -396,6 +497,7 @@ function Invoke-NtIntel {
     }
     [pscustomobject]@{
         Hosts = $hosts
+        PortMaps = $portMaps
         Nets  = @(Get-NtNetInfo)
         Wifi  = (Get-NtWifiInfo)
         Time  = (Get-Date)
@@ -418,6 +520,7 @@ function Start-NtIntelJob {
         LocalIPs = [string[]]@($locals | Select-Object -Unique)
         DoPorts  = $DoPorts
         DoSsdp   = $DoSsdp
+        Gateway  = [string]$State.GwIP
     }
 }
 
@@ -428,6 +531,7 @@ function Merge-NtIntelResult {
     foreach ($ip in @($Result.Hosts.Keys)) { $State.Intel[[string]$ip] = $Result.Hosts[$ip] }
     $State.IntelNets = @($Result.Nets)
     $State.IntelWifi = $Result.Wifi
+    if ($null -ne $Result.PSObject.Properties['PortMaps'] -and $null -ne $Result.PortMaps) { $State.IntelPortMaps = $Result.PortMaps }
     $State.IntelTime = Get-Date
     $State.IntelVer = [int]$State.IntelVer + 1
     $withPorts = 0
@@ -436,4 +540,4 @@ function Merge-NtIntelResult {
 }
 
 Export-ModuleMember -Function Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
-    Get-NtDeviceGuess, Get-NtHostIntel, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult
+    Get-NtDeviceGuess, Get-NtHostIntel, Get-NtUpnpPortMaps, Get-NtExposure, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult

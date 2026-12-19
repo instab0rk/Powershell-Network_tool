@@ -159,6 +159,8 @@ function New-NtState {
         Intel        = @{}
         IntelNets    = @()
         IntelWifi    = @{}
+        IntelPortMaps = @{ Found = $false; Maps = @(); Error = 'not scanned yet'; Router = '' }
+        Mon          = @{}
         IntelVer     = 0
         IntelTime    = [DateTime]::MinValue
 
@@ -171,5 +173,27 @@ function New-NtState {
     }
 }
 
-Export-ModuleMember -Function New-NtDevice, New-NtPublicInfo, New-NtSubnet, New-NtTopology,
+
+# ---------------------------------------------------------------------------- device inventory keys / labels
+
+# Stable key for a device: its MAC when known, else its IP.
+function Get-NtInventoryKey {
+    [CmdletBinding()]
+    param($Device)
+    $mac = ([string](Get-NtProp $Device 'Mac' '')).ToUpper()
+    if ($mac -match '^([0-9A-F]{2}[-:]){5}[0-9A-F]{2}$' -and $mac -notmatch '^(00[-:]){5}00$') { return $mac.Replace(':', '-') }
+    'IP:' + [string](Get-NtProp $Device 'IP' '')
+}
+
+# The user's own name for a device ('' when none).
+function Get-NtDeviceLabel {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device)
+    if ($null -eq $Device -or $null -eq $State.Mon -or $null -eq $State.Mon.Inventory) { return '' }
+    $key = Get-NtInventoryKey $Device
+    if ($State.Mon.Inventory.ContainsKey($key)) { return [string]$State.Mon.Inventory[$key].Label }
+    ''
+}
+
+Export-ModuleMember -Function Get-NtInventoryKey, Get-NtDeviceLabel, New-NtDevice, New-NtPublicInfo, New-NtSubnet, New-NtTopology,
     New-NtNameEntry, Get-NtNameEntry, New-NtState

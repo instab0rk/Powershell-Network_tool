@@ -48,6 +48,9 @@ function New-NtHostNode {
         }
     }
 
+    $userLabel = Get-NtDeviceLabel -State $State -Device $Device
+    if ($userLabel -ne '') { $title = $userLabel; $dim = $false }
+
     $colorName = 'Ok'
     switch ([string]$Device.Role) {
         'Gateway' { $colorName = 'Gw' }
@@ -117,6 +120,8 @@ function Get-NtNodeDetail {
 
     $lines = New-Object System.Collections.ArrayList
     [void]$lines.Add(('Role:       {0}' -f $d.Role))
+    $userLabel = Get-NtDeviceLabel -State $State -Device $d
+    if ($userLabel -ne '') { [void]$lines.Add(('Label:      {0}' -f $userLabel)) }
     [void]$lines.Add(('Name:       {0}' -f $name))
     [void]$lines.Add(('IP:         {0}' -f $d.IP))
     [void]$lines.Add(('MAC:        {0}{1}' -f $d.Mac, $macNote))
@@ -127,12 +132,19 @@ function Get-NtNodeDetail {
     [void]$lines.Add(('Resolved:   {0}' -f $via))
     [void]$lines.Add(('ARP state:  {0}' -f $d.ArpState))
     [void]$lines.Add(('OS hint:    {0}' -f (Get-NtOsHint $ttl)))
-    [void]$lines.Add(('First seen: {0}' -f $d.FirstSeen))
+    $invKey = Get-NtInventoryKey $d
+    if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory -and $State.Mon.Inventory.ContainsKey($invKey)) {
+        [void]$lines.Add(('First seen: {0} (ever)' -f ([DateTime]$State.Mon.Inventory[$invKey].FirstSeen).ToString('yyyy-MM-dd HH:mm')))
+    } else {
+        [void]$lines.Add(('First seen: {0}' -f $d.FirstSeen))
+    }
 
     # services found by the port probe and UPnP
     [void]$lines.Add('')
     if ($State.Intel.ContainsKey([string]$d.IP)) {
         if ($intel.PortText -ne '') { [void]$lines.Add(('Open ports: {0}' -f $intel.PortText)) }
+        $flags = Get-NtExposure -Ports $intel.Ports -Role ([string]$d.Role)
+        if (@($flags).Count -gt 0) { [void]$lines.Add(('Risk:       {0}' -f (@($flags) -join ', '))) }
         else { [void]$lines.Add('Open ports: none found') }
     } else {
         [void]$lines.Add('Open ports: scanning...')

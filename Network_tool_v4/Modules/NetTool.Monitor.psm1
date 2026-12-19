@@ -1,0 +1,1090 @@
+# NetTool.Monitor
+# Ongoing health monitoring:
+#   - outage timeline for gateway / internet / DNS (minute buckets, 24 h) and outage events
+#   - DNS health (raw UDP queries to several resolvers, timed)
+#   - service checks from Data\services.json (ping / tcp / http)
+#   - Wi-Fi quality history, nearby networks, adapter error counters
+#   - path tracing (MTR style: hop discovery with TTL, then per-hop latency/loss)
+#   - device inventory (Data\devices.json) with labels and alerts (new device, MAC change, left)
+#   - speed test history (Data\speed-history.csv)
+# Worker functions (Invoke-NtHealthCheck, Invoke-NtWifiSample) run in background runspaces;
+# everything else runs on the GUI thread and never blocks for long. ASCII only.
+
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Models.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Live.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
+
+$script:MonModules = @(
+    (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Models.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Live.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Intel.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1')
+)
+
+# ============================================================================ state
+
+function New-NtMonitorState {
+    [CmdletBinding()]
+    param([string]$DataDir = '')
+    @{
+        DataDir      = $DataDir
+        Ver          = 0
+        # outage timeline
+        Buckets      = @{ Gateway = (New-Object System.Collections.ArrayList); Internet = (New-Object System.Collections.ArrayList); Dns = (New-Object System.Collections.ArrayList) }
+        LastCounts   = @{}
+        LastOutTick  = [DateTime]::MinValue
+        Events       = (New-Object System.Collections.ArrayList)
+        Open         = @{}
+        # DNS + services
+        Dns          = @()
+        DnsTime      = [DateTime]::MinValue
+        Services     = @()
+        SvcResults   = @{}
+        SvcHist      = @{}
+        SvcTime      = [DateTime]::MinValue
+        SvcFileTime  = [DateTime]::MinValue
+        # alerts + inventory
+        Alerts       = (New-Object System.Collections.ArrayList)
+        Notify       = $null
+        NotifyOn     = $true
+        Inventory    = @{}
+        InvBaseline  = $false
+        MacByIP      = @{}
+        # Wi-Fi + adapters
+        Wifi         = @{ Info = @{}; Signal = (New-Object System.Collections.ArrayList); Rx = (New-Object System.Collections.ArrayList); Tx = (New-Object System.Collections.ArrayList); Networks = @(); NetTime = [DateTime]::MinValue; Present = $false }
+        Nics         = @{}
+        NicTick      = [DateTime]::MinValue
+        # path tracing
+        Path         = (New-NtPathState)
+        # speed history
+        SpeedHist    = @()
+    }
+}
+
+function Get-NtDataFile {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Name)
+    $dir = [string]$State.Mon.DataDir
+    if ($dir -eq '') { return '' }
+    try { if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) } } catch { }
+    Join-Path $dir $Name
+}
+
+# ============================================================================ alerts
+
+function Add-NtAlert {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [ValidateSet('info', 'warn', 'bad')][string]$Level = 'info', [string]$Text = '')
+    $m = $State.Mon
+    [void]$m.Alerts.Insert(0, [pscustomobject]@{ Time = (Get-Date); Level = $Level; Text = $Text })
+    while ($m.Alerts.Count -gt 200) { $m.Alerts.RemoveAt($m.Alerts.Count - 1) }
+    $m.Ver = [int]$m.Ver + 1
+    $logLevel = 'Info'
+    if ($Level -eq 'warn') { $logLevel = 'Warn' }
+    if ($Level -eq 'bad') { $logLevel = 'Error' }
+    Write-NtLog -Level $logLevel -Message ('ALERT: ' + $Text)
+    try {
+        $alertPath = Get-NtDataFile -State $State -Name 'alerts.log'
+        if ($alertPath) {
+            [System.IO.File]::AppendAllText($alertPath, ('{0} [{1}] {2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Level.ToUpper(), $Text, [Environment]::NewLine))
+        }
+    } catch { }
+    if ($m.NotifyOn -and $null -ne $m.Notify -and $Level -ne 'info') {
+        try {
+            $icon = [System.Windows.Forms.ToolTipIcon]::Warning
+            if ($Level -eq 'bad') { $icon = [System.Windows.Forms.ToolTipIcon]::Error }
+            $m.Notify.ShowBalloonTip(6000, 'Network tool', $Text, $icon)
+        } catch { }
+    }
+}
+
+# ============================================================================ outage timeline
+
+function Add-NtBucket {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Scope, [int]$Ok, [int]$Lost)
+    $list = $State.Mon.Buckets[$Scope]
+    $now = Get-Date
+    $minute = New-Object DateTime($now.Year, $now.Month, $now.Day, $now.Hour, $now.Minute, 0)
+    $last = $null
+    if ($list.Count -gt 0) { $last = $list[$list.Count - 1] }
+    if ($null -eq $last -or $last.T -ne $minute) {
+        $last = @{ T = $minute; Ok = 0; Lost = 0 }
+        [void]$list.Add($last)
+        while ($list.Count -gt 1440) { $list.RemoveAt(0) }
+    }
+    $last.Ok = [int]$last.Ok + $Ok
+    $last.Lost = [int]$last.Lost + $Lost
+}
+
+function Set-NtOutageState {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Scope, [bool]$Down)
+    $m = $State.Mon
+    $open = $null
+    if ($m.Open.ContainsKey($Scope)) { $open = $m.Open[$Scope] }
+    $now = Get-Date
+    if ($Down -and $null -eq $open) {
+        $ev = [pscustomobject]@{ Scope = $Scope; Start = $now; End = $null; Seconds = 0 }
+        [void]$m.Events.Insert(0, $ev)
+        while ($m.Events.Count -gt 100) { $m.Events.RemoveAt($m.Events.Count - 1) }
+        $m.Open[$Scope] = $ev
+        $what = @{ Gateway = 'Router (gateway) stopped answering'; Internet = 'Internet unreachable'; Dns = 'DNS lookups failing' }[$Scope]
+        Add-NtAlert -State $State -Level 'bad' -Text $what
+    } elseif (-not $Down -and $null -ne $open) {
+        $open.End = $now
+        $open.Seconds = [int]($now - $open.Start).TotalSeconds
+        $m.Open.Remove($Scope)
+        Add-NtAlert -State $State -Level 'warn' -Text ('{0} back after {1}' -f $Scope, (Format-NtDuration $open.Seconds))
+        try {
+            $f = Get-NtDataFile -State $State -Name 'outages.csv'
+            if ($f) {
+                if (-not (Test-Path -LiteralPath $f)) { [System.IO.File]::WriteAllText($f, ('Scope,Start,End,Seconds' + [Environment]::NewLine)) }
+                [System.IO.File]::AppendAllText($f, ('{0},{1},{2},{3}{4}' -f $Scope, $open.Start.ToString('yyyy-MM-dd HH:mm:ss'), $now.ToString('yyyy-MM-dd HH:mm:ss'), $open.Seconds, [Environment]::NewLine))
+            }
+        } catch { }
+    }
+    $m.Ver = [int]$m.Ver + 1
+}
+
+function Format-NtDuration {
+    [CmdletBinding()]
+    param([int]$Seconds)
+    if ($Seconds -lt 60) { return ('{0} s' -f $Seconds) }
+    if ($Seconds -lt 3600) { return ('{0} min {1} s' -f [int][Math]::Floor($Seconds / 60), ($Seconds % 60)) }
+    ('{0} h {1} min' -f [int][Math]::Floor($Seconds / 3600), [int][Math]::Floor(($Seconds % 3600) / 60))
+}
+
+# Every 5 s: turn the live ping counters for gateway and probe host into timeline buckets and
+# open/close outage events (3 lost pings in a row = down).
+function Update-NtOutages {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    if (($now - $m.LastOutTick).TotalSeconds -lt 5) { return }
+    $m.LastOutTick = $now
+    foreach ($scope in 'Gateway', 'Internet') {
+        $ip = [string]$State.ProbeHost
+        if ($scope -eq 'Gateway') { $ip = [string]$State.GwIP }
+        if ($ip -eq '' -or -not $State.Stats.ContainsKey($ip)) { continue }
+        $rec = $State.Stats[$ip]
+        $ok = [int]$rec.Ok
+        $lost = [int]$rec.Lost
+        $prev = $null
+        if ($m.LastCounts.ContainsKey($scope)) { $prev = $m.LastCounts[$scope] }
+        $m.LastCounts[$scope] = @{ Ok = $ok; Lost = $lost; Ip = $ip }
+        if ($null -eq $prev -or [string]$prev.Ip -ne $ip) { continue }
+        $dOk = $ok - [int]$prev.Ok
+        $dLost = $lost - [int]$prev.Lost
+        if (($dOk + $dLost) -gt 0) {
+            Add-NtBucket -State $State -Scope $scope -Ok $dOk -Lost $dLost
+            Set-NtOutageState -State $State -Scope $scope -Down ([int]$rec.Consec -ge 3)
+        }
+    }
+}
+
+# Status of a scope right now: 'up' | 'down' | 'degraded' | 'unknown'.
+function Get-NtScopeStatus {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Scope)
+    $m = $State.Mon
+    if ($m.Open.ContainsKey($Scope)) { return 'down' }
+    $list = $m.Buckets[$Scope]
+    if ($list.Count -eq 0) { return 'unknown' }
+    $b = $list[$list.Count - 1]
+    if (((Get-Date) - $b.T).TotalMinutes -gt 3) { return 'unknown' }
+    if ([int]$b.Lost -gt 0) { return 'degraded' }
+    'up'
+}
+
+# "Is it me, my router or my ISP?"
+function Get-NtVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $gw = Get-NtScopeStatus -State $State -Scope 'Gateway'
+    $net = Get-NtScopeStatus -State $State -Scope 'Internet'
+    $dns = Get-NtScopeStatus -State $State -Scope 'Dns'
+    if ($gw -eq 'down') { return 'Your router does not answer: the problem is between this PC and the router (Wi-Fi, cable, or the router itself).' }
+    if ($net -eq 'down') { return 'The router answers but the internet does not: likely the modem/ISP line or an ISP outage.' }
+    if ($dns -eq 'down') { return 'Internet works by IP but DNS lookups fail: switch DNS servers or restart the router.' }
+    if ($gw -eq 'degraded') { return 'Packet loss to your own router: check Wi-Fi signal or cabling first.' }
+    if ($net -eq 'degraded') { return 'Some packet loss on the internet side; the local network is clean. Watch the Path tab.' }
+    if ($dns -eq 'degraded') { return 'Some DNS lookups fail or are slow; see the DNS table.' }
+    if ($gw -eq 'unknown' -and $net -eq 'unknown') { return 'Collecting data...' }
+    'All good: router, internet and DNS are answering.'
+}
+
+# ============================================================================ DNS health (worker side)
+
+function Invoke-NtDnsQuery {
+    [CmdletBinding()]
+    param([string]$Server, [string]$Name, [int]$TimeoutMs = 1500)
+    $udp = $null
+    try {
+        $id = Get-Random -Minimum 1 -Maximum 65535
+        $b = New-Object 'System.Collections.Generic.List[byte]'
+        foreach ($v in @(($id -shr 8), ($id -band 255), 1, 0, 0, 1, 0, 0, 0, 0, 0, 0)) { $b.Add([byte]$v) }
+        foreach ($label in $Name.Split('.')) {
+            if ($label -eq '') { continue }
+            $b.Add([byte]$label.Length)
+            $b.AddRange([byte[]][System.Text.Encoding]::ASCII.GetBytes($label))
+        }
+        foreach ($v in 0, 0, 1, 0, 1) { $b.Add([byte]$v) }
+        $q = $b.ToArray()
+        $udp = New-Object System.Net.Sockets.UdpClient
+        $udp.Client.ReceiveTimeout = $TimeoutMs
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $udp.Connect($Server, 53)
+        [void]$udp.Send($q, $q.Length)
+        $ep = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
+        $resp = $udp.Receive([ref]$ep)
+        $sw.Stop()
+        $rcode = [int]$resp[3] -band 15
+        $an = [int]$resp[6] * 256 + [int]$resp[7]
+        $err = ''
+        if ($rcode -ne 0) { $err = 'rcode ' + $rcode }
+        elseif ($an -eq 0) { $err = 'no answer' }
+        @{ Ok = ($err -eq ''); Ms = [int]$sw.ElapsedMilliseconds; Error = $err }
+    } catch {
+        @{ Ok = $false; Ms = $TimeoutMs; Error = 'timeout' }
+    } finally {
+        if ($null -ne $udp) { try { $udp.Close() } catch { } }
+    }
+}
+
+function Invoke-NtDnsCheck {
+    [CmdletBinding()]
+    param([string[]]$Servers = @(), [string[]]$Labels = @(), [string[]]$Names = @('www.google.com', 'www.cloudflare.com', 'www.wikipedia.org'))
+    $out = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $Servers.Count; $i++) {
+        $srv = $Servers[$i]
+        $label = $srv
+        if ($i -lt $Labels.Count) { $label = $Labels[$i] }
+        $oks = 0; $fails = 0; $sum = 0; $lastErr = ''
+        foreach ($n in $Names) {
+            $r = Invoke-NtDnsQuery -Server $srv -Name $n
+            if ($r.Ok) { $oks++; $sum += [int]$r.Ms } else { $fails++; $lastErr = [string]$r.Error }
+        }
+        $avg = -1
+        if ($oks -gt 0) { $avg = [int][Math]::Round($sum / $oks) }
+        [void]$out.Add([pscustomobject]@{ Server = $srv; Label = $label; Ok = $oks; Fail = $fails; AvgMs = $avg; Error = $lastErr })
+    }
+    # Windows resolver (includes the local cache)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $okSys = 0; $errSys = ''
+    foreach ($n in $Names) {
+        try { [void][System.Net.Dns]::GetHostAddresses($n); $okSys++ } catch { $errSys = $_.Exception.Message }
+    }
+    $sw.Stop()
+    $avgSys = -1
+    if ($okSys -gt 0) { $avgSys = [int][Math]::Round($sw.ElapsedMilliseconds / $Names.Count) }
+    [void]$out.Add([pscustomobject]@{ Server = 'system'; Label = 'Windows resolver (cached)'; Ok = $okSys; Fail = ($Names.Count - $okSys); AvgMs = $avgSys; Error = $errSys })
+    $out.ToArray()
+}
+
+# ============================================================================ service checks (worker side)
+
+function Invoke-NtServiceCheck {
+    [CmdletBinding()]
+    param($Service)
+    $type = ([string](Get-NtProp $Service 'Type' 'ping')).ToLower()
+    $target = [string](Get-NtProp $Service 'Target' '')
+    $port = ConvertTo-NtInt (Get-NtProp $Service 'Port' 0) 0
+    $url = [string](Get-NtProp $Service 'Url' '')
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $ok = $false; $detail = ''
+    try {
+        switch ($type) {
+            'tcp' {
+                $c = New-Object System.Net.Sockets.TcpClient
+                try {
+                    $ar = $c.BeginConnect($target, $port, $null, $null)
+                    if ($ar.AsyncWaitHandle.WaitOne(3000)) { $c.EndConnect($ar); $ok = $c.Connected; $detail = ('tcp {0} open' -f $port) }
+                    else { $detail = ('tcp {0} timeout' -f $port) }
+                } finally { $c.Close() }
+            }
+            'http' {
+                $req = [System.Net.HttpWebRequest]::Create($url)
+                $req.Timeout = 6000
+                $req.AllowAutoRedirect = $true
+                $req.UserAgent = 'Mozilla/5.0 NetworkTool'
+                $resp = $null
+                try {
+                    $resp = $req.GetResponse()
+                    $code = [int]$resp.StatusCode
+                    $ok = ($code -lt 400)
+                    $detail = ('HTTP {0}' -f $code)
+                } catch [System.Net.WebException] {
+                    if ($null -ne $_.Exception.Response) {
+                        $code = [int]$_.Exception.Response.StatusCode
+                        $detail = ('HTTP {0}' -f $code)
+                        $ok = ($code -lt 400)
+                    } else { $detail = [string]$_.Exception.Status }
+                } finally { if ($null -ne $resp) { $resp.Close() } }
+            }
+            default {
+                $p = New-Object System.Net.NetworkInformation.Ping
+                try {
+                    $r = $p.Send($target, 2000)
+                    $ok = ([string]$r.Status -eq 'Success')
+                    $detail = [string]$r.Status
+                } finally { $p.Dispose() }
+            }
+        }
+    } catch {
+        $ok = $false
+        $detail = $_.Exception.Message
+    }
+    $sw.Stop()
+    [pscustomobject]@{ Name = [string](Get-NtProp $Service 'Name' $target); Ok = $ok; Ms = [int]$sw.ElapsedMilliseconds; Detail = $detail }
+}
+
+# Worker entry: DNS + services in one go.
+function Invoke-NtHealthCheck {
+    [CmdletBinding()]
+    param([string[]]$DnsServers = @(), [string[]]$DnsLabels = @(), [object[]]$Services = @())
+    $dns = @(Invoke-NtDnsCheck -Servers $DnsServers -Labels $DnsLabels)
+    $svc = New-Object System.Collections.ArrayList
+    foreach ($s in $Services) { [void]$svc.Add((Invoke-NtServiceCheck -Service $s)) }
+    [pscustomobject]@{ Dns = $dns; Services = $svc.ToArray(); Time = (Get-Date) }
+}
+
+# ---- GUI side: service list file, job start, merge
+
+function Get-NtDefaultServices {
+    @(
+        @{ Name = 'Router'; Type = 'ping'; Target = '{GATEWAY}' },
+        @{ Name = 'Cloudflare DNS'; Type = 'tcp'; Target = '1.1.1.1'; Port = 53 },
+        @{ Name = 'Google'; Type = 'http'; Url = 'https://www.google.com/generate_204' },
+        @{ Name = 'Microsoft'; Type = 'http'; Url = 'https://www.microsoft.com/' },
+        @{ Name = 'GitHub'; Type = 'http'; Url = 'https://github.com/' }
+    )
+}
+
+function Import-NtServices {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $f = Get-NtDataFile -State $State -Name 'services.json'
+    $list = @()
+    try {
+        if ($f -and -not (Test-Path -LiteralPath $f)) {
+            $json = (Get-NtDefaultServices | ForEach-Object { [pscustomobject]$_ }) | ConvertTo-Json -Depth 3
+            [System.IO.File]::WriteAllText($f, $json)
+        }
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $m.SvcFileTime = (Get-Item -LiteralPath $f).LastWriteTime
+            $parsed = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+            $list = @($parsed | ForEach-Object { $_ })
+        }
+    } catch {
+        Write-NtLog -Level Error -Message ('services.json: {0}' -f $_.Exception.Message)
+    }
+    if ($list.Count -eq 0) { $list = @(Get-NtDefaultServices | ForEach-Object { [pscustomobject]$_ }) }
+    $m.Services = $list
+    $m.Ver = [int]$m.Ver + 1
+}
+
+function Start-NtHealthJob {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace)
+    $m = $State.Mon
+    # reload services.json when it was edited
+    try {
+        $f = Get-NtDataFile -State $State -Name 'services.json'
+        if ($f -and (Test-Path -LiteralPath $f) -and (Get-Item -LiteralPath $f).LastWriteTime -ne $m.SvcFileTime) { Import-NtServices -State $State }
+    } catch { }
+
+    $servers = New-Object System.Collections.ArrayList
+    $labels = New-Object System.Collections.ArrayList
+    $add = {
+        param($ip, $label)
+        if ($ip -and -not $servers.Contains($ip)) { [void]$servers.Add([string]$ip); [void]$labels.Add([string]$label) }
+    }
+    foreach ($n in @($State.IntelNets)) { foreach ($d in @($n.Dns)) { & $add $d ('Your DNS ' + $d) } }
+    foreach ($d in @($State.DnsServers)) { & $add $d ('Your DNS ' + $d) }
+    if ($State.GwIP) { & $add ([string]$State.GwIP) 'Router' }
+    & $add '1.1.1.1' 'Cloudflare'
+    & $add '8.8.8.8' 'Google'
+    & $add '9.9.9.9' 'Quad9'
+
+    $svc = New-Object System.Collections.ArrayList
+    foreach ($s in @($m.Services)) {
+        $h = @{}
+        foreach ($p in $s.PSObject.Properties) { $h[$p.Name] = $p.Value }
+        if ([string]$h['Target'] -eq '{GATEWAY}') { $h['Target'] = [string]$State.GwIP }
+        if ([string]$h['Target'] -eq '' -and [string]$h['Type'] -ne 'http') { continue }
+        [void]$svc.Add($h)
+    }
+    Start-NtWorker -Runspace $Runspace -Modules $script:MonModules -Command 'Invoke-NtHealthCheck' -Arguments @{
+        DnsServers = [string[]]$servers.ToArray()
+        DnsLabels  = [string[]]$labels.ToArray()
+        Services   = $svc.ToArray()
+    }
+}
+
+function Merge-NtHealthResult {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Dns']) { return }
+    $m = $State.Mon
+    $m.Dns = @($Result.Dns)
+    $m.DnsTime = Get-Date
+    # DNS timeline: the system resolver plus "your DNS" servers decide up/down
+    $ok = 0; $lost = 0
+    foreach ($d in $m.Dns) {
+        if ([string]$d.Label -like 'Your DNS*' -or [string]$d.Server -eq 'system') {
+            $ok += [int]$d.Ok
+            $lost += [int]$d.Fail
+        }
+    }
+    if (($ok + $lost) -gt 0) {
+        Add-NtBucket -State $State -Scope 'Dns' -Ok $ok -Lost $lost
+        Set-NtOutageState -State $State -Scope 'Dns' -Down ($ok -eq 0)
+    }
+    foreach ($s in @($Result.Services)) {
+        $name = [string]$s.Name
+        $prev = $null
+        if ($m.SvcResults.ContainsKey($name)) { $prev = $m.SvcResults[$name] }
+        $m.SvcResults[$name] = $s
+        if (-not $m.SvcHist.ContainsKey($name)) { $m.SvcHist[$name] = New-Object System.Collections.ArrayList }
+        [void]$m.SvcHist[$name].Add([bool]$s.Ok)
+        while ($m.SvcHist[$name].Count -gt 1440) { $m.SvcHist[$name].RemoveAt(0) }
+        if ($null -ne $prev -and [bool]$prev.Ok -ne [bool]$s.Ok) {
+            if ($s.Ok) { Add-NtAlert -State $State -Level 'warn' -Text ('Service {0} is back up' -f $name) }
+            else { Add-NtAlert -State $State -Level 'bad' -Text ('Service {0} is down ({1})' -f $name, $s.Detail) }
+        }
+    }
+    $m.SvcTime = Get-Date
+    $m.Ver = [int]$m.Ver + 1
+}
+
+# ============================================================================ device inventory + alerts
+
+function Import-NtInventory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $f = Get-NtDataFile -State $State -Name 'devices.json'
+    if (-not $f -or -not (Test-Path -LiteralPath $f)) { return }
+    try {
+        $parsed = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
+        $items = @($parsed | ForEach-Object { $_ })
+        foreach ($it in $items) {
+            $key = [string]$it.Key
+            if ($key -eq '') { continue }
+            $first = Get-Date; $last = Get-Date
+            try { $first = [DateTime]::Parse([string]$it.FirstSeen, [Globalization.CultureInfo]::InvariantCulture) } catch { }
+            try { $last = [DateTime]::Parse([string]$it.LastSeen, [Globalization.CultureInfo]::InvariantCulture) } catch { }
+            $m.Inventory[$key] = @{
+                Key = $key; Mac = [string]$it.Mac; IP = [string]$it.IP; Name = [string]$it.Name; Label = [string]$it.Label
+                Vendor = [string]$it.Vendor; FirstSeen = $first; LastSeen = $last; Present = $null
+            }
+        }
+        $m.InvBaseline = ($m.Inventory.Count -gt 0)
+        Write-NtLog -Message ('Loaded {0} known devices from devices.json' -f $m.Inventory.Count)
+    } catch {
+        Write-NtLog -Level Error -Message ('devices.json: {0}' -f $_.Exception.Message)
+    }
+}
+
+function Save-NtInventory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $f = Get-NtDataFile -State $State -Name 'devices.json'
+    if (-not $f) { return }
+    try {
+        $rows = foreach ($e in $State.Mon.Inventory.Values) {
+            [pscustomobject]@{
+                Key = $e.Key; Mac = $e.Mac; IP = $e.IP; Name = $e.Name; Label = $e.Label; Vendor = $e.Vendor
+                FirstSeen = ([DateTime]$e.FirstSeen).ToString('s'); LastSeen = ([DateTime]$e.LastSeen).ToString('s')
+            }
+        }
+        $json = @($rows) | ConvertTo-Json -Depth 3
+        [System.IO.File]::WriteAllText($f, [string]$json)
+    } catch {
+        Write-NtLog -Level Error -Message ('Could not save devices.json: {0}' -f $_.Exception.Message)
+    }
+}
+
+function Get-NtDeviceDisplayName {
+    param($Entry)
+    $n = [string]$Entry.Label
+    if ($n -eq '') { $n = [string]$Entry.Name }
+    if ($n -eq '') { $n = [string]$Entry.Vendor }
+    if ($n -eq '') { $n = 'unknown device' }
+    $n
+}
+
+# Call after every merged discovery scan.
+function Update-NtInventory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    $seen = @{}
+    foreach ($s in @($State.Topology.Subnets)) {
+        $all = @($s.Hosts) + $s.Hub
+        if ($s.HasGateway) { $all += $s.Self }
+        foreach ($d in $all) {
+            $ip = [string]$d.IP
+            if ($ip -eq '') { continue }
+            $key = Get-NtInventoryKey $d
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            $entry = Get-NtNameEntry -Cache $State.Cache -Device $d
+            $name = [string](Get-NtProp $entry 'Name' '')
+            $vendor = ''
+            try { $vendor = [string](Get-NtHostIntel -State $State -Device $d).Vendor } catch { }
+            $mac = [string]$d.Mac
+
+            if (-not $m.Inventory.ContainsKey($key)) {
+                $e = @{ Key = $key; Mac = $mac; IP = $ip; Name = $name; Label = ''; Vendor = $vendor; FirstSeen = $now; LastSeen = $now; Present = $true }
+                $m.Inventory[$key] = $e
+                if ($m.InvBaseline -and [string]$d.Role -ne 'This PC') {
+                    Add-NtAlert -State $State -Level 'warn' -Text ('New device joined: {0} at {1} (MAC {2})' -f (Get-NtDeviceDisplayName $e), $ip, $mac)
+                }
+            } else {
+                $e = $m.Inventory[$key]
+                if ([string]$e.IP -ne $ip -and [string]$e.IP -ne '' -and $e.Present -eq $true) {
+                    Add-NtAlert -State $State -Level 'info' -Text ('{0} moved from {1} to {2}' -f (Get-NtDeviceDisplayName $e), $e.IP, $ip)
+                }
+                if ($e.Present -eq $false) {
+                    Add-NtAlert -State $State -Level 'info' -Text ('{0} is back online at {1}' -f (Get-NtDeviceDisplayName $e), $ip)
+                }
+                $e.IP = $ip
+                $e.Mac = $mac
+                if ($name -ne '') { $e.Name = $name }
+                if ($vendor -ne '') { $e.Vendor = $vendor }
+                $e.LastSeen = $now
+                $e.Present = $true
+            }
+
+            # same IP, different MAC: a replaced device, or ARP spoofing when it is the router
+            if ($mac -match '^([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2}$') {
+                $norm = $mac.ToUpper().Replace(':', '-')
+                if ($m.MacByIP.ContainsKey($ip) -and [string]$m.MacByIP[$ip] -ne $norm) {
+                    if ($ip -eq [string]$State.GwIP) {
+                        Add-NtAlert -State $State -Level 'bad' -Text ('Router MAC address changed from {0} to {1}: possible ARP spoofing (or a replaced router)' -f $m.MacByIP[$ip], $norm)
+                    } else {
+                        Add-NtAlert -State $State -Level 'warn' -Text ('MAC address for {0} changed from {1} to {2}' -f $ip, $m.MacByIP[$ip], $norm)
+                    }
+                }
+                $m.MacByIP[$ip] = $norm
+            }
+        }
+    }
+    # devices that left (not seen for 10 minutes)
+    foreach ($e in @($m.Inventory.Values)) {
+        if ($seen.ContainsKey([string]$e.Key)) { continue }
+        if ($e.Present -eq $true -and ($now - [DateTime]$e.LastSeen).TotalMinutes -ge 10) {
+            $e.Present = $false
+            Add-NtAlert -State $State -Level 'info' -Text ('Device left: {0} ({1})' -f (Get-NtDeviceDisplayName $e), $e.IP)
+        }
+    }
+    $m.InvBaseline = $true
+    $m.Ver = [int]$m.Ver + 1
+    Save-NtInventory -State $State
+}
+
+function Set-NtDeviceLabel {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device, [string]$Label)
+    if ($null -eq $Device) { return }
+    $key = Get-NtInventoryKey $Device
+    $m = $State.Mon
+    if (-not $m.Inventory.ContainsKey($key)) {
+        $m.Inventory[$key] = @{ Key = $key; Mac = [string]$Device.Mac; IP = [string]$Device.IP; Name = ''; Label = ''; Vendor = ''; FirstSeen = (Get-Date); LastSeen = (Get-Date); Present = $true }
+    }
+    $m.Inventory[$key].Label = $Label.Trim()
+    $m.Ver = [int]$m.Ver + 1
+    Save-NtInventory -State $State
+    Write-NtLog -Message ('Label for {0} set to "{1}"' -f $Device.IP, $Label.Trim())
+}
+
+function Get-NtInventoryEntry {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device)
+    if ($null -eq $Device) { return $null }
+    $key = Get-NtInventoryKey $Device
+    if ($State.Mon.Inventory.ContainsKey($key)) { return $State.Mon.Inventory[$key] }
+    $null
+}
+
+# ============================================================================ Wi-Fi + adapters
+
+# Worker: netsh output for the current connection (and optionally nearby networks).
+function Invoke-NtWifiSample {
+    [CmdletBinding()]
+    param([bool]$Networks = $false)
+    $info = @{}
+    try { $info = Get-NtWifiInfo } catch { }
+    $nets = @()
+    if ($Networks) {
+        try { $nets = @(ConvertFrom-NtNetshNetworks -Lines @(& netsh.exe wlan show networks mode=bssid 2>$null)) } catch { }
+    }
+    [pscustomobject]@{ Info = $info; Networks = $nets; Scanned = $Networks; Time = (Get-Date) }
+}
+
+# Parses "netsh wlan show networks mode=bssid". Works with English and most localized outputs
+# by matching value shapes (MAC addresses, percentages, 802.11 names).
+function ConvertFrom-NtNetshNetworks {
+    [CmdletBinding()]
+    param([string[]]$Lines = @())
+    $out = New-Object System.Collections.ArrayList
+    $ssid = ''
+    $auth = ''
+    $cur = $null
+    foreach ($line in $Lines) {
+        if ($line -match '^SSID\s+\d+\s*:\s*(.*)$') { $ssid = $Matches[1].Trim(); $auth = ''; $cur = $null; continue }
+        if ($line -match '^\s+\S.*?:\s*(WPA\S*|WEP|Open|.*Personal|.*Enterprise)\s*$' -and $null -eq $cur) { $auth = $Matches[1].Trim() }
+        if ($line -match '^\s+BSSID\s+\d+\s*:\s*(([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})') {
+            $cur = @{ SSID = $ssid; BSSID = $Matches[1].ToLower(); Signal = 0; Channel = 0; Radio = ''; Auth = $auth; Band = '' }
+            [void]$out.Add($cur)
+            continue
+        }
+        if ($null -eq $cur) { continue }
+        if ($line -match ':\s*(\d{1,3})%\s*$') { $cur.Signal = [int]$Matches[1]; continue }
+        if ($line -match ':\s*(802\.11\S*)\s*$') { $cur.Radio = $Matches[1]; continue }
+        if ($line -match '(?i)(channel|kanal|canal)\s*:\s*(\d{1,3})\s*$') { $cur.Channel = [int]$Matches[2]; continue }
+        if ($line -match ':\s*([256](\.\d)?\s*GHz)\s*$') { $cur.Band = $Matches[1]; continue }
+    }
+    foreach ($n in $out) {
+        if ($n.Band -eq '' -and $n.Channel -gt 0) {
+            if ($n.Channel -le 14) { $n.Band = '2.4 GHz' } else { $n.Band = '5 GHz' }
+        }
+        if ($n.SSID -eq '') { $n.SSID = '(hidden)' }
+    }
+    $out.ToArray() | ForEach-Object { [pscustomobject]$_ }
+}
+
+# Normalises the key/value table from Get-NtWifiInfo (English or localized netsh output).
+function Get-NtWifiSummary {
+    [CmdletBinding()]
+    param($Info)
+    $r = @{ SSID = ''; BSSID = ''; Signal = -1; Channel = 0; Radio = ''; Rx = 0.0; Tx = 0.0; Auth = ''; Band = '' }
+    if ($null -eq $Info) { return $r }
+    foreach ($k in @($Info.Keys)) {
+        $v = [string]$Info[$k]
+        $kl = ([string]$k).ToLower()
+        if ($kl -eq 'ssid') { $r.SSID = $v }
+        elseif ($v -match '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$' -and $kl -match 'bssid') { $r.BSSID = $v }
+        elseif ($v -match '^(\d{1,3})%$') { $r.Signal = [int]$Matches[1] }
+        elseif ($v -match '^802\.11') { $r.Radio = $v }
+        elseif ($kl -match 'channel|kanal|canal') { $r.Channel = ConvertTo-NtInt $v 0 }
+        elseif ($kl -match 'receive|mottak|recep|empfang') { $r.Rx = [double](ConvertTo-NtInt ($v -replace '[^\d].*$', '') 0) }
+        elseif ($kl -match 'transmit|overf|sende|transm') { $r.Tx = [double](ConvertTo-NtInt ($v -replace '[^\d].*$', '') 0) }
+        elseif ($kl -match 'authentication|godkjenning|autentiser') { $r.Auth = $v }
+        elseif ($v -match '^[256](\.\d)?\s*GHz$') { $r.Band = $v }
+    }
+    if ($r.Band -eq '' -and $r.Channel -gt 0) { if ($r.Channel -le 14) { $r.Band = '2.4 GHz' } else { $r.Band = '5 GHz' } }
+    $r
+}
+
+function Merge-NtWifiSample {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    if ($null -eq $Result -or $null -eq $Result.PSObject.Properties['Info']) { return }
+    $w = $State.Mon.Wifi
+    $w.Info = $Result.Info
+    $sum = Get-NtWifiSummary $Result.Info
+    $w.Present = ($sum.SSID -ne '' -or $sum.Signal -ge 0)
+    if ($w.Present) {
+        foreach ($pair in @(@($w.Signal, $sum.Signal), @($w.Rx, $sum.Rx), @($w.Tx, $sum.Tx))) {
+            [void]$pair[0].Add([double]$pair[1])
+            while ($pair[0].Count -gt 720) { $pair[0].RemoveAt(0) }
+        }
+        if ($w.ContainsKey('LastBssid') -and [string]$w.LastBssid -ne '' -and $sum.BSSID -ne '' -and [string]$w.LastBssid -ne $sum.BSSID) {
+            Add-NtAlert -State $State -Level 'info' -Text ('Wi-Fi roamed to another access point ({0})' -f $sum.BSSID)
+        }
+        $w.LastBssid = $sum.BSSID
+        if ($sum.Signal -ge 0 -and $sum.Signal -lt 35 -and -not [bool]$w.WeakAlerted) {
+            $w.WeakAlerted = $true
+            Add-NtAlert -State $State -Level 'warn' -Text ('Weak Wi-Fi signal: {0}%' -f $sum.Signal)
+        } elseif ($sum.Signal -ge 45) { $w.WeakAlerted = $false }
+    }
+    if ($Result.Scanned) {
+        $w.Networks = @($Result.Networks)
+        $w.NetTime = Get-Date
+    }
+    $State.Mon.Ver = [int]$State.Mon.Ver + 1
+}
+
+function Start-NtWifiJob {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace, [bool]$Networks = $false)
+    Start-NtWorker -Runspace $Runspace -Modules $script:MonModules -Command 'Invoke-NtWifiSample' -Arguments @{ Networks = $Networks }
+}
+
+# Adapter error / discard counters and link speed (GUI thread, cheap .NET calls). Every 5 s.
+function Update-NtNicStats {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $now = Get-Date
+    if (($now - $m.NicTick).TotalSeconds -lt 5) { return }
+    $m.NicTick = $now
+    $nics = @()
+    try { $nics = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) } catch { return }
+    foreach ($nic in $nics) {
+        try {
+            if ([string]$nic.NetworkInterfaceType -in 'Loopback', 'Tunnel') { continue }
+            $up = ([string]$nic.OperationalStatus -eq 'Up')
+            $name = [string]$nic.Name
+            if (-not $up -and -not $m.Nics.ContainsKey($name)) { continue }
+            $st = $null
+            try { $st = $nic.GetIPStatistics() } catch { }
+            $cur = @{
+                InErr = 0; InDisc = 0; OutErr = 0; OutDisc = 0; RxBytes = [long]0; TxBytes = [long]0
+            }
+            if ($null -ne $st) {
+                try { $cur.InErr = [long]$st.IncomingPacketsWithErrors } catch { }
+                try { $cur.InDisc = [long]$st.IncomingPacketsDiscarded } catch { }
+                try { $cur.OutErr = [long]$st.OutgoingPacketsWithErrors } catch { }
+                try { $cur.OutDisc = [long]$st.OutgoingPacketsDiscarded } catch { }
+                try { $cur.RxBytes = [long]$st.BytesReceived } catch { }
+                try { $cur.TxBytes = [long]$st.BytesSent } catch { }
+            }
+            $speed = 0
+            try { $speed = [int]([long]$nic.Speed / 1000000) } catch { }
+            if (-not $m.Nics.ContainsKey($name)) {
+                $m.Nics[$name] = @{ Name = $name; Desc = [string]$nic.Description; Type = [string]$nic.NetworkInterfaceType; Base = $cur; Cur = $cur; Speed = $speed; Up = $up; Changes = 0 }
+                continue
+            }
+            $rec = $m.Nics[$name]
+            if ($rec.Up -ne $up) {
+                $linkState = 'disconnected'
+                if ($up) { $linkState = 'connected' }
+                Add-NtAlert -State $State -Level 'warn' -Text ('Adapter {0} {1}' -f $name, $linkState)
+                $rec.Up = $up
+                $rec.Changes = [int]$rec.Changes + 1
+            }
+            if ($up -and $speed -gt 0 -and [int]$rec.Speed -gt 0 -and $speed -ne [int]$rec.Speed) {
+                Add-NtAlert -State $State -Level 'warn' -Text ('Link speed on {0} changed from {1} to {2} Mbit/s' -f $name, $rec.Speed, $speed)
+                $rec.Changes = [int]$rec.Changes + 1
+            }
+            if ($speed -gt 0) { $rec.Speed = $speed }
+            $newErr = ([long]$cur.InErr - [long]$rec.Cur.InErr) + ([long]$cur.OutErr - [long]$rec.Cur.OutErr)
+            if ($newErr -gt 50) { Add-NtAlert -State $State -Level 'warn' -Text ('{0}: {1} packet errors in the last 5 s (bad cable or interference?)' -f $name, $newErr) }
+            $rec.Cur = $cur
+        } catch { }
+    }
+    $m.Ver = [int]$m.Ver + 1
+}
+
+# ============================================================================ path tracing (MTR style)
+
+function New-NtPathState {
+    @{
+        Target    = ''
+        TargetIP  = ''
+        Running   = $false
+        Hops      = (New-Object System.Collections.ArrayList)
+        DestHop   = 0
+        MaxTtl    = 30
+        Discovery = @()         # pending TTL probe tasks: @{ Ttl; Ping; Task }
+        Direct    = @()         # pending direct ping tasks: @{ Hop; Task }
+        RoundAt   = [long]-100000
+        Round     = 0
+        Started   = [DateTime]::MinValue
+        Error     = ''
+    }
+}
+
+function New-NtHopRecord {
+    param([int]$Ttl)
+    @{
+        Ttl = $Ttl; IP = ''; Name = ''; NameTask = $null; Ping = (New-Object System.Net.NetworkInformation.Ping)
+        Sent = 0; Ok = 0; Lost = 0; Last = -1; Sum = [long]0; Best = -1; Worst = 0; JitSum = 0.0; JitN = 0; Prev = -1
+        Hist = (New-Object System.Collections.ArrayList)
+    }
+}
+
+function Start-NtPath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$Target)
+    Stop-NtPath -State $State
+    $p = New-NtPathState
+    $State.Mon.Path = $p
+    $p.Target = $Target.Trim()
+    try {
+        $ip = $null
+        $tmp = $null
+        if ([System.Net.IPAddress]::TryParse($p.Target, [ref]$tmp)) { $ip = $tmp }
+        else {
+            foreach ($a in [System.Net.Dns]::GetHostAddresses($p.Target)) {
+                if ([string]$a.AddressFamily -eq 'InterNetwork') { $ip = $a; break }
+            }
+        }
+        if ($null -eq $ip) { throw 'no IPv4 address' }
+        $p.TargetIP = $ip.ToString()
+    } catch {
+        $p.Error = ('Could not resolve {0}: {1}' -f $p.Target, $_.Exception.Message)
+        return
+    }
+    $p.Running = $true
+    $p.Started = Get-Date
+    Write-NtLog -Message ('Path trace started to {0} ({1})' -f $p.Target, $p.TargetIP)
+}
+
+function Stop-NtPath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $p = $State.Mon.Path
+    if ($null -eq $p) { return }
+    $p.Running = $false
+}
+
+function Send-NtPathDiscovery {
+    param($Path)
+    $max = $Path.MaxTtl
+    if ($Path.DestHop -gt 0) { $max = [Math]::Min($Path.MaxTtl, $Path.DestHop + 1) }
+    $buf = New-Object 'byte[]' 32
+    $list = New-Object System.Collections.ArrayList
+    for ($ttl = 1; $ttl -le $max; $ttl++) {
+        $pg = New-Object System.Net.NetworkInformation.Ping
+        $opt = New-Object System.Net.NetworkInformation.PingOptions($ttl, $true)
+        try {
+            [void]$list.Add(@{ Ttl = $ttl; Ping = $pg; Task = $pg.SendPingAsync($Path.TargetIP, 2500, $buf, $opt) })
+        } catch { $pg.Dispose() }
+    }
+    $Path.Discovery = $list.ToArray()
+}
+
+function Receive-NtPathDiscovery {
+    param($Path)
+    $dest = 0
+    foreach ($d in $Path.Discovery) {
+        $t = $d.Task
+        $addr = ''
+        $st = ''
+        try {
+            if ([string]$t.Status -eq 'RanToCompletion') {
+                $st = [string]$t.Result.Status
+                if ($null -ne $t.Result.Address) { $addr = $t.Result.Address.ToString() }
+            }
+        } catch { }
+        while ($Path.Hops.Count -lt $d.Ttl) { [void]$Path.Hops.Add((New-NtHopRecord ($Path.Hops.Count + 1))) }
+        $hop = $Path.Hops[$d.Ttl - 1]
+        if ($addr -ne '' -and $addr -ne '0.0.0.0' -and ($st -eq 'TtlExpired' -or $st -eq 'Success')) {
+            if ($hop.IP -ne $addr) {
+                $hop.IP = $addr
+                $hop.Name = ''
+                $hop.NameTask = $null
+                try { $hop.NameTask = [System.Net.Dns]::GetHostEntryAsync($addr) } catch { }
+            }
+        }
+        if ($st -eq 'Success' -and ($dest -eq 0 -or $d.Ttl -lt $dest)) { $dest = $d.Ttl }
+        try { $d.Ping.Dispose() } catch { }
+    }
+    if ($dest -gt 0) {
+        $Path.DestHop = $dest
+        while ($Path.Hops.Count -gt $dest) { $Path.Hops.RemoveAt($Path.Hops.Count - 1) }
+    }
+    $Path.Discovery = @()
+}
+
+# GUI timer: one round per second (direct pings to every known hop), re-discovery every 15 rounds.
+function Update-NtPath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $p = $State.Mon.Path
+    if ($null -eq $p) { return $false }
+    $now = [long]$State.Clock.ElapsedMilliseconds
+    $changed = $false
+
+    # reverse DNS names arriving
+    foreach ($h in $p.Hops) {
+        if ($null -ne $h.NameTask -and $h.NameTask.IsCompleted) {
+            try { if ([string]$h.NameTask.Status -eq 'RanToCompletion') { $h.Name = [string]$h.NameTask.Result.HostName } } catch { }
+            $h.NameTask = $null
+            $changed = $true
+        }
+    }
+
+    # discovery results
+    if (@($p.Discovery).Count -gt 0) {
+        $done = $true
+        foreach ($d in $p.Discovery) { if (-not $d.Task.IsCompleted) { $done = $false; break } }
+        if ($done) { Receive-NtPathDiscovery $p; $changed = $true }
+    }
+
+    # direct ping results
+    if (@($p.Direct).Count -gt 0) {
+        $done = $true
+        foreach ($d in $p.Direct) { if (-not $d.Task.IsCompleted) { $done = $false; break } }
+        if (-not $done -and ($now - $p.RoundAt) -lt 3000) { return $changed }
+        foreach ($d in $p.Direct) {
+            $h = $d.Hop
+            $h.Sent = [int]$h.Sent + 1
+            $rtt = -1
+            try {
+                if ($d.Task.IsCompleted -and [string]$d.Task.Status -eq 'RanToCompletion' -and [string]$d.Task.Result.Status -eq 'Success') { $rtt = [int]$d.Task.Result.RoundtripTime }
+            } catch { }
+            if ($rtt -ge 0) {
+                $h.Ok = [int]$h.Ok + 1
+                $h.Sum = [long]$h.Sum + $rtt
+                $h.Last = $rtt
+                if ([int]$h.Best -lt 0 -or $rtt -lt [int]$h.Best) { $h.Best = $rtt }
+                if ($rtt -gt [int]$h.Worst) { $h.Worst = $rtt }
+                if ([int]$h.Prev -ge 0) { $h.JitSum = [double]$h.JitSum + [Math]::Abs($rtt - [int]$h.Prev); $h.JitN = [int]$h.JitN + 1 }
+                $h.Prev = $rtt
+            } else {
+                $h.Lost = [int]$h.Lost + 1
+                $h.Last = -1
+            }
+            [void]$h.Hist.Add($rtt)
+            while ($h.Hist.Count -gt 60) { $h.Hist.RemoveAt(0) }
+        }
+        $p.Direct = @()
+        $changed = $true
+    }
+
+    if (-not $p.Running) { return $changed }
+    if (($now - $p.RoundAt) -lt 1000) { return $changed }
+
+    # new round
+    $p.RoundAt = $now
+    $p.Round = [int]$p.Round + 1
+    if (@($p.Discovery).Count -eq 0 -and ($p.Round -eq 1 -or ($p.Round % 15) -eq 0 -or $p.Hops.Count -eq 0)) {
+        Send-NtPathDiscovery $p
+    }
+    $buf = New-Object 'byte[]' 32
+    $list = New-Object System.Collections.ArrayList
+    foreach ($h in $p.Hops) {
+        if ($h.IP -eq '') { continue }
+        try { [void]$list.Add(@{ Hop = $h; Task = $h.Ping.SendPingAsync($h.IP, 2000, $buf) }) } catch { }
+    }
+    $p.Direct = $list.ToArray()
+    $changed
+}
+
+function Test-NtPrivateIP {
+    param([string]$IP)
+    $IP -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.)'
+}
+
+# Plain-language reading of the path.
+function Get-NtPathVerdict {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $p = $State.Mon.Path
+    if ($null -eq $p -or $p.Hops.Count -eq 0) { return 'Press Start to trace the path to the target.' }
+    $hops = @($p.Hops | Where-Object { $_.IP -ne '' -and [int]$_.Sent -ge 5 })
+    if ($hops.Count -eq 0) { return 'Collecting samples...' }
+    $last = $hops[$hops.Count - 1]
+    $lossOf = { param($h) if ([int]$h.Sent -gt 0) { 100.0 * [int]$h.Lost / [int]$h.Sent } else { 0.0 } }
+    $finalLoss = & $lossOf $last
+    $msg = ''
+    if ($finalLoss -lt 2) {
+        $msg = ('No real loss to the destination ({0:N1} %).' -f $finalLoss)
+        $mid = @($hops | Where-Object { (& $lossOf $_) -ge 10 })
+        if ($mid.Count -gt 0) { $msg += ' Loss shown on middle hops only is routers rate-limiting ping replies, which is harmless.' }
+    } else {
+        $start = $null
+        for ($i = 0; $i -lt $hops.Count; $i++) {
+            $all = $true
+            for ($j = $i; $j -lt $hops.Count; $j++) { if ((& $lossOf $hops[$j]) -lt 2) { $all = $false; break } }
+            if ($all) { $start = $hops[$i]; break }
+        }
+        if ($null -eq $start) { $start = $last }
+        $where = 'your ISP or beyond'
+        if ($start.IP -eq [string]$State.GwIP -or [int]$start.Ttl -eq 1) { $where = 'your own router / local network (Wi-Fi or cable)' }
+        elseif (Test-NtPrivateIP $start.IP) { $where = 'the ISP access network (modem / CGNAT)' }
+        $msg = ('{0:N1} % loss to the destination. It begins at hop {1} ({2}): {3}.' -f $finalLoss, $start.Ttl, $start.IP, $where)
+    }
+    # biggest latency jump
+    $jump = 0; $jumpAt = $null; $prevAvg = 0.0
+    foreach ($h in $hops) {
+        if ([int]$h.Ok -eq 0) { continue }
+        $avg = [double]$h.Sum / [int]$h.Ok
+        if (($avg - $prevAvg) -gt $jump) { $jump = $avg - $prevAvg; $jumpAt = $h }
+        $prevAvg = $avg
+    }
+    if ($null -ne $jumpAt -and $jump -ge 25) { $msg += (' Biggest latency step: +{0:N0} ms at hop {1}.' -f $jump, $jumpAt.Ttl) }
+    $msg
+}
+
+# ============================================================================ speed history
+
+function Get-NtResultValue {
+    param($Obj, [string[]]$Path)
+    $cur = $Obj
+    foreach ($k in $Path) {
+        if ($null -eq $cur) { return $null }
+        $cur = Get-NtProp $cur $k $null
+    }
+    $cur
+}
+
+function Add-NtSpeedHistory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result, [string]$Trigger = 'Manual')
+    if ($null -eq $Result) { return }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $num = {
+        param($v, $fmt)
+        if ($null -eq $v) { return '' }
+        try { ([double]$v).ToString($fmt, $inv) } catch { '' }
+    }
+    $row = [pscustomobject]@{
+        Time          = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Trigger       = $Trigger
+        DownMbps      = (& $num (Get-NtResultValue $Result @('Down', 'Mbps')) 'F1')
+        UpMbps        = (& $num (Get-NtResultValue $Result @('Up', 'Mbps')) 'F1')
+        IdleMs        = (& $num (Get-NtResultValue $Result @('Idle', 'Avg')) 'F1')
+        JitterMs      = (& $num (Get-NtResultValue $Result @('Idle', 'Jitter')) 'F1')
+        LossInternet  = (& $num (Get-NtResultValue $Result @('Loss', 'Internet', 'LossPct')) 'F2')
+        LossGateway   = (& $num (Get-NtResultValue $Result @('Loss', 'Gateway', 'LossPct')) 'F2')
+        Bufferbloat   = [string](Get-NtResultValue $Result @('Bloat', 'Grade'))
+        DownServer    = [string](Get-NtResultValue $Result @('Down', 'Server'))
+        UpServer      = [string](Get-NtResultValue $Result @('Up', 'Server'))
+    }
+    try {
+        $f = Get-NtDataFile -State $State -Name 'speed-history.csv'
+        if ($f) {
+            $exists = Test-Path -LiteralPath $f
+            $csv = @($row | ConvertTo-Csv -NoTypeInformation)
+            if ($exists) { $csv = @($csv | Select-Object -Skip 1) }
+            [System.IO.File]::AppendAllText($f, (($csv -join [Environment]::NewLine) + [Environment]::NewLine))
+        }
+    } catch {
+        Write-NtLog -Level Error -Message ('Could not save speed history: {0}' -f $_.Exception.Message)
+    }
+    $State.Mon.SpeedHist = @(@($State.Mon.SpeedHist) + $row | Select-Object -Last 60)
+    $State.Mon.Ver = [int]$State.Mon.Ver + 1
+    Write-NtLog -Message ('Speed test saved ({0}): down {1} Mbps, up {2} Mbps, loss {3} %' -f $Trigger, $row.DownMbps, $row.UpMbps, $row.LossInternet)
+}
+
+function Import-NtSpeedHistory {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'speed-history.csv'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $State.Mon.SpeedHist = @(Import-Csv -LiteralPath $f | Select-Object -Last 60)
+        }
+    } catch { }
+}
+
+# ============================================================================ startup
+
+function Initialize-NtMonitor {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [string]$DataDir)
+    $State.Mon = New-NtMonitorState -DataDir $DataDir
+    Import-NtInventory -State $State
+    Import-NtServices -State $State
+    Import-NtSpeedHistory -State $State
+}
+
+Export-ModuleMember -Function New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
+    Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
+    Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,
+    Import-NtInventory, Save-NtInventory, Update-NtInventory, Set-NtDeviceLabel, Get-NtInventoryEntry,
+    Invoke-NtWifiSample, ConvertFrom-NtNetshNetworks, Get-NtWifiSummary, Merge-NtWifiSample, Start-NtWifiJob, Update-NtNicStats,
+    New-NtPathState, Start-NtPath, Stop-NtPath, Update-NtPath, Get-NtPathVerdict, Test-NtPrivateIP,
+    Add-NtSpeedHistory, Import-NtSpeedHistory

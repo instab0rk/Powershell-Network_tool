@@ -1,6 +1,6 @@
 # NetTool.ConnsTab
 # "App connections" tab: every socket the tool itself has open right now (TCP connections and
-# listeners, UDP endpoints, also those of the speed-test web views), plus the ICMP pings it sends
+# listeners, UDP endpoints, also those of the Browser tab's web views), plus the ICMP pings it sends
 # (ICMP has no sockets to list, so they come from the tool's own ping lists). Read-only. ASCII only.
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -144,7 +144,7 @@ function New-NtConnsTab {
     $btnExp.AutoSize = $true
     $btnExp.Add_Click({ try { Show-NtConnsExport } catch { } })
     $chkWeb = New-Object System.Windows.Forms.CheckBox
-    $chkWeb.Text = 'Include web views (speed-test tabs)'
+    $chkWeb.Text = 'Include web views (Browser tab)'
     $chkWeb.AutoSize = $true
     $chkWeb.Checked = $true
     $chkWeb.Margin = New-Object System.Windows.Forms.Padding(12, 5, 0, 0)
@@ -271,7 +271,7 @@ function Get-NtCnDescription {
     $closing = $(if ($StateText -in 'TIME_WAIT', 'CLOSE_WAIT', 'FIN_WAIT1', 'FIN_WAIT2', 'CLOSING', 'LAST_ACK') { ' The connection is closing down.' } else { '' })
     if ($StateText -eq 'LISTEN') {
         if ($LocalPort -eq $dash) { return ('Phone dashboard: waits for your phone to open http://<this PC>:{0}/<key> on the home network (Settings -> PHONE DASHBOARD). Nothing is sent until your phone asks.' -f $LocalPort) }
-        if ($Proc -like 'web view*') { return 'Internal port of the speed-test web view (Edge engine); not reachable from the network.' }
+        if ($Proc -like 'web view*') { return 'Internal port of the Browser tab (Edge engine); not reachable from the network.' }
         return ('Waiting for incoming connections on port {0}, opened by one of the tools.' -f $LocalPort)
     }
     if ($Proto -like 'UDP*') {
@@ -284,11 +284,11 @@ function Get-NtCnDescription {
             3702 { return 'WS-Discovery: finds printers and Windows devices.' }
             68 { return 'DHCP: checks which DHCP servers answer on the network (rogue DHCP check).' }
         }
-        if ($Proc -like 'web view*') { return 'The speed-test web page''s browser engine: UDP for DNS or QUIC (HTTP/3) to the speed-test servers.' }
+        if ($Proc -like 'web view*') { return 'The Browser tab (Edge engine): UDP for DNS or QUIC (HTTP/3) to the web sites you open.' }
         return 'Short-lived UDP socket for lookups: DNS questions, device discovery or ping-sweep answers. UDP has no fixed partner, so there is no remote address.'
     }
     $port = $(if ($script:CnPorts.ContainsKey($RemotePort)) { [string]$script:CnPorts[$RemotePort] } else { 'port ' + $RemotePort })
-    if ($Proc -like 'web view*') { return ('Speed-test web page (speedtest.net / packetlosstest.com) loading content, ads or measurements from {0} ({1}).{2}' -f $(if ($Who -ne '') { $Who } else { $Ip }), $port, $closing) }
+    if ($Proc -like 'web view*') { return ('Browser tab (Edge engine) loading a web page, content or ads from {0} ({1}).{2}' -f $(if ($Who -ne '') { $Who } else { $Ip }), $port, $closing) }
     if ($RemotePort -eq $dash -or $LocalPort -eq $dash) { return ('Your phone ({0}) is reading the phone dashboard.{1}' -f $(if ($Who -ne '') { $Who } else { $Ip }), $closing) }
     if ($script:CnKnown.ContainsKey($Ip)) { $k = $script:CnKnown[$Ip]; return ('{0}: {1} ({2}, {3}).{4}' -f $k.Short, $k.Long, $k.Host, $port, $closing) }
     if ($script:CnFixed.ContainsKey($Ip)) { return ('{0}: a public DNS service - DNS checks, DNS benchmark or the internet ping ({1}).{2}' -f $script:CnFixed[$Ip], $port, $closing) }

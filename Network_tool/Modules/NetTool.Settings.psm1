@@ -88,6 +88,7 @@ function Get-NtDefaultSettings {
         LastUpdateCheck  = ''
         WindowBounds     = ''
         WindowMode       = ''
+        StartFullScreen  = $true
         MonitoredNetworks = ''
         PausedNetworks   = ''
         DashboardEnabled = $false
@@ -175,6 +176,7 @@ $script:Spec = @(
     @{ Key = 'DhcpPoolEnd'; Label = 'DHCP pool ends at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Section = 'WINDOW' },
     @{ Key = 'Theme'; Label = 'Colour theme (the tool restarts to apply it)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
+    @{ Key = 'StartFullScreen'; Label = 'Start in full screen (Alt+Enter switches; off = open the way it was closed)'; Type = 'bool' },
     @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },
     @{ Key = 'StartWithWindows'; Label = 'Start with Windows (minimized to the tray)'; Type = 'bool' },

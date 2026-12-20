@@ -195,8 +195,8 @@ $script:Quips = @{
         'Topology'          = @('Back to the map! Ooh, so many little dots.', 'The topology! I drew all the lines myself. (I did not.)')
         'LAN details'       = @('Ports, vendors, UPnP... nerd stuff. My favorite!', 'Ooh, the details tab. Let us find out what your devices are hiding.')
         'Speed + loss test' = @('Time to see if the internet is really "up to" that speed.', 'Speed and jitter! Press start and think fast thoughts.')
-        '(Webview - Edge) speedtest.net' = @('Browser speed test! Fancy. Edge is doing the heavy lifting.', 'The real speedtest.net! I will just stand here and cheer.')
-        '(Webview - Edge) packetlosstest.com' = @('Packet loss tab. Please let it be zero. Please.', 'Lost packets are just packets that found a better life.')
+        'Browser'           = @('A whole browser in here! Edge is doing the heavy lifting.', 'Surfing inside the network tool. Very meta.')
+        'Terminal'          = @('PowerShell time. Type carefully!', 'The terminal! Now we are real hackers. The good kind.')
         'Log'               = @('The log! Where all the secrets are kept.', 'Reading logs is basically gossip for engineers.')
     }
     TabAny = @('A new tab! Exciting!', 'Tab swap! I did not even blink. (I did.)')

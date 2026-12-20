@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.7'
+$script:AppVersion = '1.0.8'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -194,10 +194,10 @@ if (-not $StartMinimized -and $null -eq $script:SplashExe) {
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
 $modNo = 0
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update', 'Terminal', 'Browser') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     $modNo++
-    Set-SplashText ('loading {0} ({1} of 36)...' -f $m.ToLower(), $modNo)
+    Set-SplashText ('loading {0} ({1} of 38)...' -f $m.ToLower(), $modNo)
     if (-not (Test-Path -LiteralPath $p)) { Close-Splash; throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
@@ -528,10 +528,10 @@ $pageEvents = New-NtEventsTab -State $State
 $pageTools = New-NtToolsTab -State $State
 $pageCmds = New-NtQuickCmdsTab -State $State
 $pageConns = New-NtConnsTab -State $State
+$pageTerm = New-NtTerminalTab -State $State
+$pageBrowser = New-NtBrowserTab -State $State
 
 # web tabs (Edge / WebView2)
-$pageSpeed  = New-NtWebTab -State $State -Title '(Webview - Edge) speedtest.net' -Url 'https://www.speedtest.net/'
-$pagePacket = New-NtWebTab -State $State -Title '(Webview - Edge) packetlosstest.com' -Url 'https://packetlosstest.com/'
 
 # log tab
 $pageLog = New-Object System.Windows.Forms.TabPage
@@ -550,7 +550,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageTools, $pageCmds, $pageConns, $pageSettings, $pageLog))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageTools, $pageCmds, $pageConns, $pageTerm, $pageBrowser, $pageSettings, $pageLog))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)
@@ -1404,8 +1404,10 @@ $script:PauseKidsDone = $true
 $script:TcpResetAllowed = $true
 function Invoke-PauseSweep {
     if (-not $script:UserPaused -or (Get-Date) -lt $script:PauseSweepAt) { return }
-    # an update check or download in progress keeps its connection (it ends by itself)
+    # an update check or download in progress keeps its connection (it ends by itself), and so
+    # does a command you run in the Terminal tab (it runs inside this process)
     if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
+    try { if (Test-NtTerminalBusy) { return } } catch { }
     $script:PauseSweepAt = (Get-Date).AddSeconds(10)
     [void](Close-NtHttpPool -Paused $true)
     try { [GC]::Collect(); [GC]::WaitForPendingFinalizers() } catch { }
@@ -1413,7 +1415,9 @@ function Invoke-PauseSweep {
     if (-not $script:PauseKidsDone) {
         $script:PauseKidsDone = $true
         try {
-            foreach ($k in @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId={0}' -f $PID) -ErrorAction Stop | Where-Object { [string]$_.Name -match '(?i)webview' })) {
+            # the Browser tab is yours (like the terminal): its Edge processes stay
+            $keep = @(); try { $keep = @(Get-NtBrowserPids) } catch { }
+            foreach ($k in @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId={0}' -f $PID) -ErrorAction Stop | Where-Object { [string]$_.Name -match '(?i)webview' -and $keep -notcontains [int]$_.ProcessId })) {
                 try { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction Stop; Write-NtLog ('Paused: closed web view process {0}' -f $k.ProcessId) } catch { }
             }
         } catch { }
@@ -2792,6 +2796,11 @@ $script:HotkeyHelp = @(
     'Ctrl+L        address bar: search tabs, tools, settings, quick commands, devices, actions',
     'Alt+Left / Right   back / forward (also the mouse side buttons and < > in the address bar)',
     'Alt+Enter     full screen on / off (remembered for the next start)',
+    'Ctrl+Enter    Terminal tab (PowerShell) and back to where you were',
+    '   in the terminal: Ctrl+N new tab, Ctrl+W close tab, Ctrl+Tab / Ctrl+Shift+Tab next / previous,',
+    '   Tab complete, Up/Down history, Ctrl+C stop, Esc clear the line, cls clear, exit close',
+    'Browser tab:  Ctrl+N new tab, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab next / previous,',
+    '   Alt+D or F6 address bar (an address opens it, anything else is searched)',
     'Ctrl+G        Log tab',
     'Ctrl+H        Health tab',
     'Ctrl+D        LAN details tab',
@@ -2809,7 +2818,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'), @('update', ('Check for updates now (version {0})' -f $script:AppVersion)))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'), @('update', ('Check for updates now (version {0})' -f $script:AppVersion)), @('terminal', 'PowerShell terminal (Ctrl+Enter)'), @('browser', 'Web browser tab'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2863,6 +2872,8 @@ function Invoke-PaletteEntry {
                 'knownnets' { Show-KnownNetworks }
                 'location' { Start-Process 'ms-settings:privacy-location' }
                 'update' { Start-UpdateCheck $true }
+                'terminal' { $tabs.SelectedTab = $pageTerm }
+                'browser' { $tabs.SelectedTab = $pageBrowser }
             }
         }
     }
@@ -3061,15 +3072,21 @@ $form.Add_Resize({ try { if ($script:OmniEditing) { Set-OmniListBounds } } catch
 
 # Ctrl+L works from anywhere in the window, also inside text boxes that would otherwise take the
 # key for themselves: an application-wide message filter catches it before any control does.
-if (-not ('NtKeyFilterV3' -as [type])) {
+if (-not ('NtKeyFilterV4' -as [type])) {
     Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-public class NtKeyFilterV3 : IMessageFilter {
+public class NtKeyFilterV4 : IMessageFilter {
     [DllImport("user32.dll")] static extern short GetKeyState(int key);
     public Form Target;
+    public bool TermActive;
     public event EventHandler Palette;
+    public event EventHandler Term;
+    public event EventHandler TermNew;
+    public event EventHandler TermClose;
+    public event EventHandler TermNext;
+    public event EventHandler TermPrev;
     public event EventHandler Export;
     public event EventHandler Back;
     public event EventHandler Forward;
@@ -3084,6 +3101,17 @@ public class NtKeyFilterV3 : IMessageFilter {
         // WM_KEYDOWN, Ctrl+L (address bar) or Ctrl+E (export), Alt and Shift up, in our main window
         if (m.Msg != 0x100) return false;
         int key = (int)m.WParam;
+        // terminal: Ctrl+Enter (to / from the terminal) everywhere; Ctrl+N, Ctrl+W, Ctrl+(Shift+)Tab
+        // only while the Terminal tab is open
+        if (key == 0x0D || ((key == 0x4E || key == 0x57 || key == 0x09) && TermActive)) {
+            if (GetKeyState(0x11) >= 0 || GetKeyState(0x12) < 0) return false;
+            if (Target == null || Form.ActiveForm != Target) return false;
+            bool shift = GetKeyState(0x10) < 0;
+            if (key != 0x09 && shift) return false;
+            EventHandler t = key == 0x0D ? Term : (key == 0x4E ? TermNew : (key == 0x57 ? TermClose : (shift ? TermPrev : TermNext)));
+            if (t != null) Target.BeginInvoke(t, new object[] { this, EventArgs.Empty });
+            return true;
+        }
         if (key != 0x4C && key != 0x45) return false;
         if (GetKeyState(0x11) >= 0 || GetKeyState(0x12) < 0 || GetKeyState(0x10) < 0) return false;
         if (Target == null || Form.ActiveForm != Target) return false;
@@ -3094,11 +3122,19 @@ public class NtKeyFilterV3 : IMessageFilter {
 }
 '@
 }
-$script:KeyFilter = New-Object NtKeyFilterV3
+$script:KeyFilter = New-Object NtKeyFilterV4
 $script:KeyFilter.Target = $form
 $script:KeyFilter.add_Palette({ try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } })
 $script:KeyFilter.add_Export({ try { if ($btnExport.Enabled) { $btnExport.PerformClick() } } catch { Write-GuiError 'Export (Ctrl+E)' $_ } })
 $script:KeyFilter.add_Back({ try { Invoke-NavStep -1 } catch { } })
+$script:KeyFilter.add_Term({ try { Switch-TerminalTab } catch { Write-GuiError 'Terminal (Ctrl+Enter)' $_ } })
+# Ctrl+N / Ctrl+W / Ctrl+(Shift+)Tab: tabs of the Terminal or the Browser, whichever is open
+$script:KeyFilter.add_TermNew({ try { if ($tabs.SelectedTab -eq $pageBrowser) { [void](New-NtBrowserSession '') } else { [void](New-NtTerminalSession) } } catch { Write-GuiError 'New tab (Ctrl+N)' $_ } })
+$script:KeyFilter.add_TermClose({ try { if ($tabs.SelectedTab -eq $pageBrowser) { Close-NtBrowserSession } else { Close-NtTerminalSession } } catch { Write-GuiError 'Close tab (Ctrl+W)' $_ } })
+$script:KeyFilter.add_TermNext({ try { if ($tabs.SelectedTab -eq $pageBrowser) { Switch-NtBrowserSession 1 } else { Switch-NtTerminalSession 1 } } catch { } })
+$script:KeyFilter.add_TermPrev({ try { if ($tabs.SelectedTab -eq $pageBrowser) { Switch-NtBrowserSession -1 } else { Switch-NtTerminalSession -1 } } catch { } })
+$State.Hooks.Terminal = { try { Switch-TerminalTab } catch { } }
+$State.Hooks.FullScreen = { try { Set-FullScreen (-not $script:FullScreen) } catch { } }
 $script:KeyFilter.add_Forward({ try { Invoke-NavStep 1 } catch { } })
 [System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
 $State.Hooks.ViewState = { $script:TopoView }
@@ -3116,6 +3152,10 @@ $form.Add_KeyDown({
         $handled = $true
         if ($e.Alt -and -not $e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Return) {
             Set-FullScreen (-not $script:FullScreen)
+        } elseif ($tabs.SelectedTab -eq $pageBrowser -and (($e.Alt -and -not $e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::D) -or ($e.KeyCode -eq [System.Windows.Forms.Keys]::F6 -and -not $e.Alt -and -not $e.Control))) {
+            Set-NtBrowserFocus 'addr'
+        } elseif ($tabs.SelectedTab -eq $pageBrowser -and $e.KeyCode -eq [System.Windows.Forms.Keys]::F5 -and -not $e.Alt -and -not $e.Control) {
+            Set-NtBrowserFocus 'reload'
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
             Show-Hotkeys
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
@@ -3174,7 +3214,26 @@ $chkPause.Add_CheckedChanged({
     try { Sync-Paused } catch { Write-GuiError 'Pause option' $_ }
 })
 
+# ---- Terminal tab: Ctrl+Enter goes there (opens a terminal if none is open) and back to the
+# tab you came from
+$script:TermPrevTab = $null
+function Switch-TerminalTab {
+    if ($tabs.SelectedTab -eq $pageTerm) {
+        if ($null -ne $script:TermPrevTab -and $tabs.TabPages.Contains($script:TermPrevTab)) { $tabs.SelectedTab = $script:TermPrevTab }
+        return
+    }
+    $tabs.SelectedTab = $pageTerm
+}
 $tabs.Add_SelectedIndexChanged({
+    try {
+        $script:KeyFilter.TermActive = ($tabs.SelectedTab -eq $pageTerm -or $tabs.SelectedTab -eq $pageBrowser)
+        if ($tabs.SelectedTab -eq $pageBrowser) {
+            $script:TermPrevTab = $tabs.SelectedTab
+            [void]$form.BeginInvoke([Action]{ try { Show-NtBrowser } catch { Write-GuiError 'Browser' $_ } })
+        } elseif ($tabs.SelectedTab -eq $pageTerm) {
+            [void]$form.BeginInvoke([Action]{ try { if (-not (Test-NtTerminalOpen)) { [void](New-NtTerminalSession) }; Show-NtTerminal } catch { Write-GuiError 'Terminal' $_ } })
+        } else { $script:TermPrevTab = $tabs.SelectedTab }
+    } catch { }
     try {
         $sel = $tabs.SelectedTab
         Sync-Paused
@@ -3739,6 +3798,7 @@ $timer.Add_Tick({
     try {
         # Edge tabs: finish the component download
         Update-NtWebTabs -State $State
+        try { Update-NtBrowser } catch { }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'log tab') $_ }
     try {
@@ -3759,7 +3819,7 @@ $timer.Add_Tick({
 $form.Add_Shown({
     Close-Splash
     try { Update-FormTitle } catch { }
-    try { if ($script:StartMode -eq 'Full' -and -not $StartMinimized) { Set-FullScreen $true } } catch { }
+    try { if (($script:StartMode -eq 'Full' -or [bool]$State.Settings['StartFullScreen']) -and -not $StartMinimized) { Set-FullScreen $true } } catch { }
     try { $form.Activate() } catch { }
     # The timer drives everything (it also collects the scan result), so it starts first and every
     # other startup step runs on its own: one failing step can no longer freeze the tool.
@@ -3801,6 +3861,8 @@ $form.Add_FormClosing({
         try { Stop-NtAllToolJobs } catch { }
         try { Stop-NtSyslog -State $State } catch { }
         try { Stop-NtPingGraph -State $State } catch { }
+        try { Stop-NtTerminals } catch { }
+        try { Stop-NtBrowser } catch { }
         if (-not $State.SkipSave) {
             if ($form.Visible) { Save-WindowPlacement }
             try { Save-NtPresence -State $State } catch { }

@@ -39,16 +39,49 @@ Mostly built on standard Windows and PowerShell commands:
 
 - **Ctrl+L** opens a Spotlight-style search for tabs, tools, settings and actions.
 - Browser-like back and forward navigation between views.
-- **Alt+Enter** switches between full screen and a window. The window's size, position and mode (window, maximized or full screen) are remembered for the next start.
+- **Ctrl+Enter** opens the Terminal tab, and pressing it again goes back to where you were. See "Terminal" below.
+- **Alt+Enter** switches between full screen and a window. By default the tool starts in full screen; turn that off in Settings → WINDOW, and it opens the way it was closed instead (size, position, maximized or full screen).
 - **F1** shows all keyboard shortcuts.
 
 <img width="2027" height="1070" alt="Spotlight search (Ctrl+L)" src="https://github.com/user-attachments/assets/78ccc6b3-8a9d-4301-a0df-8a37c4129ac0" />
+
+### Terminal
+
+The Terminal tab is a PowerShell prompt inside the tool, in the same colour theme. Each terminal tab is its own Windows PowerShell 5.1 session, with its own variables and current folder.
+
+- **Ctrl+Enter:** go to the terminal, and back again.
+- **Ctrl+N:** new terminal tab. **Ctrl+W:** close the tab. **Ctrl+Tab** / **Ctrl+Shift+Tab:** next or previous tab. A middle click on a tab also closes it.
+- **Tab** / **Shift+Tab:** complete commands, parameters and paths. **Up/Down:** command history. **Esc:** clear the line.
+- **Ctrl+C:** stop the running command, or copy selected text. `cls` clears the screen and `exit` closes the tab.
+- It looks like a normal console: output starts at the top and the prompt follows the last output. The prompt and your commands are bold, in the theme's text colour, and so is the cursor.
+- Output, errors (red), warnings and `Write-Host` appear in the order they happen.
+
+Limitations:
+
+- Commands run inside the tool's own process, with the same rights. If the tool runs as administrator, so does the terminal.
+- Interactive input does not work. That includes `Read-Host`, password prompts and programs that wait for you to type.
+- Your PowerShell profile is not loaded.
+- Network traffic from terminal commands shows up in the tool's own usage stats and App connections tab. While a command is running, the pause button does not close the tool's connections.
+
+### Browser
+
+The Browser tab is an ordinary web browser inside the tool, with tabs like the terminal. It uses the Microsoft Edge engine (WebView2). The new-tab page has quick links to speedtest.net, packetlosstest.com and fast.com.
+
+The first time, the tool asks before downloading the WebView2 components: a few small DLLs from Microsoft's official NuGet package, saved in `Libs\WebView2`. They are loaded only if they carry Microsoft's digital signature.
+
+- **Ctrl+N:** new tab. **Ctrl+W:** close the tab. **Ctrl+Tab** / **Ctrl+Shift+Tab:** next or previous tab. A middle click on a tab also closes it.
+- **Alt+D** or **F6:** go to the address bar. A web address opens directly; local addresses like `192.168.1.1` open with `http://`. Anything else is searched on DuckDuckGo.
+- **F5:** reload. Back, forward and "Open in my browser" are in the toolbar.
+- Links that would open a new window open in a new tab instead.
+- Only `http://` and `https://` addresses can be typed in.
+- The browser has its own profile (cookies, history, saved logins) in `%LOCALAPPDATA%\NetworkTool\Browser`, separate from your normal Edge.
+- Like the terminal, it is something you use yourself, so pausing the monitoring does not close it.
 
 ## Requirements
 
 - Windows 10 or 11 with Windows PowerShell 5.1 (built into Windows). PowerShell 7 and macOS/Linux are not supported.
 - **Location permission** for full Wi-Fi details on Windows 11 (Settings → Privacy & security → Location, including "Let desktop apps access your location"). Without it, Windows hides access point details from apps.
-- Microsoft Edge WebView2 Runtime for the built-in web tabs (normally already installed).
+- Microsoft Edge WebView2 Runtime for the Browser tab (normally already installed).
 - Some features work better when run as administrator.
 
 ## Running it

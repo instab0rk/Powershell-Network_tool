@@ -79,7 +79,11 @@ $script:ToolList = @(
     @('syslog', 'Router logs (syslog)'),
     @('schedule', 'Scheduled tasks'),
     @('mtu', 'MTU / fragmentation finder'),
-    @('uptime', 'Device uptime leaderboard')
+    @('uptime', 'Device uptime leaderboard'),
+    @('roam', 'Wi-Fi roaming test'),
+    @('segment', 'VLAN / segmentation check'),
+    @('swports', 'Switch port map (SNMP)'),
+    @('poe', 'PoE power (SNMP)')
 )
 
 # the list on the left is alphabetical
@@ -90,7 +94,10 @@ $script:SchedTools = @(
     @('dnsfilter', 'DNS filtering test', ''), @('exposure', 'What the internet sees', ''), @('shares', 'Shared folders (LAN)', ''),
     @('ipv6', 'IPv6 overview', ''), @('hotspot', 'Hotspot / captive portal check', ''), @('devreview', 'Device security review', ''),
     @('wifilog', 'Wi-Fi drops and roaming', ''), @('bt', 'Bluetooth scan', ''), @('mtu', 'MTU / fragmentation finder', ''), @('snmp', 'SNMP read device', 'device IP'),
-    @('cmds', 'Quick command', 'command name start, then | and target, e.g. ping - 4 pings|192.168.1.1')
+    @('cmds', 'Quick command', 'command name start, then | and target, e.g. ping - 4 pings|192.168.1.1'),
+    @('wake', 'Wake device (Wake-on-LAN + check it came up)', 'MAC address or device name'),
+    @('segment', 'VLAN / segmentation check', 'saved network name (as in Data\Networks)'),
+    @('poe', 'PoE power (SNMP)', 'switch IP')
 )
 $script:SchedRunning = @{}
 $script:SchedTick = [DateTime]::MinValue
@@ -532,16 +539,82 @@ function Test-NtSchedDay {
     ($Days -eq $d)
 }
 
+# Finds a device by MAC or by (part of) its name / label in the inventory: @{ Mac; IP; Name } or $null.
+function Find-NtWakeDevice {
+    param([string]$What)
+    $st = $script:TS
+    $w = $What.Trim()
+    $macT = ($w -replace '[^0-9A-Fa-f]', '')
+    foreach ($e in @($st.Mon.Inventory.Values)) {
+        $mac = [string]$e.Mac
+        if ($mac -eq '') { continue }
+        $nm = [string]$e.Label; if ($nm -eq '') { $nm = [string]$e.Name }
+        if (($macT.Length -eq 12 -and ($mac -replace '[^0-9A-Fa-f]', '') -eq $macT) -or ($w -ne '' -and $nm -like ('*' + $w + '*'))) { return @{ Mac = $mac; IP = [string]$e.IP; Name = $(if ($nm -ne '') { $nm } else { $mac }) } }
+    }
+    if ($macT.Length -eq 12) { return @{ Mac = $w; IP = ''; Name = $w } }
+    $null
+}
+
+# Data\Networks folders other than the connected one: @(@{ Dir; Label })
+function Get-NtOtherNetworks {
+    $st = $script:TS
+    $root = Join-Path ([string]$st.Mon.RootDir) 'Networks'
+    $out = @()
+    if (-not (Test-Path -LiteralPath $root)) { return $out }
+    foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+        if ($d.FullName -eq [string]$st.Mon.DataDir) { continue }
+        $lbl = $d.Name
+        try { $o = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'network.json')) | ConvertFrom-Json; if ([string]$o.Label -ne '') { $lbl = [string]$o.Label } } catch { }
+        $out += @{ Dir = $d.FullName; Label = $lbl }
+    }
+    $out
+}
+
+# "ip|name" targets of a saved network: its router and its known devices.
+function Get-NtNetworkTargets {
+    param([string]$Dir)
+    $t = @()
+    try { $o = [System.IO.File]::ReadAllText((Join-Path $Dir 'network.json')) | ConvertFrom-Json; if ([string]$o.GwIP -ne '') { $t += ('{0}|router' -f $o.GwIP) } } catch { }
+    try {
+        foreach ($e in @(([System.IO.File]::ReadAllText((Join-Path $Dir 'devices.json')) | ConvertFrom-Json) | ForEach-Object { $_ })) {
+            if ([string]$e.IP -eq '') { continue }
+            $nm = [string]$e.Label; if ($nm -eq '') { $nm = [string]$e.Name }; if ($nm -eq '') { $nm = [string]$e.Vendor }
+            $t += ('{0}|{1}' -f $e.IP, ($nm -replace '\|', '/'))
+        }
+    } catch { }
+    @($t | Select-Object -Unique)
+}
+
 # Starts one scheduled task in the background (fills the tool's inputs without switching panels).
 function Start-NtScheduled {
     param($S)
     $key = [string]$S.Tool
+    if ($key -eq 'wake') {
+        if (Test-NtToolJob 'wake') { return }
+        $d = Find-NtWakeDevice ([string]$S.Target)
+        if ($null -eq $d) { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled: wake "{0}" - no such device or MAC' -f $S.Target); return }
+        $script:SchedRunning['wake'] = (Get-NtSchedText $S)
+        Add-NtToolOutput 'wol' ''
+        Start-NtToolJob 'wake' 'wol' 'Invoke-NtWakeAndVerify' @{ Mac = $d.Mac; IP = $d.IP; Name = $d.Name; Broadcasts = [string[]]@(Get-NtBroadcasts); WaitSec = 180 }
+        return
+    }
+    if ($key -eq 'segment') {
+        $ui = $script:UI['segment']
+        $hit = @(Get-NtOtherNetworks | Where-Object { [string]$_.Label -like ('*' + [string]$S.Target + '*') })
+        if ($hit.Count -eq 0) { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled: segmentation check - no saved network "{0}"' -f $S.Target); return }
+        if (Test-NtToolJob 'segment') { return }
+        $script:SchedRunning['segment'] = (Get-NtSchedText $S)
+        $ui.Out.Clear()
+        Start-NtToolJob 'segment' 'segment' 'Invoke-NtToolSegment' @{ Targets = [string[]](Get-NtNetworkTargets $hit[0].Dir); What = [string]$hit[0].Label }
+        return
+    }
     $ui = $script:UI[$key]
     if ($null -eq $ui) { return }
     $jobKey = $key
     if (Test-NtToolJob $jobKey) { Write-NtLog -Level Warn -Message ('Scheduled {0}: still running from before, skipped' -f $key); return }
     switch ($key) {
         'snmp' { $ui.Target.Text = [string]$S.Target }
+        'poe' { $ui.Target.Text = [string]$S.Target }
         'cmds' {
             $p = ([string]$S.Target).Split('|', 2)
             $idx = -1
@@ -568,6 +641,13 @@ function Complete-NtScheduled {
         $f = Get-NtDataFile -State $script:TS -Name 'scheduled.log'
         if ($f) { [System.IO.File]::AppendAllText($f, ('=== {0}  {1}{2}{3}{2}{2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm'), $name, [Environment]::NewLine, $txt.TrimEnd())) }
     } catch { }
+    if ($JobKey -eq 'wake') {
+        $res = [string]$Job.Sync.Result
+        if ($res -eq 'down') { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled: {0} - the device did NOT wake up' -f $name); return }
+        Add-NtAlert -State $script:TS -Level 'info' -Text ('Scheduled: {0} - {1}' -f $name, $(if ($res -eq 'already') { 'it was already awake' } elseif ($res -eq 'up') { 'it woke up' } else { 'magic packet sent' }))
+        return
+    }
+    if ($JobKey -eq 'segment' -and $txt -match 'NOT isolated') { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled: {0} - networks are NOT isolated (see Tools -> VLAN / segmentation check)' -f $name); return }
     Add-NtAlert -State $script:TS -Level 'info' -Text ('Scheduled: {0} finished (Tools -> Scheduled tasks -> Open results log)' -f $name)
 }
 
@@ -616,6 +696,16 @@ function Invoke-NtToolAction {
     switch ($Key) {
         'wol' {
             if ($Action -eq 'refresh') { Set-NtComboItems $ui.Device (Get-NtToolDevices -IncludeOffline $true); return }
+            if ($Action -eq 'check') {
+                $mac = ([string]$ui.Mac.Text).Trim()
+                if ($mac -eq '') { Add-NtToolOutput $Key 'Pick a device or type its MAC address first.'; return }
+                $d = Find-NtWakeDevice $mac
+                $ip = ''; $nm = $mac
+                if ($null -ne $d) { $ip = [string]$d.IP; $nm = [string]$d.Name }
+                if ([string]$ui.Device.Text -match '^(\d{1,3}(?:\.\d{1,3}){3})') { $ip = $Matches[1] }
+                Start-NtToolJob 'wake' 'wol' 'Invoke-NtWakeAndVerify' @{ Mac = $mac; IP = $ip; Name = $nm; Broadcasts = [string[]]@(Get-NtBroadcasts); WaitSec = 180 }
+                return
+            }
             $mac = ([string]$ui.Mac.Text).Trim()
             if ($mac -eq '') { Add-NtToolOutput $Key 'Pick a device or type its MAC address first.'; return }
             Add-NtToolOutput $Key ('{0}  {1}' -f (Get-Date).ToString('HH:mm:ss'), (Send-NtWakeOnLan -Mac $mac -Broadcasts (Get-NtBroadcasts)))
@@ -750,6 +840,58 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'roam' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'roam'; return }
+            if ($Action -eq 'spot') {
+                $spot = ([string]$ui.Spot.Text).Trim()
+                if ($script:Jobs.ContainsKey('roam')) { $script:Jobs['roam'].Sync.Spot = $spot }
+                return
+            }
+            if ([string]$st.GwIP -eq '') { Add-NtToolOutput 'roam' 'No router found yet - wait for the first scan.'; return }
+            $ui.Out.Clear()
+            $log = Get-NtDataFile -State $st -Name ('roaming-{0}.csv' -f (Get-Date).ToString('yyyy-MM-dd_HHmm'))
+            Start-NtToolJob 'roam' $Key 'Invoke-NtToolRoam' @{ Gateway = [string]$st.GwIP; LogFile = [string]$log }
+            if ($script:Jobs.ContainsKey('roam')) { $script:Jobs['roam'].Sync.Spot = ([string]$ui.Spot.Text).Trim() }
+        }
+        'segment' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'segment'; return }
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Net ([string[]]@(Get-NtOtherNetworks | ForEach-Object { [string]$_.Label })); if ($ui.Net.Items.Count -gt 0 -and $ui.Net.SelectedIndex -lt 0) { $ui.Net.SelectedIndex = 0 }; return }
+            $targets = @()
+            $what = ''
+            $nets = @(Get-NtOtherNetworks)
+            $i = $ui.Net.SelectedIndex
+            if ($i -ge 0 -and $i -lt $nets.Count) { $targets += @(Get-NtNetworkTargets $nets[$i].Dir); $what = [string]$nets[$i].Label }
+            foreach ($x in (([string]$ui.Extra.Text) -split '[,; ]+')) { if ($x -match '^\d{1,3}(\.\d{1,3}){3}$') { $targets += ('{0}|' -f $x) } }
+            if ($targets.Count -eq 0) { Add-NtToolOutput 'segment' 'Pick a saved network (its router and known devices are tested) and / or type IP addresses.'; return }
+            if ($what -eq '') { $what = 'the addresses you typed' }
+            $ui.Out.Clear()
+            Start-NtToolJob 'segment' $Key 'Invoke-NtToolSegment' @{ Targets = [string[]]$targets; What = $what }
+        }
+        'swports' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'swports'; return }
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Target (Get-NtToolDevices); return }
+            $t = ([string]$ui.Target.Text).Split('|')[0].Trim()
+            if ($t -notmatch '^[A-Za-z0-9\.\-]+$') { Add-NtToolOutput 'swports' 'Pick the switch or type its IP address.'; return }
+            $comm = ([string]$ui.Community.Text).Trim(); if ($comm -eq '') { $comm = 'public' }
+            $known = @()
+            foreach ($d in @(Get-NtToolDevices -IncludeOffline $true)) { $p = ([string]$d).Split('|'); if ($p.Count -ge 3 -and $p[2].Trim() -ne '') { $known += ('{0}|{1}|{2}' -f $p[2].Trim(), $p[1].Trim(), $p[0].Trim()) } }
+            $ui.Out.Clear()
+            Start-NtToolJob 'swports' $Key 'Invoke-NtToolSwitchPorts' @{ Target = $t; Community = $comm; Known = [string[]]$known }
+        }
+        'poe' {
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Target (Get-NtToolDevices); return }
+            $t = ([string]$ui.Target.Text).Split('|')[0].Trim()
+            if ($t -notmatch '^[A-Za-z0-9\.\-]+$') { Add-NtToolOutput 'poe' 'Pick the switch or type its IP address.'; return }
+            $comm = ([string]$ui.Community.Text).Trim(); if ($comm -eq '') { $comm = 'public' }
+            if ($Action -eq 'watch') {
+                $st.Settings['PoeWatch'] = $true; $st.Settings['PoeHost'] = $t; $st.Settings['PoeCommunity'] = $comm
+                try { Save-NtAppSettings -State $st } catch { }
+                Add-NtToolOutput 'poe' ('PoE watch is on for {0}: checked every {1} min, alerts when a port stops delivering power (Settings -> POE WATCH).' -f $t, $st.Settings['PoeMinutes'])
+                return
+            }
+            $ui.Out.Clear()
+            Start-NtToolJob 'poe' $Key 'Invoke-NtToolPoe' @{ Target = $t; Community = $comm }
         }
         'mtu' {
             if ($Action -eq 'stop') { Stop-NtToolJob 'mtu'; return }
@@ -1532,7 +1674,7 @@ function New-NtToolsTab {
         try { if ([string]$sender.SelectedItem -match '(([0-9A-Fa-f]{2}[-:]){5}[0-9A-Fa-f]{2})\s*$') { $script:UI['wol'].Mac.Text = $Matches[1] } } catch { }
     })
     $u.Mac = New-NtTBox '' 160
-    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Device'), $u.Device, (New-NtTButton 'Refresh' 'wol' 'refresh'), (New-NtTLabel 'MAC'), $u.Mac, (New-NtTButton 'Wake up' 'wol' 'run')))
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Device'), $u.Device, (New-NtTButton 'Refresh' 'wol' 'refresh'), (New-NtTLabel 'MAC'), $u.Mac, (New-NtTButton 'Wake up' 'wol' 'run'), (New-NtTButton 'Wake + check it came up' 'wol' 'check')))
     $script:UI['wol'] = $u
 
     # ---- Port scan
@@ -1735,6 +1877,34 @@ function New-NtToolsTab {
     $u.Out.BringToFront()
     $script:UI['wifiqr'] = $u
 
+    # ---- Wi-Fi roaming test
+    $u = New-NtToolPanel 'roam' 'Wi-Fi roaming test' 'Walk through the house with the laptop while this runs: it shows which access point / band / channel you are on, the signal, and for every switch of access point (handover) how long the connection stalled. Type where you are and press "Mark spot" as you go. Saved as roaming-*.csv.'
+    $u.Spot = New-NtTBox '' 180
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Start' 'roam' 'run'), (New-NtTButton 'Stop' 'roam' 'stop'), (New-NtTLabel 'Where am I'), $u.Spot, (New-NtTButton 'Mark spot' 'roam' 'spot')))
+    $u.Spot.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $e.SuppressKeyPress = $true; try { Invoke-NtToolAction -Key 'roam' -Action 'spot' } catch { } } })
+    $script:UI['roam'] = $u
+
+    # ---- VLAN / segmentation check
+    $u = New-NtToolPanel 'segment' 'VLAN / segmentation check' 'Is your guest / IoT network really separated? Connect this PC to one network and test whether the devices of another saved network (its router and known devices) or typed addresses can be reached. Ping and plain TCP connects only.'
+    $u.Net = New-NtTCombo -Width 260
+    $u.Extra = New-NtTBox '' 220
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Saved network'), $u.Net, (New-NtTButton 'Refresh' 'segment' 'refresh'), (New-NtTLabel 'and / or IPs'), $u.Extra, (New-NtTButton 'Test' 'segment' 'run'), (New-NtTButton 'Stop' 'segment' 'stop')))
+    $script:UI['segment'] = $u
+
+    # ---- Switch port map
+    $u = New-NtToolPanel 'swports' 'Switch port map (SNMP)' 'For managed switches with SNMP: every port with state, speed, description and errors, and which devices are plugged into it (from the switch''s MAC table, matched with known devices) plus LLDP neighbours (other switches, access points).'
+    $u.Target = New-NtTCombo -Width 300 -Editable $true
+    $u.Community = New-NtTBox 'public' 100
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Switch'), $u.Target, (New-NtTButton 'Devices' 'swports' 'refresh'), (New-NtTLabel 'Community'), $u.Community, (New-NtTButton 'Map ports' 'swports' 'run'), (New-NtTButton 'Stop' 'swports' 'stop')))
+    $script:UI['swports'] = $u
+
+    # ---- PoE
+    $u = New-NtToolPanel 'poe' 'PoE power (SNMP)' 'Power over Ethernet on a managed switch: power budget and use, and per port whether it powers a device (camera, access point, phone), its class and watts. "Watch this switch" alerts when a port stops delivering power.'
+    $u.Target = New-NtTCombo -Width 300 -Editable $true
+    $u.Community = New-NtTBox 'public' 100
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Switch'), $u.Target, (New-NtTButton 'Devices' 'poe' 'refresh'), (New-NtTLabel 'Community'), $u.Community, (New-NtTButton 'Read PoE' 'poe' 'run'), (New-NtTButton 'Watch this switch' 'poe' 'watch')))
+    $script:UI['poe'] = $u
+
     # ---- MTU
     $u = New-NtToolPanel 'mtu' 'MTU / fragmentation finder' 'Finds the biggest packet that reaches the router and the internet in one piece (don''t-fragment pings). A too-small or broken path MTU makes VPNs, games, VoIP or some web pages stall; the tool says what to set.'
     $u.Target = New-NtTBox '' 200
@@ -1892,6 +2062,9 @@ function Show-NtToolPanel {
         'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
         'spikes' { try { Invoke-NtToolAction -Key 'spikes' -Action 'run' } catch { } }
         'uptime' { try { Invoke-NtToolAction -Key 'uptime' -Action 'run' } catch { } }
+        'segment' { if ($ui.Net.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'segment' -Action 'refresh' } catch { } } }
+        'swports' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
+        'poe' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices); if ([string]$script:TS.Settings['PoeHost'] -ne '') { $ui.Target.Text = [string]$script:TS.Settings['PoeHost'] } } }
         'syslog' { $script:SyslogShownVer = -1; try { Update-NtSyslogPanel -Force $true } catch { } }
         'schedule' { try { Show-NtSchedules } catch { } }
         'wifiqr' { if ($ui.Profile.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'wifiqr' -Action 'refresh' } catch { } } }

@@ -8,6 +8,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameChecking
 
 if (-not ('NtPcapV1' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -775,6 +776,316 @@ function Invoke-NtToolMtu {
     Write-NtToolLine $Sync 'MTU = biggest IP packet; ping payload = MTU - 28 bytes of IP and ICMP headers. Games, VoIP and VPNs are the usual victims of a too-small or broken MTU.'
 }
 
+# ============================================================================ Wi-Fi roaming test
+
+# Walk around while this runs: pings the router 4x a second and reads the Wi-Fi link every second.
+# Logs which access point (BSSID), band and channel the PC is on, the signal, and for every switch
+# of access point (handover) how long the connection stalled. $Sync.Spot = where you are now
+# (set from the GUI). Writes every second to $LogFile (CSV). Live view in $Sync.Table.
+function Invoke-NtToolRoam {
+    [CmdletBinding()]
+    param($Sync, [string]$Gateway = '', [string]$LogFile = '')
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    $hist = New-Object System.Collections.ArrayList          # @(time, ok, ms) of the last ~60 s
+    $hand = New-Object System.Collections.ArrayList
+    $perAp = @{}
+    $cur = $null; $since = Get-Date
+    $pending = $null
+    $start = Get-Date
+    $lastWifi = [DateTime]::MinValue
+    $w = $null
+    $disc = 0
+    if ($LogFile -ne '') { try { if (-not (Test-Path -LiteralPath $LogFile)) { [System.IO.File]::WriteAllText($LogFile, ('Time,Spot,SSID,BSSID,Band,Channel,Signal,RxMbps,TxMbps,PingMs' + [Environment]::NewLine)) } } catch { $LogFile = '' } }
+    $sb = New-Object System.Text.StringBuilder
+    while (-not $Sync.Cancel) {
+        $now = Get-Date
+        # ping the router (250 ms budget)
+        $ok = $false; $ms = -1
+        if ($Gateway -ne '') {
+            try { $r = $ping.Send($Gateway, 250); if ([string]$r.Status -eq 'Success') { $ok = $true; $ms = [int]$r.RoundtripTime } } catch { }
+        }
+        [void]$hist.Add(@($now, $ok, $ms))
+        while ($hist.Count -gt 0 -and ($now - [DateTime]$hist[0][0]).TotalSeconds -gt 60) { $hist.RemoveAt(0) }
+        # Wi-Fi link once a second
+        if (($now - $lastWifi).TotalMilliseconds -ge 950) {
+            $lastWifi = $now
+            try { $w = Get-NtWifiSummary (Get-NtWifiInfo) } catch { $w = $null }
+            $b = ''
+            if ($null -ne $w) { $b = ([string]$w.BSSID).ToLower() }
+            if ($b -eq '') { if ($null -ne $cur) { $disc++ } }
+            if ($b -ne '' -and $null -ne $cur -and $b -ne [string]$cur.Bssid) {
+                $pending = @{ T = $now; From = $cur; To = @{ Bssid = $b; Band = [string]$w.Band; Channel = [int]$w.Channel; Signal = [int]$w.Signal }; Spot = [string]$Sync.Spot }
+            }
+            if ($b -ne '') {
+                if ($null -eq $cur -or $b -ne [string]$cur.Bssid) { $since = $now }
+                $cur = @{ Bssid = $b; Band = [string]$w.Band; Channel = [int]$w.Channel; Signal = [int]$w.Signal; Ssid = [string]$w.SSID }
+                if (-not $perAp.ContainsKey($b)) { $perAp[$b] = @{ Sec = 0; SigSum = 0; Band = [string]$w.Band; Channel = [int]$w.Channel; Spots = @{} } }
+                $pa = $perAp[$b]; $pa.Sec++; $pa.SigSum += [int]$w.Signal; if ([string]$Sync.Spot -ne '') { $pa.Spots[[string]$Sync.Spot] = $true }
+            }
+            if ($LogFile -ne '' -and $b -ne '') {
+                try { [System.IO.File]::AppendAllText($LogFile, ('{0},"{1}","{2}",{3},{4},{5},{6},{7},{8},{9}{10}' -f $now.ToString('yyyy-MM-dd HH:mm:ss'), ([string]$Sync.Spot -replace '"', ''), ([string]$w.SSID -replace '"', ''), $b, $w.Band, $w.Channel, $w.Signal, $w.Rx, $w.Tx, $ms, [Environment]::NewLine)) } catch { }
+            }
+            # a handover is measured 3 s after it: longest run of failed pings around it
+            if ($null -ne $pending -and ($now - [DateTime]$pending.T).TotalSeconds -ge 3) {
+                $run = 0; $best = 0
+                foreach ($h in $hist) {
+                    $dt = ([DateTime]$h[0] - [DateTime]$pending.T).TotalSeconds
+                    if ($dt -lt -4 -or $dt -gt 3) { continue }
+                    if (-not [bool]$h[1]) { $run++; if ($run -gt $best) { $best = $run } } else { $run = 0 }
+                }
+                $pending.GapMs = $best * 250
+                [void]$hand.Insert(0, $pending)
+                $pending = $null
+            }
+            # live view
+            [void]$sb.Clear()
+            [void]$sb.AppendLine(('WI-FI ROAMING TEST   running {0:mm\:ss}   spot: {1}' -f ($now - $start), $(if ([string]$Sync.Spot -ne '') { $Sync.Spot } else { '(none - type where you are and press "Mark spot")' })))
+            [void]$sb.AppendLine('Walk around slowly; the PC switches access point (handover) when another one is better. Stop when done.')
+            [void]$sb.AppendLine('')
+            if ($null -ne $cur -and $null -ne $w -and [string]$w.BSSID -ne '') {
+                $bar = ('#' * [int]([Math]::Max(0, [int]$w.Signal) / 5)).PadRight(20, '.')
+                [void]$sb.AppendLine(('NOW   {0}   AP {1}   {2} ch {3}   signal {4,3}% {5}   {6}/{7} Mbit/s   router ping {8}' -f $cur.Ssid, $cur.Bssid, $cur.Band, $cur.Channel, $w.Signal, $bar, $w.Rx, $w.Tx, $(if ($ok) { "$ms ms" } else { 'LOST' })))
+                [void]$sb.AppendLine(('      on this access point for {0:N0} s' -f ($now - $since).TotalSeconds))
+            } else { [void]$sb.AppendLine('NOW   not connected to Wi-Fi') }
+            $lost = @($hist | Where-Object { ($now - [DateTime]$_[0]).TotalSeconds -le 10 -and -not [bool]$_[1] }).Count
+            $all10 = @($hist | Where-Object { ($now - [DateTime]$_[0]).TotalSeconds -le 10 }).Count
+            if ($all10 -gt 0 -and $Gateway -ne '') { [void]$sb.AppendLine(('      router pings lost in the last 10 s: {0} of {1}' -f $lost, $all10)) }
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine(('HANDOVERS ({0})   disconnects: {1}' -f $hand.Count, $disc))
+            if ($hand.Count -eq 0) { [void]$sb.AppendLine('  none yet') }
+            foreach ($h in ($hand | Select-Object -First 25)) {
+                $verdict = 'smooth'
+                if ($h.GapMs -ge 1000) { $verdict = 'SLOW - calls / games would drop' } elseif ($h.GapMs -ge 250) { $verdict = 'short hiccup' }
+                [void]$sb.AppendLine(('  {0}  {1,-14} {2} ({3} ch{4}, {5}%)  ->  {6} ({7} ch{8}, {9}%)   gap {10,5} ms  {11}' -f ([DateTime]$h.T).ToString('HH:mm:ss'), $(if ($h.Spot) { $h.Spot } else { '-' }), $h.From.Bssid, $h.From.Band, $h.From.Channel, $h.From.Signal, $h.To.Bssid, $h.To.Band, $h.To.Channel, $h.To.Signal, $h.GapMs, $verdict))
+            }
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('ACCESS POINTS USED')
+            foreach ($k in @($perAp.Keys | Sort-Object { -$perAp[$_].Sec })) {
+                $pa = $perAp[$k]
+                [void]$sb.AppendLine(('  {0}  {1} ch {2,-4} {3,5} s   avg signal {4,3}%   spots: {5}' -f $k, $pa.Band, $pa.Channel, $pa.Sec, [int]($pa.SigSum / [Math]::Max(1, $pa.Sec)), ((@($pa.Spots.Keys) -join ', '))))
+            }
+            [void]$sb.AppendLine('')
+            [void]$sb.AppendLine('Tips: a handover gap above 1 s, or the PC clinging to a weak AP (signal < 40%) while a better one is near, points to roaming settings: turn on 802.11k/v/r ("fast roaming") on the mesh / access points, and try a higher "Roaming aggressiveness" in the Wi-Fi adapter''s advanced settings (Device Manager).')
+            if ($LogFile -ne '') { [void]$sb.AppendLine(('Saved every second to {0}' -f $LogFile)) }
+            $Sync.Table = $sb.ToString()
+        }
+        $left = 250 - [int]((Get-Date) - $now).TotalMilliseconds
+        if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+    }
+    $ping.Dispose()
+}
+
+# ============================================================================ VLAN / segmentation check
+
+# From this PC: can devices of another network (e.g. the main LAN, seen from the guest / IoT
+# network) be reached? Only ping and plain TCP connects to common service ports - nothing more.
+# $Targets: "ip|name" lines.
+function Invoke-NtToolSegment {
+    [CmdletBinding()]
+    param($Sync, [string[]]$Targets = @(), [string]$What = 'the other network')
+    $ports = @(22, 23, 53, 80, 443, 445, 554, 1883, 3389, 5000, 8080, 8123, 8443, 9100)
+    Write-NtToolLine $Sync ('SEGMENTATION CHECK: can this PC reach {0}?' -f $What)
+    Write-NtToolLine $Sync ('Pings each address and tries TCP ports {0}. Nothing else is sent.' -f ($ports -join ', '))
+    Write-NtToolLine $Sync ''
+    $reach = 0; $n = 0
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    try {
+        foreach ($t in $Targets) {
+            if ($Sync.Cancel) { return }
+            $p = ([string]$t).Split('|')
+            $ip = $p[0].Trim()
+            if ($ip -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { continue }
+            $n++
+            $nm = $(if ($p.Count -gt 1) { $p[1].Trim() } else { '' })
+            $pingOk = $false
+            try { $pingOk = ([string]$ping.Send($ip, 700).Status -eq 'Success') } catch { }
+            # all ports at once
+            $conns = @()
+            foreach ($port in $ports) {
+                $c = New-Object System.Net.Sockets.TcpClient
+                try { $iar = $c.BeginConnect($ip, $port, $null, $null); $conns += ,@($port, $c, $iar) } catch { $c.Close() }
+            }
+            Start-Sleep -Milliseconds 900
+            $open = @()
+            foreach ($x in $conns) { try { if ($x[2].IsCompleted -and $x[1].Connected) { $open += $x[0] } } catch { } finally { $x[1].Close() } }
+            $hit = ($pingOk -or $open.Count -gt 0)
+            if ($hit) { $reach++ }
+            Write-NtToolLine $Sync ('  {0,-15} {1,-30} {2,-10} {3}' -f $ip, $(if ($nm.Length -gt 30) { $nm.Substring(0, 29) + '~' } else { $nm }), $(if ($hit) { 'REACHABLE' } else { 'blocked' }), $(if ($open.Count -gt 0) { 'open: ' + ($open -join ', ') } elseif ($pingOk) { 'answers ping' } else { '' }))
+        }
+    } finally { $ping.Dispose() }
+    Write-NtToolLine $Sync ''
+    if ($n -eq 0) { Write-NtToolLine $Sync 'Nothing to test - no addresses.'; return }
+    if ($reach -eq 0) { Write-NtToolLine $Sync ('VERDICT: isolated. None of the {0} addresses answered from here.' -f $n) }
+    else {
+        Write-NtToolLine $Sync ('VERDICT: NOT isolated - {0} of {1} addresses can be reached from this network.' -f $reach, $n)
+        Write-NtToolLine $Sync '  If this PC is on the guest or IoT network, those devices are exposed to everything on it. Turn on "guest isolation" / "AP isolation", or firewall rules between the VLANs in the router (allow only what is needed, e.g. Home Assistant -> IoT).'
+    }
+    Write-NtToolLine $Sync 'Note: "blocked" can also mean the device is off or has its own firewall; a reachable router address is normal for its own network.'
+}
+
+# ============================================================================ wake + check
+
+# Sends Wake-on-LAN and waits until the device answers ping (or $WaitSec passes).
+# $Sync.Result: 'up', 'already' or 'down'.
+function Invoke-NtWakeAndVerify {
+    [CmdletBinding()]
+    param($Sync, [string]$Mac, [string]$IP = '', [string]$Name = '', [string[]]$Broadcasts = @(), [int]$WaitSec = 180)
+    $who = $(if ($Name -ne '') { $Name } else { $Mac })
+    $ping = New-Object System.Net.NetworkInformation.Ping
+    try {
+        if ($IP -ne '') {
+            try { if ([string]$ping.Send($IP, 800).Status -eq 'Success') { Write-NtToolLine $Sync ('{0}  {1} ({2}) is already awake.' -f (Get-Date).ToString('HH:mm:ss'), $who, $IP); $Sync.Result = 'already'; return } } catch { }
+        }
+        try { Write-NtToolLine $Sync ('{0}  {1}' -f (Get-Date).ToString('HH:mm:ss'), (Send-NtWakeOnLan -Mac $Mac -Broadcasts $Broadcasts)) } catch { Write-NtToolLine $Sync ('ERROR: ' + $_.Exception.Message); $Sync.Result = 'down'; return }
+        if ($IP -eq '') { Write-NtToolLine $Sync '  (no known IP address - cannot check that it woke up)'; $Sync.Result = 'sent'; return }
+        Write-NtToolLine $Sync ('  waiting up to {0} s for {1} to answer...' -f $WaitSec, $IP)
+        $t0 = Get-Date
+        $resent = $false
+        while (((Get-Date) - $t0).TotalSeconds -lt $WaitSec -and -not $Sync.Cancel) {
+            try { if ([string]$ping.Send($IP, 900).Status -eq 'Success') { Write-NtToolLine $Sync ('{0}  {1} is up after {2:N0} s.' -f (Get-Date).ToString('HH:mm:ss'), $who, ((Get-Date) - $t0).TotalSeconds); $Sync.Result = 'up'; return } } catch { }
+            if (-not $resent -and ((Get-Date) - $t0).TotalSeconds -ge 30) { $resent = $true; try { [void](Send-NtWakeOnLan -Mac $Mac -Broadcasts $Broadcasts) } catch { } }
+            Start-Sleep -Milliseconds 1500
+        }
+        Write-NtToolLine $Sync ('{0}  {1} did NOT answer within {2} s. Check that Wake-on-LAN is enabled in its BIOS / network adapter, and that it is wired (most devices cannot wake over Wi-Fi).' -f (Get-Date).ToString('HH:mm:ss'), $who, $WaitSec)
+        $Sync.Result = 'down'
+    } finally { $ping.Dispose() }
+}
+
+# ============================================================================ switch port map (SNMP)
+
+function ConvertFrom-NtOidMac {
+    param([string]$Tail)
+    $p = $Tail.Split('.')
+    if ($p.Count -lt 6) { return '' }
+    (($p[($p.Count - 6)..($p.Count - 1)] | ForEach-Object { '{0:X2}' -f [int]$_ }) -join '-')
+}
+
+# Which device is plugged into which port of a managed switch: port names, state, speed,
+# description, errors, the MAC addresses the switch learned on each port (matched with known
+# devices) and LLDP neighbours (uplinks). $Known: "MAC|name|ip" lines.
+function Invoke-NtToolSwitchPorts {
+    [CmdletBinding()]
+    param($Sync, [string]$Target, [string]$Community = 'public', [string[]]$Known = @())
+    Write-NtToolLine $Sync ('SWITCH PORT MAP  {0}  (SNMP v2c "{1}", read-only)' -f $Target, $Community)
+    $sys = $null
+    try { $sys = [NtSnmpV1]::Request($Target, $Community, [string[]]@('1.3.6.1.2.1.1.5.0', '1.3.6.1.2.1.1.1.0'), $false, 2500) } catch { }
+    if ($null -eq $sys) { Write-NtToolLine $Sync 'No SNMP answer. Turn on SNMP (v2c, read-only) on the switch, or check the community name.'; return }
+    Write-NtToolLine $Sync ('{0}  -  {1}' -f $sys[0][2], (([string]$sys[1][2]) -replace '\s+', ' '))
+    Write-NtToolLine $Sync 'Reading ports and MAC table...'
+    $names = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.31.1.1.1.1' 200
+    if ($names.Count -eq 0) { $names = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.2.2.1.2' 200 }
+    $alias = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.31.1.1.1.18' 200
+    $oper = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.2.2.1.8' 200
+    $speed = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.31.1.1.1.15' 200
+    $inErr = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.2.2.1.14' 200
+    $outErr = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.2.2.1.20' 200
+    $iftype = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.2.2.1.3' 200
+    if ($Sync.Cancel) { return }
+    # bridge port -> ifIndex
+    $bp = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.17.1.4.1.2' 200
+    $toIf = { param($port) if ($bp.Contains([string]$port)) { [string]$bp[[string]$port] } else { [string]$port } }
+    # learned MACs: Q-BRIDGE first (VLAN aware), else the old BRIDGE-MIB table
+    $macs = @{}
+    $q = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.17.7.1.2.2.1.2' 4000
+    foreach ($k in $q.Keys) { $m = ConvertFrom-NtOidMac $k; if ($m -ne '' -and [string]$q[$k] -ne '0') { $macs[$m] = & $toIf $q[$k] } }
+    if ($macs.Count -eq 0) {
+        $d = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.17.4.3.1.2' 4000
+        foreach ($k in $d.Keys) { $m = ConvertFrom-NtOidMac $k; if ($m -ne '' -and [string]$d[$k] -ne '0') { $macs[$m] = & $toIf $d[$k] } }
+    }
+    if ($Sync.Cancel) { return }
+    # LLDP neighbours (other switches, access points)
+    $lldp = @{}
+    $ln = Get-NtSnmpColumn $Target $Community '1.0.8802.1.1.2.1.4.1.1.9' 200
+    foreach ($k in $ln.Keys) { $pp = $k.Split('.'); if ($pp.Count -ge 3) { $lldp[(& $toIf $pp[1])] = [string]$ln[$k] } }
+    $kn = @{}
+    foreach ($line in $Known) { $p = ([string]$line).Split('|'); if ($p.Count -ge 2) { $kn[$p[0].ToUpper().Replace(':', '-')] = ('{0} ({1})' -f $p[1], $(if ($p.Count -gt 2) { $p[2] } else { '' })) } }
+    $byIf = @{}
+    foreach ($m in $macs.Keys) { $i = [string]$macs[$m]; if (-not $byIf.ContainsKey($i)) { $byIf[$i] = New-Object System.Collections.ArrayList }; [void]$byIf[$i].Add($m) }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0,-14} {1,-5} {2,9} {3,7}  {4,-22} {5}' -f 'PORT', 'STATE', 'SPEED', 'ERRORS', 'DESCRIPTION', 'CONNECTED')
+    $shown = 0
+    foreach ($idx in $names.Keys) {
+        # physical ports only (ethernetCsmacd = 6, gigabit / 10G = 6 / 117)
+        if ($iftype.Count -gt 0 -and [string]$iftype[$idx] -notin '6', '117', '62', '69') { continue }
+        $st = switch ([string]$oper[$idx]) { '1' { 'up' } '2' { 'down' } default { '?' } }
+        $sp = ''
+        try { $v = [double]$speed[$idx]; if ($v -ge 1000) { $sp = ('{0:0.#} Gbps' -f ($v / 1000)) } elseif ($v -gt 0) { $sp = ('{0} Mbps' -f $v) } } catch { }
+        $err = 0
+        try { $err = [long]$inErr[$idx] + [long]$outErr[$idx] } catch { }
+        $who = @()
+        if ($lldp.ContainsKey([string]$idx)) { $who += ('LLDP: ' + $lldp[[string]$idx]) }
+        $list = @()
+        if ($byIf.ContainsKey([string]$idx)) { $list = @($byIf[[string]$idx]) }
+        if ($list.Count -gt 4) { $who += ('{0} MACs - uplink or another switch / access point' -f $list.Count) }
+        else { foreach ($m in $list) { if ($kn.ContainsKey($m)) { $who += $kn[$m] } else { $who += $m } } }
+        $desc = [string]$alias[$idx]; if ($desc.Length -gt 22) { $desc = $desc.Substring(0, 21) + '~' }
+        $nm = [string]$names[$idx]; if ($nm.Length -gt 14) { $nm = $nm.Substring(0, 13) + '~' }
+        Write-NtToolLine $Sync ('{0,-14} {1,-5} {2,9} {3,7}  {4,-22} {5}' -f $nm, $st, $sp, $(if ($err -gt 0) { $err } else { '' }), $desc, ($who -join '; '))
+        $shown++
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0} port(s), {1} learned MAC address(es).' -f $shown, $macs.Count)
+    if ($macs.Count -eq 0) { Write-NtToolLine $Sync 'The switch did not share its MAC table (some cheap "smart" switches do not) - only port states are shown.' }
+    Write-NtToolLine $Sync 'Errors on a port that keep rising = bad cable, bad connector or a duplex mismatch. 100 Mbps on a gigabit device = often a damaged cable (only 2 of 4 pairs work).'
+}
+
+# ============================================================================ PoE (SNMP, POWER-ETHERNET-MIB)
+
+# Power over Ethernet state of a switch: total budget and use, and per port whether it delivers
+# power, its class and (Cisco) the watts. Returns @{ Ok; Error; Name; BudgetW; UsedW; Ports }.
+function Get-NtPoeData {
+    [CmdletBinding()]
+    param($Sync = $null, [string]$Target, [string]$Community = 'public')
+    $r = @{ Ok = $false; Error = ''; Name = ''; BudgetW = -1; UsedW = -1; Ports = @(); Target = $Target }
+    $sys = $null
+    try { $sys = [NtSnmpV1]::Request($Target, $Community, [string[]]@('1.3.6.1.2.1.1.5.0'), $false, 2500) } catch { }
+    if ($null -eq $sys) { $r.Error = 'no SNMP answer'; return $r }
+    $r.Name = [string]$sys[0][2]
+    $det = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.105.1.1.1.6' 200
+    if ($det.Count -eq 0) { $r.Error = 'the switch does not report PoE (no POWER-ETHERNET-MIB)'; return $r }
+    $cls = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.105.1.1.1.10' 200
+    $bud = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.105.1.3.1.1.2' 8
+    $use = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.105.1.3.1.1.4' 8
+    try { if ($bud.Count -gt 0) { $r.BudgetW = [int](@($bud.Values)[0]) } } catch { }
+    try { if ($use.Count -gt 0) { $r.UsedW = [int](@($use.Values)[0]) } } catch { }
+    $mw = Get-NtSnmpColumn $Target $Community '1.3.6.1.4.1.9.9.402.1.2.1.10' 200      # Cisco: mW per port
+    $names = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.31.1.1.1.1' 200
+    $alias = Get-NtSnmpColumn $Target $Community '1.3.6.1.2.1.31.1.1.1.18' 200
+    $ports = @()
+    foreach ($k in $det.Keys) {
+        $port = ([string]$k).Split('.')[-1]
+        $st = switch ([string]$det[$k]) { '1' { 'disabled' } '2' { 'searching' } '3' { 'delivering' } '4' { 'FAULT' } '5' { 'test' } '6' { 'FAULT (other)' } default { [string]$det[$k] } }
+        $w = -1.0
+        if ($mw.Contains([string]$k)) { try { $w = [double]$mw[[string]$k] / 1000 } catch { } }
+        $nm = ''; if ($names.Contains($port)) { $nm = [string]$names[$port] }
+        $al = ''; if ($alias.Contains($port)) { $al = [string]$alias[$port] }
+        $ports += [pscustomobject]@{ Port = $port; Name = $nm; Alias = $al; Status = $st; Class = [string]$cls[$k]; Watts = $w }
+    }
+    $r.Ports = $ports
+    $r.Ok = $true
+    $r
+}
+
+function Invoke-NtToolPoe {
+    [CmdletBinding()]
+    param($Sync, [string]$Target, [string]$Community = 'public')
+    Write-NtToolLine $Sync ('POE  {0}  (SNMP v2c "{1}", read-only)' -f $Target, $Community)
+    $d = Get-NtPoeData -Target $Target -Community $Community
+    if (-not $d.Ok) { Write-NtToolLine $Sync ('Could not read PoE: {0}.' -f $d.Error); return }
+    Write-NtToolLine $Sync ('{0}   power used {1} of {2}' -f $d.Name, $(if ($d.UsedW -ge 0) { "$($d.UsedW) W" } else { '?' }), $(if ($d.BudgetW -ge 0) { "$($d.BudgetW) W" } else { '?' }))
+    if ($d.BudgetW -gt 0 -and $d.UsedW -ge 0 -and $d.UsedW -ge 0.85 * $d.BudgetW) { Write-NtToolLine $Sync '  ! close to the power budget: new PoE devices may not start, or ports get shut off' }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0,-6} {1,-14} {2,-24} {3,-14} {4,-6} {5}' -f 'PORT', 'NAME', 'DESCRIPTION', 'POWER', 'CLASS', 'WATTS')
+    foreach ($p in $d.Ports) {
+        $al = [string]$p.Alias; if ($al.Length -gt 24) { $al = $al.Substring(0, 23) + '~' }
+        Write-NtToolLine $Sync ('{0,-6} {1,-14} {2,-24} {3,-14} {4,-6} {5}' -f $p.Port, $p.Name, $al, $p.Status, $(if ([string]$p.Class -ne '') { 'class ' + ([int]$p.Class - 1) } else { '' }), $(if ($p.Watts -ge 0) { '{0:N1} W' -f $p.Watts } else { '' }))
+    }
+    $n = @($d.Ports | Where-Object { $_.Status -eq 'delivering' }).Count
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('{0} port(s) delivering power. "searching" = PoE on, nothing powered there; FAULT = overload or a broken device / cable.' -f $n)
+    Write-NtToolLine $Sync 'Settings -> POE WATCH checks this switch regularly and alerts when a port stops delivering power (camera / access point lost power).'
+}
+
 # ============================================================================ syslog listener
 
 # Runs until $Sync.Cancel: receives syslog messages (UDP) and queues "ip|text" lines.
@@ -800,4 +1111,4 @@ function Invoke-NtSyslogListener {
     } finally { if ($null -ne $u) { try { $u.Close() } catch { } } }
 }
 
-Export-ModuleMember -Function Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener
+Export-ModuleMember -Function Invoke-NtToolRoam, Invoke-NtToolSegment, Invoke-NtWakeAndVerify, ConvertFrom-NtOidMac, Invoke-NtToolSwitchPorts, Get-NtPoeData, Invoke-NtToolPoe, Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener

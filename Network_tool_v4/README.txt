@@ -760,3 +760,38 @@ SAVED NETWORKS (address bar)
   active-network icon left of the drop-down) or picking the connected one returns
   to live data;
   connecting to the network you are viewing does that by itself.
+WI-FI ROAMING TEST (Tools -> Wi-Fi roaming test)
+  Press Start and walk through the house with the laptop. It pings the router 4 times a second
+  and shows which access point (BSSID), band, channel and signal you are on. Every switch of
+  access point (handover) is listed with how long the connection stalled: under 250 ms is
+  smooth, over 1 s drops calls and games. Type where you are ("kitchen") and press Mark spot
+  (or Enter) as you go. Everything is saved to Data\Networks\<network>\roaming-<time>.csv,
+  which goes well with the floor-plan heat map.
+
+VLAN / SEGMENTATION CHECK (Tools -> VLAN / segmentation check)
+  Is the guest / IoT network really separated from the main one? Connect this PC to the guest
+  network, pick the main network from the saved networks (its router and known devices are
+  tested) and / or type IP addresses, and press Test. It only pings and tries a plain TCP
+  connect to common ports - reachability, nothing more. Verdict: isolated, or how many devices
+  can be reached. Can also be scheduled (Scheduled tasks; target = saved network name) and
+  warns if the networks are not isolated.
+
+WAKE SCHEDULE (Tools -> Wake-on-LAN and Scheduled tasks)
+  "Wake + check it came up" sends the magic packet and waits up to 3 minutes for the device to
+  answer ping (sends again after 30 s). In Scheduled tasks choose "Wake device" with the MAC or
+  the device name as target, e.g. the NAS at 07:00 on weekdays. You get a warning alert if it
+  did not wake up. Wake-on-LAN must be enabled on the device, and it usually has to be wired.
+
+SWITCH PORT MAP (Tools -> Switch port map)
+  For managed switches with SNMP v2c turned on (read-only community). Lists every port with
+  state, speed, description and error counters, and which devices are plugged into it (the
+  switch's MAC table matched with your known devices). Ports with many MACs are uplinks /
+  other switches / access points; LLDP neighbours are named. Rising errors = bad cable;
+  100 Mbps on a gigabit device often means a damaged cable.
+
+POE WATCH (Tools -> PoE power, Settings -> POE WATCH)
+  For PoE switches with SNMP (POWER-ETHERNET-MIB). Shows power budget and use and, per port,
+  whether it powers a device, its class and (on Cisco) the watts. "Watch this switch" (or the
+  settings) checks it every few minutes and alerts when a port stops delivering power (a camera
+  or access point went dark), reports a fault, or the switch is near its power budget.
+  Only scan and read switches you own.

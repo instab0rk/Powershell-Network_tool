@@ -294,4 +294,49 @@ function Get-NtNightSummary {
     @{ Text = ('Good morning {{HOST}}. Night report: {0}. Coffee first, then the Events tab?' -f ($bits -join ', ')); Mood = $(if ($outs.Count -gt 0) { 'dizzy' } else { 'star' }) }
 }
 
-Export-ModuleMember -Function Update-NtSyslog, Stop-NtSyslog, Get-NtSyslogStatus, Update-NtSpikes, Get-NtSpikeReport, Get-NtRouterBookmark, Set-NtRouterBookmark, Get-NtRouterAdminUrl, Update-NtRouterBookmark, Get-NtNightSummary
+# ============================================================================ PoE watch (GUI side)
+
+function Start-NtPoeWatchJob {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace)
+    $mods = @((Join-Path $PSScriptRoot 'NetTool.Core.psm1'), (Join-Path $PSScriptRoot 'NetTool.Extras.psm1'), (Join-Path $PSScriptRoot 'NetTool.Extras2.psm1'))
+    $comm = [string]$State.Settings['PoeCommunity']; if ($comm -eq '') { $comm = 'public' }
+    Start-NtWorker -Runspace $Runspace -Modules $mods -Command 'Get-NtPoeData' -Arguments @{ Target = [string]$State.Settings['PoeHost']; Community = $comm }
+}
+
+# Compares a PoE reading with the last one: a port that was powering a device and stopped -> warn,
+# a port in fault -> bad, power back -> info. The switch not answering is told once.
+function Merge-NtPoeWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Data)
+    if ($null -eq $Data) { return }
+    if ($null -eq $State.PoeWatch) { $State.PoeWatch = @{ Last = @{}; Down = $false; Host = '' } }
+    $pw = $State.PoeWatch
+    if ([string]$pw.Host -ne [string]$Data.Target) { $pw.Last = @{}; $pw.Down = $false; $pw.Host = [string]$Data.Target }
+    if (-not [bool]$Data.Ok) {
+        if (-not $pw.Down) { $pw.Down = $true; Add-NtAlert -State $State -Level 'warn' -Text ('PoE watch: switch {0} does not answer ({1})' -f $Data.Target, $Data.Error) }
+        return
+    }
+    if ($pw.Down) { $pw.Down = $false; Add-NtAlert -State $State -Level 'info' -Text ('PoE watch: switch {0} answers again' -f $Data.Target) }
+    $first = ($pw.Last.Count -eq 0)
+    $now = @{}
+    foreach ($p in @($Data.Ports)) {
+        $k = [string]$p.Port
+        $now[$k] = [string]$p.Status
+        $nm = [string]$p.Alias
+        if ($nm -eq '') { $nm = [string]$p.Name }
+        if ($nm -eq '') { $nm = 'port ' + $k } else { $nm = ('port {0} ({1})' -f $k, $nm) }
+        if ($first) { continue }
+        $was = [string]$pw.Last[$k]
+        $is = [string]$p.Status
+        if ($was -eq $is) { continue }
+        if ($is -like 'FAULT*') { Add-NtAlert -State $State -Level 'bad' -Text ('PoE: {0} on {1} reports a power FAULT (overload, broken cable or device)' -f $nm, $Data.Name) }
+        elseif ($was -eq 'delivering') { Add-NtAlert -State $State -Level 'warn' -Text ('PoE: {0} on {1} stopped delivering power - the camera / access point there is off' -f $nm, $Data.Name) }
+        elseif ($is -eq 'delivering' -and $was -ne '') { Add-NtAlert -State $State -Level 'info' -Text ('PoE: {0} on {1} powers a device again' -f $nm, $Data.Name) }
+    }
+    if ([int]$Data.BudgetW -gt 0 -and [int]$Data.UsedW -ge 0.9 * [int]$Data.BudgetW -and -not [bool]$pw.Budget) { $pw.Budget = $true; Add-NtAlert -State $State -Level 'warn' -Text ('PoE: {0} uses {1} of {2} W - close to its power budget' -f $Data.Name, $Data.UsedW, $Data.BudgetW) }
+    elseif ([int]$Data.BudgetW -gt 0 -and [int]$Data.UsedW -lt 0.8 * [int]$Data.BudgetW) { $pw.Budget = $false }
+    $pw.Last = $now
+}
+
+Export-ModuleMember -Function Start-NtPoeWatchJob, Merge-NtPoeWatch, Update-NtSyslog, Stop-NtSyslog, Get-NtSyslogStatus, Update-NtSpikes, Get-NtSpikeReport, Get-NtRouterBookmark, Set-NtRouterBookmark, Get-NtRouterAdminUrl, Update-NtRouterBookmark, Get-NtNightSummary

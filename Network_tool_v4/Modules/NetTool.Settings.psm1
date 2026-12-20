@@ -68,6 +68,10 @@ function Get-NtDefaultSettings {
         LastWeekly       = ''
         BtWatch          = $false
         BtWatchMinutes   = 10
+        PoeWatch         = $false
+        PoeHost          = ''
+        PoeCommunity     = 'public'
+        PoeMinutes       = 5
         DhcpPoolStart    = 0
         DhcpPoolEnd      = 0
         DashboardEnabled = $false
@@ -183,6 +187,11 @@ $script:Spec = @(
     @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
     @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
     @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
+    @{ Section = 'POE WATCH (managed PoE switch with SNMP, read-only)' },
+    @{ Key = 'PoeWatch'; Label = 'Alert when a PoE port stops delivering power (camera / access point lost power) or reports a fault'; Type = 'bool' },
+    @{ Key = 'PoeHost'; Label = 'Switch IP address'; Type = 'text'; Width = 160 },
+    @{ Key = 'PoeCommunity'; Label = 'SNMP community'; Type = 'text'; Width = 120 },
+    @{ Key = 'PoeMinutes'; Label = 'Check every (minutes)'; Type = 'int'; Min = 1; Max = 120 },
     @{ Section = 'ROUTER LOGS (syslog: set the router''s remote log server to this PC''s IP)' },
     @{ Key = 'SyslogEnabled'; Label = 'Receive router logs (Windows may ask to allow it through the firewall)'; Type = 'bool' },
     @{ Key = 'SyslogPort'; Label = 'UDP port (514 is the standard)'; Type = 'int'; Min = 1; Max = 65535 },

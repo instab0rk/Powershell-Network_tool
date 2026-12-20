@@ -112,6 +112,7 @@ $State.Runspaces = @{
     Mdns    = (New-NtRunspace)
     Route   = (New-NtRunspace)
     Bt      = (New-NtRunspace)
+    Poe     = (New-NtRunspace)
 }
 $State.Mdns = @{}
 
@@ -145,6 +146,8 @@ $script:RouteJob = $null
 $script:NextRoute = (Get-Date).AddMinutes(2)
 $script:BtJob = $null
 $script:NextBt = (Get-Date).AddMinutes(1)
+$script:NextPoe = (Get-Date).AddMinutes(1)
+$script:PoeJob = $null
 $script:NetIdNext = (Get-Date).AddSeconds(20)
 $script:NetIdForce = $false
 $script:NetIdPending = $false
@@ -2783,6 +2786,21 @@ $timer.Add_Tick({
             try { $btMin = [Math]::Max(2, [int]$State.Settings['BtWatchMinutes']) } catch { }
             $script:NextBt = (Get-Date).AddMinutes($btMin)
             $script:BtJob = Start-NtBtWatchJob -Runspace $State.Runspaces.Bt -Seconds 15
+        }
+        if ($null -ne $script:PoeJob) {
+            if (Test-NtWorkerDone $script:PoeJob) {
+                $w = $script:PoeJob
+                $script:PoeJob = $null
+                $poeRes = $null
+                try { $poeRes = Complete-NtWorker $w } catch { }
+                if ($poeRes -is [array]) { $poeRes = @($poeRes | Where-Object { $_ -is [hashtable] })[-1] }
+                try { Merge-NtPoeWatch -State $State -Data $poeRes } catch { Write-NtLog -Level Warn -Message ('PoE watch: ' + $_.Exception.Message) }
+            }
+        } elseif ([bool]$State.Settings['PoeWatch'] -and [string]$State.Settings['PoeHost'] -ne '' -and -not $State.Paused -and (Get-Date) -ge $script:NextPoe) {
+            $poeMin = 5
+            try { $poeMin = [Math]::Max(1, [int]$State.Settings['PoeMinutes']) } catch { }
+            $script:NextPoe = (Get-Date).AddMinutes($poeMin)
+            $script:PoeJob = Start-NtPoeWatchJob -State $State -Runspace $State.Runspaces.Poe
         }
         if ($null -ne $script:WifiJob) {
             if (Test-NtWorkerDone $script:WifiJob) {

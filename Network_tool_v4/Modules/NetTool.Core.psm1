@@ -152,6 +152,92 @@ function Complete-NtWorker {
     $result
 }
 
+if (-not ('NtHttpPoolV2' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Net;
+using System.Reflection;
+using System.Runtime.InteropServices;
+// Closes the kept-alive web connections of this process (.NET keeps HTTP connections open for
+// about 100 s in case they are needed again), and - with administrator rights - resets the
+// process's remaining IPv4 TCP connections. Used when all monitoring is paused.
+public static class NtHttpPoolV2 {
+    static List<ServicePoint> Points() {
+        List<ServicePoint> sps = new List<ServicePoint>();
+        FieldInfo f = typeof(ServicePointManager).GetField("s_ServicePointTable", BindingFlags.Static | BindingFlags.NonPublic);
+        Hashtable table = (f == null) ? null : f.GetValue(null) as Hashtable;
+        if (table == null) return sps;
+        lock (table) {
+            foreach (DictionaryEntry e in table) {
+                WeakReference wr = e.Value as WeakReference;
+                ServicePoint sp = ((wr != null) ? wr.Target : e.Value) as ServicePoint;
+                if (sp != null) sps.Add(sp);
+            }
+        }
+        return sps;
+    }
+
+    // idleMs: how long unused connections stay open (1000 while paused, 100000 = .NET default)
+    public static int CloseAll(int idleMs) {
+        int n = 0;
+        try {
+            ServicePointManager.MaxServicePointIdleTime = idleMs;
+            FieldInfo gf = typeof(ServicePoint).GetField("m_ConnectionGroupList", BindingFlags.Instance | BindingFlags.NonPublic);
+            foreach (ServicePoint sp in Points()) {
+                try { sp.MaxIdleTime = idleMs; } catch { }
+                List<string> names = new List<string>();
+                Hashtable groups = (gf == null) ? null : gf.GetValue(sp) as Hashtable;
+                if (groups != null) { lock (groups) { foreach (DictionaryEntry g in groups) names.Add((g.Key as string) ?? ""); } }
+                if (names.Count == 0) names.Add("");
+                foreach (string nm in names) { try { if (sp.CloseConnectionGroup(nm)) n++; } catch { } }
+            }
+        } catch { }
+        return n;
+    }
+
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+    [DllImport("iphlpapi.dll")] static extern uint SetTcpEntry(IntPtr row);
+
+    // Resets (closes) this process's established IPv4 TCP connections. Needs administrator rights;
+    // returns how many were closed, or -1 when Windows refused (no rights).
+    public static int ResetTcp(int pid) {
+        int n = 0;
+        int size = 0;
+        GetExtendedTcpTable(IntPtr.Zero, ref size, false, 2, 5, 0);
+        if (size <= 0) return 0;
+        size += 4096;
+        IntPtr buf = Marshal.AllocHGlobal(size);
+        IntPtr row = Marshal.AllocHGlobal(20);
+        try {
+            if (GetExtendedTcpTable(buf, ref size, false, 2, 5, 0) != 0) return 0;
+            int count = Marshal.ReadInt32(buf);
+            for (int i = 0; i < count; i++) {
+                IntPtr r = new IntPtr(buf.ToInt64() + 4 + (long)i * 24);
+                if (Marshal.ReadInt32(r, 20) != pid) continue;
+                int state = Marshal.ReadInt32(r, 0);
+                if (state != 5 && state != 8) continue;           // ESTABLISHED, CLOSE_WAIT
+                byte[] b = new byte[20];
+                Marshal.Copy(r, b, 0, 20);
+                BitConverter.GetBytes(12).CopyTo(b, 0);              // MIB_TCP_STATE_DELETE_TCB
+                Marshal.Copy(b, 0, row, 20);
+                uint rc = SetTcpEntry(row);
+                if (rc == 0) n++; else if (rc == 5 || rc == 317) return (n > 0) ? n : -1;
+            }
+        } finally { Marshal.FreeHGlobal(buf); Marshal.FreeHGlobal(row); }
+        return n;
+    }
+}
+'@
+}
+
+# Closes the process's kept-alive web connections; -Paused keeps new idle ones short (1 s).
+function Close-NtHttpPool { param([bool]$Paused = $true) try { [NtHttpPoolV2]::CloseAll($(if ($Paused) { 1000 } else { 100000 })) } catch { 0 } }
+
+# Resets this process's remaining IPv4 TCP connections (administrator only; -1 = not allowed).
+function Reset-NtOwnTcp { try { [NtHttpPoolV2]::ResetTcp($PID) } catch { -1 } }
+
 function Stop-NtWorker {
     [CmdletBinding()]
     param($Worker)
@@ -327,6 +413,6 @@ function Resolve-NtViewState {
 }
 
 Export-ModuleMember -Function Resolve-NtViewState, Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
-    Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
+    Close-NtHttpPool, Reset-NtOwnTcp, Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

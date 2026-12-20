@@ -505,14 +505,14 @@ function Invoke-NtDrawStats {
 # What this tool itself uses: network traffic (socket traffic, which Windows counts as "other" I/O
 # of the process; the speed-test web views are child processes and counted separately), CPU, RAM
 # and open TCP connections. Sampled once a second from the GUI timer.
-if (-not ('NtSelfStatsV3' -as [type])) {
+if (-not ('NtSelfStatsV4' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-public class NtSelfStatsV3 {
+public class NtSelfStatsV4 {
     [StructLayout(LayoutKind.Sequential)]
     struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
     [StructLayout(LayoutKind.Sequential)]
@@ -559,12 +559,12 @@ public class NtSelfStatsV3 {
     public int TcpOpen;
     public string Error = "";
 
-    public NtSelfStatsV3() { self = Process.GetCurrentProcess().Id; Current = this; }
+    public NtSelfStatsV4() { self = Process.GetCurrentProcess().Id; Current = this; }
 
     // Windows counts every device query of the process (network adapter lists, the TCP table, ...)
     // as "other" I/O too. Local queries are fenced with MuteBegin / MuteEnd and taken off again,
     // so only real traffic is left. Safe to call from any thread; nesting is counted.
-    public static NtSelfStatsV3 Current;
+    public static NtSelfStatsV4 Current;
     [ThreadStatic] static int depth;
     [ThreadStatic] static ulong startIo;
     static readonly object muteLock = new object();
@@ -575,12 +575,12 @@ public class NtSelfStatsV3 {
         return 0;
     }
     public static void MuteBegin() {
-        NtSelfStatsV3 s = Current;
+        NtSelfStatsV4 s = Current;
         if (s == null) return;
         if (depth++ == 0) startIo = s.SelfOther();
     }
     public static void MuteEnd() {
-        NtSelfStatsV3 s = Current;
+        NtSelfStatsV4 s = Current;
         if (s == null || depth <= 0) return;
         if (--depth == 0) {
             ulong now = s.SelfOther();
@@ -702,6 +702,85 @@ public class NtSelfStatsV3 {
         return n;
     }
 
+    // Process ids of this tool: itself and its child processes (web views).
+    public int[] Pids() { var l = new List<int>(); l.Add(self); l.AddRange(kids); return l.ToArray(); }
+
+    static string V4(int raw) { return new System.Net.IPAddress((long)(uint)raw).ToString(); }
+    static int Port(int raw) { return ((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF); }
+    static string V6(IntPtr p, int off) { byte[] b = new byte[16]; Marshal.Copy(new IntPtr(p.ToInt64() + off), b, 0, 16); return new System.Net.IPAddress(b).ToString(); }
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedUdpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+
+    // Every socket of the tool's processes: proto, local addr, local port, remote addr, remote port,
+    // state, pid, bytes in, bytes out ("" when not measured; needs administrator rights).
+    public List<string[]> Sockets() {
+        var rows = new List<string[]>();
+        MuteBegin();
+        try {
+            var pids = new HashSet<int>(Pids());
+            string[] st = { "", "CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "FIN_WAIT1", "FIN_WAIT2", "CLOSE_WAIT", "CLOSING", "LAST_ACK", "TIME_WAIT", "DELETE_TCB" };
+            int[] afs = { 2, 23 };
+            foreach (int af in afs) {
+                // TCP (all states)
+                int size = 0;
+                GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, 5, 0);
+                if (size > 0) {
+                    size += 4096;
+                    IntPtr buf = Marshal.AllocHGlobal(size);
+                    try {
+                        if (GetExtendedTcpTable(buf, ref size, false, af, 5, 0) == 0) {
+                            int count = Marshal.ReadInt32(buf);
+                            int rs = (af == 2) ? 24 : 56;
+                            for (int i = 0; i < count; i++) {
+                                IntPtr r = new IntPtr(buf.ToInt64() + 4 + (long)i * rs);
+                                int pid = Marshal.ReadInt32(r, (af == 2) ? 20 : 52);
+                                if (!pids.Contains(pid)) continue;
+                                int state = Marshal.ReadInt32(r, (af == 2) ? 0 : 48);
+                                string la, ra, key; int lp, rp;
+                                if (af == 2) {
+                                    la = V4(Marshal.ReadInt32(r, 4)); lp = Port(Marshal.ReadInt32(r, 8));
+                                    ra = V4(Marshal.ReadInt32(r, 12)); rp = Port(Marshal.ReadInt32(r, 16));
+                                    byte[] b = new byte[20]; Marshal.Copy(r, b, 0, 20); key = "4:" + BitConverter.ToString(b, 4);
+                                } else {
+                                    la = V6(r, 0); lp = Port(Marshal.ReadInt32(r, 20));
+                                    ra = V6(r, 24); rp = Port(Marshal.ReadInt32(r, 44));
+                                    byte[] b = new byte[48]; Marshal.Copy(r, b, 0, 48); key = "6:" + BitConverter.ToString(b);
+                                }
+                                string inb = "", outb = "";
+                                Conn c;
+                                if (conns.TryGetValue(key, out c)) { inb = c.In.ToString(); outb = c.Out.ToString(); }
+                                rows.Add(new string[] { af == 2 ? "TCP" : "TCPv6", la, lp.ToString(), ra, rp.ToString(), (state > 0 && state < st.Length) ? st[state] : state.ToString(), pid.ToString(), inb, outb });
+                            }
+                        }
+                    } finally { Marshal.FreeHGlobal(buf); }
+                }
+                // UDP (bound endpoints; UDP has no connections)
+                size = 0;
+                GetExtendedUdpTable(IntPtr.Zero, ref size, false, af, 1, 0);
+                if (size > 0) {
+                    size += 4096;
+                    IntPtr buf = Marshal.AllocHGlobal(size);
+                    try {
+                        if (GetExtendedUdpTable(buf, ref size, false, af, 1, 0) == 0) {
+                            int count = Marshal.ReadInt32(buf);
+                            int rs = (af == 2) ? 12 : 28;
+                            for (int i = 0; i < count; i++) {
+                                IntPtr r = new IntPtr(buf.ToInt64() + 4 + (long)i * rs);
+                                int pid = Marshal.ReadInt32(r, (af == 2) ? 8 : 24);
+                                if (!pids.Contains(pid)) continue;
+                                string la = (af == 2) ? V4(Marshal.ReadInt32(r, 0)) : V6(r, 0);
+                                int lp = Port(Marshal.ReadInt32(r, (af == 2) ? 4 : 20));
+                                rows.Add(new string[] { af == 2 ? "UDP" : "UDPv6", la, lp.ToString(), "", "", "BOUND", pid.ToString(), "", "" });
+                            }
+                        }
+                    } finally { Marshal.FreeHGlobal(buf); }
+                }
+            }
+        } finally { MuteEnd(); }
+        return rows;
+    }
+
+    public bool Admin { get { return !denied; } }
+
     // pcDown / pcUp: the PC's adapter traffic now, used to split the tool's traffic when the exact
     // per-connection numbers are not available (no administrator rights).
     public void Sample() { Sample(0, 0); }
@@ -776,7 +855,7 @@ function Set-NtAppUsageToggle {
 function Update-NtAppUsage {
     [CmdletBinding()]
     param([double]$PcDown = 0, [double]$PcUp = 0)
-    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV3); Down = (New-Object System.Collections.ArrayList); Up = (New-Object System.Collections.ArrayList) } }
+    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV4); Down = (New-Object System.Collections.ArrayList); Up = (New-Object System.Collections.ArrayList) } }
     $u = $script:AppUse
     $u.S.Sample($PcDown, $PcUp)
     [void]$u.Down.Add([double]$u.S.Down)
@@ -786,9 +865,19 @@ function Update-NtAppUsage {
     $u
 }
 
+# The tool's own sockets (see NtSelfStatsV4.Sockets): a list of string arrays.
+function Get-NtAppSockets {
+    [CmdletBinding()]
+    param()
+    if ($null -eq $script:AppUse) { [void](Update-NtAppUsage) }
+    $script:AppUse.S.Sockets()
+}
+
+function Get-NtAppIsAdminStats { try { [bool]$script:AppUse.S.Admin -and [bool]$script:AppUse.S.Exact } catch { $false } }
+
 # Fence for local device queries (adapter lists, statistics) so they are not counted as traffic.
-function Enter-NtLocalIo { try { [NtSelfStatsV3]::MuteBegin() } catch { } }
-function Exit-NtLocalIo { try { [NtSelfStatsV3]::MuteEnd() } catch { } }
+function Enter-NtLocalIo { try { [NtSelfStatsV4]::MuteBegin() } catch { } }
+function Exit-NtLocalIo { try { [NtSelfStatsV4]::MuteEnd() } catch { } }
 
 function Format-NtUseBytes {
     param([double]$B)
@@ -905,5 +994,5 @@ function New-NtAppUsagePanel {
 function Get-NtAppUsageBtn { $script:AppUseBtn }
 function Invoke-NtAppUsageToggle { if ($null -ne $script:AppUseToggle) { & $script:AppUseToggle } }
 
-Export-ModuleMember -Function Enter-NtLocalIo, Exit-NtLocalIo, Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+Export-ModuleMember -Function Get-NtAppSockets, Get-NtAppIsAdminStats, Enter-NtLocalIo, Exit-NtLocalIo, Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

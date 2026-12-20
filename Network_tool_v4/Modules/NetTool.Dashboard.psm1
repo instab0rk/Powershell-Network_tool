@@ -194,7 +194,7 @@ function Sync-NtDashboard {
     param([Parameter(Mandatory)]$State)
     $set = $State.Settings
     if ([string]$set['DashboardKey'] -eq '') { $set['DashboardKey'] = New-NtDashKey; if ($null -ne $State.Hooks -and $null -ne $State.Hooks.SaveSettings) { & $State.Hooks.SaveSettings } }
-    $want = [bool]$set['DashboardEnabled']
+    $want = ([bool]$set['DashboardEnabled'] -and -not [bool]$State.MonPaused)     # off while all monitoring is paused
     $port = [int]$set['DashboardPort']
     $d = $State.Dash
     $running = ($null -ne $d -and $null -ne $d.Worker)

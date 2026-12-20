@@ -814,8 +814,11 @@ APP USAGE BOX (top right, left of AIKO)
   (live map, Ping graph), path traces, scans, name lookups, port probes, health / Wi-Fi checks,
   watches (PoE, Bluetooth, route), MQTT publishing, router log receiver, scheduled speed tests
   or scheduled tasks, and the web test tabs are closed (they come back on resume, or when you
-  open one). Still running: the phone dashboard (answers only when your phone asks) and alerts
-  to Discord / ntfy.
+  open one). Pausing also closes the tool's open connections: running background jobs, tools you
+  started, a path trace or speed test are stopped, kept-alive web connections are closed and the
+  phone dashboard is switched off (it comes back on resume). The alert says how many connections
+  were closed; App connections shows what is left. Still sent while paused: alerts to Discord /
+  ntfy (including the pause / resume alerts).
   Windows also counts the tool's local adapter / connection-table queries as "other I/O"; those
   are fenced off, so the box shows real traffic only. Tools and tests you start yourself still work. The
   paused time is treated like sleep: not counted as an outage or as devices being offline.
@@ -882,3 +885,56 @@ PUBLIC WI-FI MODE
 REBUILD REMINDER
   When Network_tool.ps1 or the modules next to NetworkTool.exe are newer than the exe, AIKO and
   an alert remind you to run Build-Exe.ps1 (once per session; Settings -> NETWORKTOOL.EXE).
+
+APP CONNECTIONS TAB
+  Everything the tool itself has open on the network right now, refreshed every 2 seconds while
+  the tab is shown:
+    TCP   connections and listeners (e.g. the phone dashboard), with state
+    UDP   bound endpoints (DNS lookups, mDNS, SSDP, the syslog receiver ...)
+    ICMP  the tool's own pings: live map / stats, Ping graph and a running Path trace (ICMP has
+          no sockets, so these come from the tool's ping lists)
+  For each: local and remote address, who that is (router, DNS server, a known device, or the
+  reverse DNS name), what it is for, and which process (the tool or a speed-test web view).
+  Run as administrator to also see bytes in / out per TCP connection. "Include web views" and
+  "Show closing" filter the list; "Copy list" copies it as tab separated text.
+  The Description column (also shown when you hover a row) explains each entry in plain words:
+  which of the tool's own services it is (captive-portal check, public IP / location lookup,
+  health checks, speed test servers, service board, alerts to Discord / ntfy, MQTT, vendor list
+  download ...), a device on your network (and why the tool talks to it), the phone dashboard,
+  the router log receiver, mDNS / UPnP discovery, or the speed-test web pages. The tool's own
+  internet services are recognised by looking up their names in the background while the tab is
+  open; other internet servers are named from their reverse DNS (Google, Akamai, Microsoft ...).
+  Addresses in your own IPv6 range show as "this PC (IPv6)" or "device on your network (IPv6)".
+  The list is split in three groups, with a Scope column and a "Show" filter:
+    This PC        local sockets: listeners (phone dashboard), UDP sockets for lookups and
+                   discovery, connections inside this computer
+    Local network  your router and the devices at home - nothing leaves the house
+    Internet       external servers: the tool's own services (checks, lookups, speed test ...),
+                   pings to internet addresses, and anything a tool you ran talks to
+  The summary line counts each group; exports keep the grouping.
+  Export: "Export..." in the tab (or Ctrl+E / Export CSV in the toolbar) saves the list as CSV for
+  Excel (uses your PC's list separator, so it opens in columns in Norwegian Excel too), an HTML
+  report with the descriptions, or aligned text - picked by the file type in the save dialog.
+
+NEW NETWORKS START PAUSED
+  On a network the tool has not monitored before (a new Wi-Fi, a friend's house, a hotel), it
+  starts paused: nothing is scanned, pinged or looked up there. AIKO and an alert tell you; press
+  the start button in APP USAGE (top right) to monitor that network. From then on it is
+  remembered between sessions (Data\settings.json, MonitoredNetworks) and monitoring starts by
+  itself whenever you are on it again. Moving from a new network back to a known one starts
+  monitoring again; a pause you made yourself stays until you press start.
+  Networks that already had data from earlier versions count as known. Ctrl+L -> "forget this
+  network" makes it start paused again next time. Switch the whole thing off in Settings ->
+  NEW NETWORKS.
+  This is checked the moment the network changes, before anything is scanned: switching from a
+  monitored network to a new one pauses at once (running scans are stopped) and nothing is
+  scanned there until you press start. If the Wi-Fi name is not known yet (at start or just
+  after a change), the tool waits paused for a few seconds until it can tell which network it
+  is on. "Scan now" / F5 still scan once if you ask for it.
+
+PAUSE CLOSES CONNECTIONS
+  Pause stops every job and closes the tool's connections. While paused the tool keeps cleaning
+  up every 10 seconds: kept-alive web connections are closed (and new ones close after 1 second
+  idle), sockets of stopped jobs are released, the speed-test web view processes are ended, and -
+  when the tool runs as administrator - any TCP connection it still has is reset. The App
+  connections tab shows "PAUSED" and no pings while paused.

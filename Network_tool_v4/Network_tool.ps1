@@ -124,7 +124,7 @@ try {
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -432,6 +432,7 @@ $pageEvents = New-NtEventsTab -State $State
 # tools tab: Wake-on-LAN, port scan, DNS, IP info, subnet calc, LAN speed, walk test, capture
 $pageTools = New-NtToolsTab -State $State
 $pageCmds = New-NtQuickCmdsTab -State $State
+$pageConns = New-NtConnsTab -State $State
 
 # web tabs (Edge / WebView2)
 $pageSpeed  = New-NtWebTab -State $State -Title '(Webview - Edge) speedtest.net' -Url 'https://www.speedtest.net/'
@@ -454,7 +455,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageTools, $pageCmds, $pageSettings))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageTools, $pageCmds, $pageConns, $pageSettings))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)
@@ -1117,28 +1118,181 @@ function Test-RebuildNeeded {
 # or as devices being offline.
 $script:UserPaused = $false
 $script:UserPausedAt = [DateTime]::MinValue
+
+# Pause = quiet: stops every background job and tool that talks to the network, the path trace and
+# a running speed test, closes kept-alive web connections and the phone dashboard (via
+# Sync-NtDashboard), and lets Windows clean up the sockets of the stopped jobs. Returns how many
+# of the tool's own connections / sockets went away.
+function Close-AppConnections {
+    $before = 0
+    try { $before = @(Get-NtAppSockets | Where-Object { [int]$_[6] -eq $PID -and [string]$_[5] -ne 'TIME_WAIT' }).Count } catch { }
+    # background jobs of the main timer
+    foreach ($n in 'ScanJob', 'ResJob', 'IntelJob', 'HealthJob', 'ChecksJob', 'WifiJob', 'MdnsJob', 'RouteJob', 'BtJob', 'PoeJob', 'OuiJob', 'PublicJob', 'VpnJob') {
+        $w = Get-Variable -Scope Script -Name $n -ValueOnly -ErrorAction SilentlyContinue
+        if ($null -ne $w) { try { Stop-NtWorker $w } catch { }; Set-Variable -Scope Script -Name $n -Value $null }
+    }
+    try { $btnScan.Enabled = $true } catch { }
+    try { if ($null -ne $State.Mqtt -and $null -ne $State.Mqtt.Job) { Stop-NtWorker $State.Mqtt.Job; $State.Mqtt.Job = $null } } catch { }
+    # tools you started, the path trace, a speed test
+    try { Stop-NtAllToolJobs } catch { }
+    try { if ($null -ne $State.Mon.Path -and [bool]$State.Mon.Path.Running) { Stop-NtPath -State $State } } catch { }
+    try { if (Test-NtSpeedRunning $State) { Stop-NtSpeedRun -State $State } } catch { }
+    # kept-alive web connections, then the sockets left behind by the stopped jobs
+    [void](Close-NtHttpPool -Paused $true)
+    try { [GC]::Collect(); [GC]::WaitForPendingFinalizers(); [GC]::Collect() } catch { }
+    [void](Close-NtHttpPool -Paused $true)
+    if ($script:TcpResetAllowed) { if ((Reset-NtOwnTcp) -lt 0) { $script:TcpResetAllowed = $false } }
+    $after = 0
+    try { $after = @(Get-NtAppSockets | Where-Object { [int]$_[6] -eq $PID -and [string]$_[5] -ne 'TIME_WAIT' }).Count } catch { }
+    # stopped jobs finish a moment later: clean up once more after 3 seconds
+    try {
+        $t = New-Object System.Windows.Forms.Timer
+        $t.Interval = 3000
+        $t.Add_Tick({ param($sender, $e) try { $sender.Stop(); $sender.Dispose() } catch { }; if ($script:UserPaused) { [void](Close-NtHttpPool -Paused $true); try { [GC]::Collect(); [GC]::WaitForPendingFinalizers() } catch { }; [void](Close-NtHttpPool -Paused $true) } })
+        $t.Start()
+    } catch { }
+    [Math]::Max(0, $before - $after)
+}
 function Set-MonitoringPaused {
-    param([bool]$Paused)
-    if ($Paused -eq $script:UserPaused) { return }
+    param([bool]$Paused, [string]$Reason = '', [bool]$ByUser = $true, [bool]$Quiet = $false)
+    if ($Paused -eq $script:UserPaused) { if ($Paused -and $ByUser) { $script:ManualPause = $true }; return }
     $script:UserPaused = $Paused
     $State.MonPaused = $Paused
+    $script:ManualPause = ($Paused -and $ByUser)
     if ($Paused) {
         $script:UserPausedAt = Get-Date
-        Add-NtAlert -State $State -Level 'info' -Text 'Monitoring paused (press the button in APP USAGE to resume)'
+        $script:PauseSweepAt = (Get-Date).AddSeconds(5)
+        $script:PauseKidsDone = $false
+        $closed = 0
+        try { $closed = Close-AppConnections } catch { Write-GuiError 'Close connections' $_ }
+        $why = $(if ($Reason -ne '') { $Reason } else { 'Monitoring paused (press the button in APP USAGE to resume)' })
+        if (-not $Quiet) { Add-NtAlert -State $State -Level 'info' -Text ('{0}{1}' -f $why, $(if ($closed -gt 0) { ('; closed {0} open connection(s)' -f $closed) } else { '' })) }
     } else {
         $from = $script:UserPausedAt
         $to = Get-Date
-        try { if (($to - $from).TotalSeconds -ge 5) { Register-NtSleep -State $State -From $from -To $to } } catch { }
-        if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) }
-        Add-NtAlert -State $State -Level 'info' -Text ('Monitoring resumed after {0}' -f (Format-NtDuration ([int]($to - $from).TotalSeconds)))
+        try { if (($to - $from).TotalSeconds -ge 60) { Register-NtSleep -State $State -From $from -To $to } } catch { }
+        [void](Close-NtHttpPool -Paused $false)            # normal keep-alive again
+        if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) } else { try { Start-Scan $true } catch { } }
+        # started by you on this network: remember it, next time monitoring starts by itself here
+        if ($ByUser) { Add-KnownMonitorNetwork }
+        $script:GatePaused = $false
+        Add-NtAlert -State $State -Level 'info' -Text $(if ($Reason -ne '') { $Reason } else { ('Monitoring {0}' -f $(if (($to - $from).TotalSeconds -ge 60) { 'resumed after ' + (Format-NtDuration ([int]($to - $from).TotalSeconds)) } else { 'started' })) })
     }
-    # web test tabs keep loading (ads, live widgets): park them on a blank page while paused
+    # web test tabs keep loading (ads, live widgets): closed while paused
     try { if ($Paused) { Suspend-NtWebTabs -State $State -Keep $null } else { Resume-NtWebTabs -State $State } } catch { Write-GuiError 'Pause web tabs' $_ }
     Sync-Paused
     Set-NtAppUsageToggle -Paused $Paused
     try { $miPauseMon.Checked = $Paused } catch { }
+    try { Sync-NtDashboard -State $State } catch { }
     try { $appUsage.Invalidate() } catch { }
 }
+
+# While paused: every 10 seconds close kept-alive web connections again and let Windows clean up
+# sockets of stopped jobs; as administrator also reset any TCP connection the tool still has; and
+# end the speed-test web view processes once their tabs are closed.
+$script:PauseSweepAt = [DateTime]::MinValue
+$script:PauseKidsDone = $true
+$script:TcpResetAllowed = $true
+function Invoke-PauseSweep {
+    if (-not $script:UserPaused -or (Get-Date) -lt $script:PauseSweepAt) { return }
+    $script:PauseSweepAt = (Get-Date).AddSeconds(10)
+    [void](Close-NtHttpPool -Paused $true)
+    try { [GC]::Collect(); [GC]::WaitForPendingFinalizers() } catch { }
+    if ($script:TcpResetAllowed) { $n = Reset-NtOwnTcp; if ($n -lt 0) { $script:TcpResetAllowed = $false } elseif ($n -gt 0) { Write-NtLog ('Paused: reset {0} remaining TCP connection(s)' -f $n) } }
+    if (-not $script:PauseKidsDone) {
+        $script:PauseKidsDone = $true
+        try {
+            foreach ($k in @(Get-CimInstance -ClassName Win32_Process -Filter ('ParentProcessId={0}' -f $PID) -ErrorAction Stop | Where-Object { [string]$_.Name -match '(?i)webview' })) {
+                try { Stop-Process -Id ([int]$k.ProcessId) -Force -ErrorAction Stop; Write-NtLog ('Paused: closed web view process {0}' -f $k.ProcessId) } catch { }
+            }
+        } catch { }
+    }
+}
+
+# ---- networks where monitoring runs: on a network the tool has not monitored before it starts
+# paused (nothing is scanned or pinged) until you press start; that network is then remembered
+# (Settings: MonitoredNetworks, kept between sessions). Networks that already had data from
+# earlier versions count as started.
+$script:GatePaused = $false
+$script:GateKey = $null
+$script:ManualPause = $false
+function Get-KnownMonitorNetworks {
+    $raw = [string]$State.Settings['MonitoredNetworks']
+    if ($raw -eq '') {
+        # first run of this version: every network that already has a data folder was monitored
+        $keys = @()
+        try {
+            foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path ([string]$State.Mon.RootDir) 'Networks') -Directory -ErrorAction SilentlyContinue)) {
+                if (-not (Test-Path -LiteralPath (Join-Path $d.FullName 'devices.json'))) { continue }      # never scanned there
+                try { $o = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'network.json')) | ConvertFrom-Json; $k = Get-NtNetworkKey @{ Kind = [string]$o.Kind; Ssid = [string]$o.Ssid; GwMac = [string]$o.GwMac }; if ($k -ne '' -and $k -ne 'Wi-Fi|' -and $k -ne 'Ethernet|') { $keys += $k } } catch { }
+            }
+        } catch { }
+        $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @($keys) -Compress)
+        try { Save-NtAppSettings -State $State } catch { }
+        return @($keys)
+    }
+    # (Windows PowerShell 5.1 returns a JSON array as one object: unroll it)
+    try { return @(($raw | ConvertFrom-Json) | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' }) } catch { return @() }
+}
+function Add-KnownMonitorNetwork {
+    $k = [string]$script:GateKey
+    if ($k -eq '') { try { $k = Get-NtNetworkKey $State.Mon.Network } catch { } }
+    if ($k -eq '' -or $k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|') { return }
+    $list = @(Get-KnownMonitorNetworks)
+    if ($list -contains $k) { return }
+    $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @($list + $k) -Compress)
+    try { Save-NtAppSettings -State $State } catch { }
+    Write-NtLog ('Monitoring remembered for {0}' -f $k)
+}
+function Remove-KnownMonitorNetwork {
+    $k = [string]$script:GateKey
+    if ($k -eq '') { return }
+    $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @(@(Get-KnownMonitorNetworks) | Where-Object { $_ -ne $k }) -Compress)
+    try { Save-NtAppSettings -State $State } catch { }
+    Add-NtAlert -State $State -Level 'info' -Text ('This network is forgotten: next time on it, monitoring starts paused ({0})' -f $k)
+}
+function Get-GateNetName {
+    param($Id)
+    if ($null -eq $Id) { return 'this network' }
+    if ([string]$Id.Kind -eq 'Wi-Fi') { return ('Wi-Fi "{0}"' -f $Id.Ssid) }
+    ('the wired network (router {0})' -f $Id.GwIP)
+}
+# At start: is this a network where monitoring was started before? If the network cannot be told
+# yet (Wi-Fi name not known), the tool waits paused and decides as soon as it knows.
+function Initialize-MonitorGate {
+    if (-not [bool]$State.Settings['AskOnNewNetwork']) { return }
+    $id = $null
+    try { $id = Get-NtNetworkIdentity } catch { }
+    if ($null -ne $id -and -not [bool]$id.Pending) { Update-MonitorGate $id; return }
+    $script:GatePaused = $true
+    $script:UserPaused = $true; $State.MonPaused = $true; $script:UserPausedAt = Get-Date
+    Sync-Paused; Set-NtAppUsageToggle -Paused $true
+    $script:NetIdForce = $true
+    Write-NtLog 'Start: network not identified yet - monitoring waits until it is'
+}
+
+# Called whenever the current network is identified. $Id: from Get-NtNetworkIdentity, or $null.
+function Update-MonitorGate {
+    param($Id)
+    if (-not [bool]$State.Settings['AskOnNewNetwork']) {
+        if ($script:GatePaused) { $script:GatePaused = $false; Set-MonitoringPaused $false -Reason 'Monitoring started' -ByUser $false }
+        return
+    }
+    if ($null -eq $Id -or [bool]$Id.Pending) { return }
+    $k = Get-NtNetworkKey $Id
+    if ($k -eq '' -or $k -eq [string]$script:GateKey) { return }
+    $script:GateKey = $k
+    if (@(Get-KnownMonitorNetworks) -contains $k) {
+        if ($script:GatePaused -and -not $script:ManualPause) { $script:GatePaused = $false; Set-MonitoringPaused $false -Reason ('Known network ({0}): monitoring started' -f (Get-GateNetName $Id)) -ByUser $false }
+        return
+    }
+    $nm = Get-GateNetName $Id
+    if ($script:UserPaused) { if (-not $script:ManualPause) { $script:GatePaused = $true }; return }
+    $script:GatePaused = $true
+    Set-MonitoringPaused $true -Reason ('New network ({0}): monitoring is not started here yet. Press the start button in APP USAGE (top right) to monitor it - the tool then remembers this network.' -f $nm) -ByUser $false
+    try { Set-NtAssistantSay -State $State -Text ('New network: {0}! I am not scanning anything here until you press start (top right). After that I will remember it.' -f $nm) -Mood 'normal' -HoldMs 15000 } catch { }
+}
+
 Set-NtAppUsageToggle -Action { try { Set-MonitoringPaused (-not $script:UserPaused) } catch { Write-GuiError 'Pause monitoring' $_ } } -Paused $false
 
 function Start-Scan {
@@ -1197,6 +1351,8 @@ function Invoke-NetworkChanged {
     param([string]$Old, [string]$New, [bool]$Full)
     $script:NextPublic = (Get-Date).AddSeconds(5)      # public Wi-Fi / VPN: look again on the new network
     $script:VpnGeoWanted = $true
+    # was monitoring started on the new network before? Decide BEFORE anything is scanned there
+    try { Enter-NetworkGate } catch { Write-GuiError 'New network check' $_ }
     $txt = ('Network changed: {0}  ->  {1}' -f (Get-NetShortText $Old), (Get-NetShortText $New))
     if (-not $Full) { $txt = $New }
     try { Add-NtAlert -State $State -Level 'info' -Text $txt } catch { Write-NtLog -Level Info -Message $txt }
@@ -1229,8 +1385,28 @@ function Invoke-NetworkChanged {
     $script:LastNets = [DateTime]::MinValue
     $script:LastWifi = [DateTime]::MinValue
     $script:LastChecks = (Get-Date).AddSeconds(-270)     # network checks again in about 30 s
+    if ($script:UserPaused) {
+        $State.Summary = 'Network changed - monitoring paused here (press start in APP USAGE to monitor this network)'
+        return
+    }
     $State.Summary = 'Network changed - rescanning...'
     if ($null -eq $script:ScanJob) { Start-Scan $true } else { $script:RescanNow = $true }
+}
+
+# On a network change: identify the new network at once. Known (monitored before) -> carry on;
+# new -> pause before the first scan; not identifiable yet (Wi-Fi name still unknown) -> pause
+# quietly and let Update-DataNetwork decide as soon as it knows.
+function Enter-NetworkGate {
+    if (-not [bool]$State.Settings['AskOnNewNetwork']) { return }
+    $script:GateKey = $null
+    $id = $null
+    try { $id = Get-NtNetworkIdentity } catch { }
+    if ($null -eq $id) { return }                        # no network at all (cable out, Wi-Fi off): nothing to scan anyway
+    if (-not [bool]$id.Pending) { Update-MonitorGate $id; return }
+    $script:NetIdForce = $true
+    if ($script:UserPaused) { if (-not $script:ManualPause) { $script:GatePaused = $true }; return }
+    $script:GatePaused = $true
+    Set-MonitoringPaused $true -Reason 'Network changed - checking which network this is' -ByUser $false -Quiet $true
 }
 
 # Called from the timer; cheap (reads adapter info, no network traffic). Waits 3 s for the
@@ -1302,6 +1478,7 @@ function Update-DataNetwork {
     $script:NetIdPending = $false
     $script:NetIdNext = $now.AddSeconds(60)
     if (Set-NtDataNetwork -State $State -Id $id) { Invoke-DataNetworkChanged }
+    try { Update-MonitorGate $id } catch { Write-GuiError 'New network check' $_ }
 }
 
 function Start-Intel {
@@ -2190,7 +2367,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2240,6 +2417,7 @@ function Invoke-PaletteEntry {
                 'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } }
                 'pausemon' { Set-MonitoringPaused (-not $script:UserPaused) }
                 'public' { Switch-PublicModeHere }
+                'forgetnet' { Remove-KnownMonitorNetwork }
             }
         }
     }
@@ -2638,13 +2816,14 @@ function Get-ExportTarget {
     if ($sel -eq $pagePing)  { return 'Ping graph' }
     if ($sel -eq $pagePres)  { return 'Device timeline' }
     if ($sel -eq $pageEvents) { return 'Events' }
+    if ($sel -eq $pageConns) { return 'Conns' }
     ''
 }
 
 function Update-ExportButton {
     $t = Get-ExportTarget
     $btnExport.Enabled = ($t -ne '')
-    if ($t -eq 'Log' -or $t -eq 'ToolsTxt' -or $t -eq 'CmdsTxt') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
+    if ($t -eq 'Log' -or $t -eq 'ToolsTxt' -or $t -eq 'CmdsTxt') { $btnExport.Text = 'Export TXT' } elseif ($t -eq 'Conns') { $btnExport.Text = 'Export CSV' } else { $btnExport.Text = 'Export PNG' }
 }
 
 $btnExport.Add_Click({
@@ -2653,6 +2832,7 @@ $btnExport.Add_Click({
         if ($target -eq '') { return }
         if ($target -eq 'Topology' -and -not $State.HasData) { return }
         $stamp = (Get-Date).ToString('yyyy-MM-dd_HHmm')
+        if ($target -eq 'Conns') { [void](Show-NtConnsExport); return }
         if ($target -eq 'ToolsTxt' -or $target -eq 'CmdsTxt') {
             $o = $(if ($target -eq 'CmdsTxt') { Get-NtToolOutput -Key 'cmds' } else { Get-NtToolOutput })
             $dlg = New-Object System.Windows.Forms.SaveFileDialog
@@ -2909,10 +3089,12 @@ $timer.Add_Tick({
         } catch { Write-GuiError 'Assistant' $_ }
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
+        try { Update-NtConnsTab -State $State -Visible ($tabs.SelectedTab -eq $pageConns) } catch { Write-GuiError 'App connections' $_ }
         Update-NtToolsTab -State $State
         try { Update-NavBar } catch { }
         try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
+        try { Invoke-PauseSweep } catch { }
         try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
         try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
         try { Test-RebuildNeeded } catch { }
@@ -3120,7 +3302,8 @@ $form.Add_Shown({
     # other startup step runs on its own: one failing step can no longer freeze the tool.
     try { $timer.Start() } catch { Write-GuiError 'Startup: timer' $_ }
     $steps = @(
-        @{ Name = 'first scan';      Run = { Start-Scan $true } },
+        @{ Name = 'network check';   Run = { Initialize-MonitorGate } },
+        @{ Name = 'first scan';      Run = { if (-not $script:UserPaused) { Start-Scan $true } } },
         @{ Name = 'export button';   Run = { Update-ExportButton } },
         @{ Name = 'schedule';        Run = { Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm')) } },
         @{ Name = 'history';         Run = { $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History } },

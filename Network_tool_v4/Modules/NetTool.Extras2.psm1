@@ -1159,18 +1159,23 @@ function Invoke-NtToolDnsBench {
 
 # ============================================================================ service board
 
+# The built-in services: @(name, host) pairs (also used by the App connections tab).
+function Get-NtServiceBoardList {
+    @(
+        @('Google', 'www.google.com'), @('YouTube', 'www.youtube.com'), @('Microsoft 365 / Outlook', 'outlook.office.com'), @('Teams', 'teams.microsoft.com'),
+        @('Netflix', 'www.netflix.com'), @('Spotify', 'open.spotify.com'), @('Steam', 'store.steampowered.com'), @('PlayStation Network', 'my.account.sony.com'),
+        @('Xbox network', 'xsts.auth.xboxlive.com'), @('Discord', 'discord.com'), @('Twitch', 'www.twitch.tv'), @('Apple iCloud', 'www.icloud.com'),
+        @('WhatsApp', 'web.whatsapp.com'), @('Facebook', 'www.facebook.com'), @('Instagram', 'www.instagram.com'), @('GitHub', 'github.com'),
+        @('Cloudflare', 'www.cloudflare.com'), @('BankID', 'www.bankid.no'), @('Vipps', 'vipps.no'), @('NRK', 'www.nrk.no'), @('Altinn', 'www.altinn.no'), @('Finn', 'www.finn.no'))
+}
+
 # Is it me or them? DNS, TCP connect (443) and an HTTPS answer for popular services. Any HTTP
 # answer (also 403 / 404) counts as reachable. $Extra: "Name=host" items.
 function Invoke-NtToolServiceBoard {
     [CmdletBinding()]
     param($Sync, [string[]]$Extra = @())
     $list = New-Object System.Collections.ArrayList
-    foreach ($x in @(
-        @('Google', 'www.google.com'), @('YouTube', 'www.youtube.com'), @('Microsoft 365 / Outlook', 'outlook.office.com'), @('Teams', 'teams.microsoft.com'),
-        @('Netflix', 'www.netflix.com'), @('Spotify', 'open.spotify.com'), @('Steam', 'store.steampowered.com'), @('PlayStation Network', 'my.account.sony.com'),
-        @('Xbox network', 'xsts.auth.xboxlive.com'), @('Discord', 'discord.com'), @('Twitch', 'www.twitch.tv'), @('Apple iCloud', 'www.icloud.com'),
-        @('WhatsApp', 'web.whatsapp.com'), @('Facebook', 'www.facebook.com'), @('Instagram', 'www.instagram.com'), @('GitHub', 'github.com'),
-        @('Cloudflare', 'www.cloudflare.com'), @('BankID', 'www.bankid.no'), @('Vipps', 'vipps.no'), @('NRK', 'www.nrk.no'), @('Altinn', 'www.altinn.no'), @('Finn', 'www.finn.no'))) { [void]$list.Add($x) }
+    foreach ($x in @(Get-NtServiceBoardList)) { [void]$list.Add($x) }
     foreach ($e in $Extra) { $p = ([string]$e).Split('='); if ($p.Count -eq 2 -and $p[1].Trim() -match '^[A-Za-z0-9\.\-]+$') { [void]$list.Add(@($p[0].Trim(), $p[1].Trim())) } }
     $rows = New-Object System.Collections.ArrayList
     $sb = New-Object System.Text.StringBuilder
@@ -1279,4 +1284,4 @@ function Invoke-NtSyslogListener {
     } finally { if ($null -ne $u) { try { $u.Close() } catch { } } }
 }
 
-Export-ModuleMember -Function Invoke-NtToolDnsBench, Invoke-NtToolServiceBoard, Get-NtPublicGeo, Get-NtPublicNetInfo, Invoke-NtToolRoam, Invoke-NtToolSegment, Invoke-NtWakeAndVerify, ConvertFrom-NtOidMac, Invoke-NtToolSwitchPorts, Get-NtPoeData, Invoke-NtToolPoe, Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener
+Export-ModuleMember -Function Get-NtServiceBoardList, Invoke-NtToolDnsBench, Invoke-NtToolServiceBoard, Get-NtPublicGeo, Get-NtPublicNetInfo, Invoke-NtToolRoam, Invoke-NtToolSegment, Invoke-NtWakeAndVerify, ConvertFrom-NtOidMac, Invoke-NtToolSwitchPorts, Get-NtPoeData, Invoke-NtToolPoe, Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener

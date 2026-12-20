@@ -820,3 +820,25 @@ APP USAGE BOX (top right, left of AIKO)
   are fenced off, so the box shows real traffic only. Tools and tests you start yourself still work. The
   paused time is treated like sleep: not counted as an outage or as devices being offline.
   Also in the tray menu and the Ctrl+L search ("pause").
+
+NETWORKTOOL.EXE (build it yourself) AND PINNING
+  Build-Exe.ps1 packs Network_tool.ps1, the Modules folder and speed-servers.json into one
+  program, NetworkTool.exe, with the tool's icon. Run it in Windows PowerShell 5.1:
+      .\Build-Exe.ps1                     (exe next to the script, adds "Network tool" to the Start menu)
+      .\Build-Exe.ps1 -NoStartMenu
+      .\Build-Exe.ps1 -OutDir D:\Tools\NetworkTool
+  The Data folder is NOT packed: the exe reads Data (settings, history, per-network folders) and
+  Libs from the folder it is in. With the exe next to Network_tool.ps1 the exe and the script use
+  the same Data folder - start whichever you like, it is the same tool and the same data.
+  The exe runs the tool inside its own process (no powershell.exe, no console window). The packed
+  code is unpacked once per build to %LOCALAPPDATA%\NetworkTool\app\<version>; older versions
+  are removed automatically. Build again after changing the code, or the colour theme (icon).
+  Arguments are passed on:  NetworkTool.exe -StartMinimized
+  The exe's source is Launcher\NetworkTool.cs. Consider adding NetworkTool.exe to .gitignore.
+  Errors that stop the exe are shown and written to Data\exe-errors.log.
+  Pinning: start the tool, right-click its taskbar button -> Pin to taskbar (or right-click
+  "Network tool" in the Start menu -> Pin). The pin starts NetworkTool.exe, and the running window
+  - also when started from the script - shares the pinned button.
+  Only one copy runs at a time: starting it again (pin, exe, script) brings the running window to
+  the front, also out of the tray. "Start with Windows", "Restart as administrator" and theme
+  restarts use the exe when the tool runs as the exe (or when the exe is next to the script).

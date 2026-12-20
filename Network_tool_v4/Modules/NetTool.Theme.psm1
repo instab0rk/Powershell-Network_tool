@@ -46,7 +46,10 @@ $script:Themes = @{
 $script:ThemeOrder = @('amber', 'green', 'blue', 'cyan', 'red', 'white', 'synthwave', 'solarized', 'nord', 'dracula', 'paper')
 $script:ThemeName = 'amber'
 try {
-    $sf = Join-Path (Split-Path $PSScriptRoot -Parent) 'Data\settings.json'
+    # the Data folder is next to the script, or next to NetworkTool.exe when run as the exe
+    $dataRoot = Split-Path $PSScriptRoot -Parent
+    if ([string]$env:NETTOOL_EXE -ne '' -and (Test-Path -LiteralPath ([string]$env:NETTOOL_EXE))) { $dataRoot = Split-Path -Parent ([string]$env:NETTOOL_EXE) }
+    $sf = Join-Path $dataRoot 'Data\settings.json'
     if (Test-Path -LiteralPath $sf) {
         $so = (Get-Content -Raw -LiteralPath $sf) | ConvertFrom-Json
         $tn = ([string]$so.Theme).ToLower()

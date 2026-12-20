@@ -33,17 +33,25 @@ param(
     [double]$SpeedTestHours = 24,
     [switch]$StartMinimized,
     [switch]$Attached,          # run inside the current console instead of detaching
-    [switch]$Detached           # set by the relaunch itself
+    [switch]$Detached,          # set by the relaunch itself
+    [switch]$Restarted          # set by "Restart as administrator": wait for the old copy to close
 )
 
-$root = $PSScriptRoot
-if (-not $root) { $root = (Get-Location).Path }
+# $appDir: where the code is (this script and Modules). $root: where Data, Libs and the launcher
+# live. Run as the script both are this folder. Run as NetworkTool.exe (built by Build-Exe.ps1) the
+# code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
+# the same Data folder when the exe sits next to the script.
+$appDir = $PSScriptRoot
+if (-not $appDir) { $appDir = (Get-Location).Path }
+$script:ExePath = [string]$env:NETTOOL_EXE
+$root = $appDir
+if ($script:ExePath -ne '' -and (Test-Path -LiteralPath $script:ExePath)) { $root = Split-Path -Parent $script:ExePath } else { $script:ExePath = '' }
 
 # Run detached: relaunch as a separate, hidden PowerShell process (single-threaded apartment, which
 # WinForms and WebView2 need) and give the console back at once. Closing the console no longer
 # closes the tool. -Attached keeps it in the current console, if that is already STA.
 $needSta = ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA')
-if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
+if ($PSCommandPath -and $script:ExePath -eq '' -and -not $Detached -and (-not $Attached -or $needSta)) {
     $argList = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $PSCommandPath), '-Detached')
     foreach ($k in $PSBoundParameters.Keys) {
         if ($k -eq 'Attached' -or $k -eq 'Detached') { continue }
@@ -63,15 +71,66 @@ if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
     return
 }
 
+# Starts a new copy of the tool the same way this one runs (exe or script), e.g. after a theme
+# change or to get administrator rights. -Restarted makes it wait until this copy has closed.
+function Start-NtSelfCopy {
+    param([bool]$Admin = $false)
+    if ($script:ExePath -ne '') {
+        if ($Admin) { Start-Process -FilePath $script:ExePath -ArgumentList '-Restarted' -Verb RunAs }
+        else { Start-Process -FilePath $script:ExePath -ArgumentList '-Restarted' }
+        return
+    }
+    $sp = $PSCommandPath
+    if (-not $sp) { $sp = Join-Path $appDir 'Network_tool.ps1' }
+    $a = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached -Restarted' -f $sp)
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($Admin) { Start-Process -FilePath $ps -Verb RunAs -WindowStyle Hidden -ArgumentList $a }
+    else { Start-Process -FilePath $ps -WindowStyle Hidden -ArgumentList $a }
+}
+
+# ------------------------------------------------------------------ one copy at a time
+# A second start (pinned button, NetworkTool.exe, Start menu, the script again) brings the running
+# window to the front - also out of the tray - instead of opening the tool twice.
+$script:ShowEvent = $null
+$script:InstanceMutex = $null
+try {
+    $script:InstanceMutex = New-Object System.Threading.Mutex($false, 'Local\NetworkTool.LanTerminal')
+    $gotIt = $false
+    try { $gotIt = $script:InstanceMutex.WaitOne($(if ($Restarted) { 20000 } else { 0 })) }
+    catch [System.Threading.AbandonedMutexException] { $gotIt = $true }      # the last copy crashed
+    if (-not $gotIt) {
+        try {
+            if (-not ('NtFgV1' -as [type])) { Add-Type -TypeDefinition 'public static class NtFgV1 { [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid); }' }
+            [void][NtFgV1]::AllowSetForegroundWindow(-1)
+        } catch { }
+        try { $ev = [System.Threading.EventWaitHandle]::OpenExisting('Local\NetworkTool.LanTerminal.Show'); [void]$ev.Set(); $ev.Dispose() } catch { }
+        return
+    }
+    $script:ShowEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\NetworkTool.LanTerminal.Show')
+    # run as NetworkTool.exe: older unpacked versions are not needed any more (only one copy runs)
+    $cacheNow = [string]$env:NETTOOL_APPCACHE
+    if ($script:ExePath -ne '' -and $cacheNow -ne '' -and (Test-Path -LiteralPath $cacheNow)) {
+        foreach ($old in @(Get-ChildItem -LiteralPath (Split-Path -Parent $cacheNow) -Directory -ErrorAction SilentlyContinue)) {
+            if ($old.FullName -ne $cacheNow -and ((Get-Date) - $old.LastWriteTime).TotalMinutes -ge 2) { try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch { } }
+        }
+    }
+} catch [System.UnauthorizedAccessException] {
+    # the running copy is elevated and this one is not: Windows does not let them share the lock
+    if (-not $Restarted) {
+        try { Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('The Network tool is already running (as administrator). Open it from the tray icon.', 'Network tool') } catch { }
+        return
+    }
+} catch { }
+
 # ------------------------------------------------------------------ modules
-$modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch') {
+$modDir = Join-Path $appDir 'Modules'
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
     } catch {
-        throw ("Could not load {0}: {1}`nIf the files came from a download, run:  Get-ChildItem -Recurse '{2}' | Unblock-File" -f $p, $_.Exception.Message, $root)
+        throw ("Could not load {0}: {1}`nIf the files came from a download, run:  Get-ChildItem -Recurse '{2}' | Unblock-File" -f $p, $_.Exception.Message, $appDir)
     }
 }
 
@@ -198,108 +257,23 @@ $cText = Get-NtColor 'Text'
 $cSub  = Get-NtColor 'Sub'
 
 # ---- own icon in the theme colours (window, taskbar, tray, startup shortcut)
-# An own taskbar identity, so Windows shows this icon instead of grouping it under PowerShell.
-try {
-    if (-not ('NtAppIdV1' -as [type])) {
-        Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class NtAppIdV1 {
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);
-}
-'@
-    }
-    [void][NtAppIdV1]::SetCurrentProcessExplicitAppUserModelID('NetworkTool.LanTerminal')
-} catch { }
+# An own taskbar identity, so Windows shows this icon instead of grouping it under PowerShell
+# (the same identity as NetworkTool.exe, so a pinned launcher and the window share one button).
+Set-NtProcessAppId
 $script:AppIconPath = ''
 try {
-    if (-not ('NtIconV1' -as [type])) {
-        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
-using System;
-using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.IO;
-// The tool's icon, drawn in the theme colours: a dark rounded tile with a glowing border and a
-// small network (router in the middle, three devices around it). Written as a multi-size .ico.
-public static class NtIconV1 {
-    static GraphicsPath Round(RectangleF r, float rad) {
-        GraphicsPath p = new GraphicsPath();
-        float d = rad * 2;
-        p.AddArc(r.X, r.Y, d, d, 180, 90);
-        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-        p.CloseFigure();
-        return p;
-    }
-
-    public static Bitmap Draw(int s, Color back, Color line, Color text, Color hi) {
-        Bitmap b = new Bitmap(s, s, PixelFormat.Format32bppArgb);
-        using (Graphics g = Graphics.FromImage(b)) {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            float k = s / 32f;
-            float bw = Math.Max(1f, 1.6f * k);
-            RectangleF tile = new RectangleF(bw / 2, bw / 2, s - bw, s - bw);
-            using (GraphicsPath p = Round(tile, Math.Max(2f, 6f * k))) {
-                using (SolidBrush br = new SolidBrush(back)) g.FillPath(br, p);
-                using (Pen pn = new Pen(text, bw)) g.DrawPath(pn, p);
-            }
-            if (s >= 24) {
-                // faint scanlines on the bigger sizes
-                using (Pen sl = new Pen(Color.FromArgb(40, 0, 0, 0), 1)) for (int y = (int)(3 * k); y < s - 2 * k; y += Math.Max(2, (int)(3 * k))) g.DrawLine(sl, 2 * k, y, s - 2 * k, y);
-            }
-            PointF c = new PointF(16 * k, 17.5f * k);
-            PointF[] n = { new PointF(16 * k, 7.5f * k), new PointF(7.5f * k, 24.5f * k), new PointF(24.5f * k, 24.5f * k) };
-            using (Pen ln = new Pen(text, s <= 16 ? 1f : Math.Max(1f, 1.8f * k))) foreach (PointF q in n) g.DrawLine(ln, c, q);
-            float rc = 4.2f * k, rn = 3.1f * k;
-            if (s <= 16) { rc = 2.4f; rn = 1.9f; }
-            else using (SolidBrush glow = new SolidBrush(Color.FromArgb(70, text))) g.FillEllipse(glow, c.X - rc * 1.6f, c.Y - rc * 1.6f, rc * 3.2f, rc * 3.2f);
-            using (SolidBrush nb = new SolidBrush(text)) {
-                g.FillEllipse(nb, c.X - rc, c.Y - rc, rc * 2, rc * 2);
-                foreach (PointF q in n) g.FillEllipse(nb, q.X - rn, q.Y - rn, rn * 2, rn * 2);
-            }
-            using (SolidBrush hb = new SolidBrush(hi)) g.FillEllipse(hb, c.X - rc * 0.45f, c.Y - rc * 0.45f, rc * 0.9f, rc * 0.9f);
-        }
-        return b;
-    }
-
-    // ICO with PNG-compressed images (16, 20, 24, 32, 40, 48, 64, 256 px).
-    public static byte[] BuildIco(Color back, Color line, Color text, Color hi) {
-        int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 256 };
-        byte[][] pngs = new byte[sizes.Length][];
-        for (int i = 0; i < sizes.Length; i++) {
-            using (Bitmap bm = Draw(sizes[i], back, line, text, hi))
-            using (MemoryStream ms = new MemoryStream()) { bm.Save(ms, ImageFormat.Png); pngs[i] = ms.ToArray(); }
-        }
-        using (MemoryStream o = new MemoryStream())
-        using (BinaryWriter w = new BinaryWriter(o)) {
-            w.Write((short)0); w.Write((short)1); w.Write((short)sizes.Length);
-            int off = 6 + 16 * sizes.Length;
-            for (int i = 0; i < sizes.Length; i++) {
-                w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i])); w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i]));
-                w.Write((byte)0); w.Write((byte)0); w.Write((short)1); w.Write((short)32);
-                w.Write(pngs[i].Length); w.Write(off);
-                off += pngs[i].Length;
-            }
-            foreach (byte[] p in pngs) w.Write(p);
-            w.Flush();
-            return o.ToArray();
-        }
-    }
-}
-'@
-    }
-    if (-not (Test-Path -LiteralPath $dataDir)) { [void](New-Item -ItemType Directory -Path $dataDir -Force) }
-    $script:AppIconPath = Join-Path $dataDir ('icon-{0}.ico' -f (Get-NtThemeName))
-    $icoBytes = [NtIconV1]::BuildIco((Get-NtColor 'Back'), (Get-NtColor 'Line'), (Get-NtColor 'Text'), (Get-NtColor 'Hi'))
-    [System.IO.File]::WriteAllBytes($script:AppIconPath, $icoBytes)
+    $script:AppIconPath = New-NtAppIconFile -Path (Join-Path $dataDir ('icon-{0}.ico' -f (Get-NtThemeName))) -Back (Get-NtColor 'Back') -Line (Get-NtColor 'Line') -Text (Get-NtColor 'Text') -Hi (Get-NtColor 'Hi')
 } catch { Write-NtLog -Level Warn -Message ('App icon: {0}' -f $_.Exception.Message); $script:AppIconPath = '' }
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NETWORK TOOL // root@lan'
 if ($script:AppIconPath -ne '') { try { $form.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
+$form.Add_HandleCreated({
+    try {
+        $r = Set-NtWindowTaskbarInfo -Handle $form.Handle -Root $root -IconPath ([string]$script:AppIconPath) -ScriptPath ([string]$PSCommandPath) -ExePath $script:ExePath
+        if ([string]$r -ne '') { Write-NtLog -Level Warn -Message ('Taskbar pin info: ' + $r) }
+    } catch { }
+})
 try { $lbl0 = Get-NtDataNetworkLabel -State $State; if ($lbl0 -ne '') { $form.Text += ' // ' + $lbl0 } } catch { }
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 # start centred on the screen the mouse is on, at 85 % of its usable height (no wider than about
@@ -1374,14 +1348,22 @@ function Set-StartWithWindows {
         return
     }
     $scriptPath = $PSCommandPath
-    if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
+    if (-not $scriptPath) { $scriptPath = Join-Path $appDir 'Network_tool.ps1' }
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($startupLink)
-    $lnk.TargetPath = (Join-Path $PSHOME 'powershell.exe')
-    $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached -StartMinimized' -f $scriptPath)
+    $launcher = $script:ExePath
+    if ($launcher -eq '') { $launcher = Join-Path $root 'NetworkTool.exe' }
+    if (Test-Path -LiteralPath $launcher) {
+        $lnk.TargetPath = $launcher
+        $lnk.Arguments = '-StartMinimized'
+        $lnk.IconLocation = ('{0},0' -f $launcher)
+    } else {
+        $lnk.TargetPath = (Join-Path $PSHOME 'powershell.exe')
+        $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached -StartMinimized' -f $scriptPath)
+        if ([string]$script:AppIconPath -ne '' -and (Test-Path -LiteralPath $script:AppIconPath)) { $lnk.IconLocation = ('{0},0' -f $script:AppIconPath) }
+    }
     $lnk.WorkingDirectory = $root
     $lnk.Description = 'Network tool (starts minimized in the system tray)'
-    if ([string]$script:AppIconPath -ne '' -and (Test-Path -LiteralPath $script:AppIconPath)) { $lnk.IconLocation = ('{0},0' -f $script:AppIconPath) }
     $lnk.Save()
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     Write-NtLog ('Start with Windows: on ({0})' -f $startupLink)
@@ -1564,14 +1546,12 @@ $State.Hooks.PauseAll = { try { $timer.Stop() } catch { } }
 $State.Hooks.ResumeAll = { try { $timer.Start() } catch { } }
 $State.Hooks.Restart = {
     try {
-        $scriptPath = $PSCommandPath
-        if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
         if (-not $State.SkipSave) {
             try { Save-NtPresence -State $State } catch { }
             try { Save-NtApStats -State $State } catch { }
         }
-        # hidden: no console window for the new copy (the GUI is the only window)
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached' -f $scriptPath)
+        # hidden: no console window for the new copy (the GUI is the only window); it waits for this one to close
+        Start-NtSelfCopy -Admin $false
         # ReallyExit makes FormClosing skip the hide-to-tray step; the "close to tray" setting itself
         # must stay untouched, or the new copy would start with it switched off
         $script:ReallyExit = $true
@@ -1859,9 +1839,7 @@ $miTrace.Add_Click({
 # packet capture needs admin: restart this script elevated
 $State.Tools.OnRestartAdmin = {
     try {
-        $scriptPath = $PSCommandPath
-        if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached' -f $scriptPath)
+        Start-NtSelfCopy -Admin $true
         $script:ReallyExit = $true           # this copy really exits (FormClosing skips hide-to-tray); the setting stays as it is
         $form.Close()
     } catch { Write-GuiError 'Restart as administrator' $_ }
@@ -2595,6 +2573,10 @@ $script:LastTickWall = [DateTime]::MinValue
 $script:AppUseTick = [System.Diagnostics.Stopwatch]::StartNew()
 $timer.Add_Tick({
     try {
+        # another start of the tool asked for this window
+        if ($null -ne $script:ShowEvent -and $script:ShowEvent.WaitOne(0)) {
+            try { Show-FromTray; $form.TopMost = $true; $form.TopMost = $false; $form.Activate() } catch { }
+        }
         if ($script:AppUseTick.ElapsedMilliseconds -ge 1000 -and $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Minimized -and $form.Visible) {
             $script:AppUseTick.Restart()
             $pcD = 0.0; $pcU = 0.0
@@ -2713,7 +2695,7 @@ $timer.Add_Tick({
             if (Test-Path -LiteralPath $ouiTsv) { $stale = (((Get-Date) - (Get-Item -LiteralPath $ouiTsv).LastWriteTime).TotalDays -gt 60) }
             if ($stale) {
                 $script:OuiRs = New-NtRunspace
-                $script:OuiJob = Start-NtWorker -Runspace $script:OuiRs -Modules @((Get-NtCoreModulePath), (Join-Path $root 'Modules\NetTool.Intel.psm1')) -Command 'Update-NtOuiDatabase' -Arguments @{ OutPath = $ouiTsv }
+                $script:OuiJob = Start-NtWorker -Runspace $script:OuiRs -Modules @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Intel.psm1')) -Command 'Update-NtOuiDatabase' -Arguments @{ OutPath = $ouiTsv }
             }
         }
 

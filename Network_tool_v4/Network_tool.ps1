@@ -194,8 +194,109 @@ $cNode = Get-NtColor 'Node'
 $cText = Get-NtColor 'Text'
 $cSub  = Get-NtColor 'Sub'
 
+# ---- own icon in the theme colours (window, taskbar, tray, startup shortcut)
+# An own taskbar identity, so Windows shows this icon instead of grouping it under PowerShell.
+try {
+    if (-not ('NtAppIdV1' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NtAppIdV1 {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] public static extern int SetCurrentProcessExplicitAppUserModelID(string id);
+}
+'@
+    }
+    [void][NtAppIdV1]::SetCurrentProcessExplicitAppUserModelID('NetworkTool.LanTerminal')
+} catch { }
+$script:AppIconPath = ''
+try {
+    if (-not ('NtIconV1' -as [type])) {
+        Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+// The tool's icon, drawn in the theme colours: a dark rounded tile with a glowing border and a
+// small network (router in the middle, three devices around it). Written as a multi-size .ico.
+public static class NtIconV1 {
+    static GraphicsPath Round(RectangleF r, float rad) {
+        GraphicsPath p = new GraphicsPath();
+        float d = rad * 2;
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    public static Bitmap Draw(int s, Color back, Color line, Color text, Color hi) {
+        Bitmap b = new Bitmap(s, s, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(b)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            float k = s / 32f;
+            float bw = Math.Max(1f, 1.6f * k);
+            RectangleF tile = new RectangleF(bw / 2, bw / 2, s - bw, s - bw);
+            using (GraphicsPath p = Round(tile, Math.Max(2f, 6f * k))) {
+                using (SolidBrush br = new SolidBrush(back)) g.FillPath(br, p);
+                using (Pen pn = new Pen(text, bw)) g.DrawPath(pn, p);
+            }
+            if (s >= 24) {
+                // faint scanlines on the bigger sizes
+                using (Pen sl = new Pen(Color.FromArgb(40, 0, 0, 0), 1)) for (int y = (int)(3 * k); y < s - 2 * k; y += Math.Max(2, (int)(3 * k))) g.DrawLine(sl, 2 * k, y, s - 2 * k, y);
+            }
+            PointF c = new PointF(16 * k, 17.5f * k);
+            PointF[] n = { new PointF(16 * k, 7.5f * k), new PointF(7.5f * k, 24.5f * k), new PointF(24.5f * k, 24.5f * k) };
+            using (Pen ln = new Pen(text, s <= 16 ? 1f : Math.Max(1f, 1.8f * k))) foreach (PointF q in n) g.DrawLine(ln, c, q);
+            float rc = 4.2f * k, rn = 3.1f * k;
+            if (s <= 16) { rc = 2.4f; rn = 1.9f; }
+            else using (SolidBrush glow = new SolidBrush(Color.FromArgb(70, text))) g.FillEllipse(glow, c.X - rc * 1.6f, c.Y - rc * 1.6f, rc * 3.2f, rc * 3.2f);
+            using (SolidBrush nb = new SolidBrush(text)) {
+                g.FillEllipse(nb, c.X - rc, c.Y - rc, rc * 2, rc * 2);
+                foreach (PointF q in n) g.FillEllipse(nb, q.X - rn, q.Y - rn, rn * 2, rn * 2);
+            }
+            using (SolidBrush hb = new SolidBrush(hi)) g.FillEllipse(hb, c.X - rc * 0.45f, c.Y - rc * 0.45f, rc * 0.9f, rc * 0.9f);
+        }
+        return b;
+    }
+
+    // ICO with PNG-compressed images (16, 20, 24, 32, 40, 48, 64, 256 px).
+    public static byte[] BuildIco(Color back, Color line, Color text, Color hi) {
+        int[] sizes = { 16, 20, 24, 32, 40, 48, 64, 256 };
+        byte[][] pngs = new byte[sizes.Length][];
+        for (int i = 0; i < sizes.Length; i++) {
+            using (Bitmap bm = Draw(sizes[i], back, line, text, hi))
+            using (MemoryStream ms = new MemoryStream()) { bm.Save(ms, ImageFormat.Png); pngs[i] = ms.ToArray(); }
+        }
+        using (MemoryStream o = new MemoryStream())
+        using (BinaryWriter w = new BinaryWriter(o)) {
+            w.Write((short)0); w.Write((short)1); w.Write((short)sizes.Length);
+            int off = 6 + 16 * sizes.Length;
+            for (int i = 0; i < sizes.Length; i++) {
+                w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i])); w.Write((byte)(sizes[i] >= 256 ? 0 : sizes[i]));
+                w.Write((byte)0); w.Write((byte)0); w.Write((short)1); w.Write((short)32);
+                w.Write(pngs[i].Length); w.Write(off);
+                off += pngs[i].Length;
+            }
+            foreach (byte[] p in pngs) w.Write(p);
+            w.Flush();
+            return o.ToArray();
+        }
+    }
+}
+'@
+    }
+    if (-not (Test-Path -LiteralPath $dataDir)) { [void](New-Item -ItemType Directory -Path $dataDir -Force) }
+    $script:AppIconPath = Join-Path $dataDir ('icon-{0}.ico' -f (Get-NtThemeName))
+    $icoBytes = [NtIconV1]::BuildIco((Get-NtColor 'Back'), (Get-NtColor 'Line'), (Get-NtColor 'Text'), (Get-NtColor 'Hi'))
+    [System.IO.File]::WriteAllBytes($script:AppIconPath, $icoBytes)
+} catch { Write-NtLog -Level Warn -Message ('App icon: {0}' -f $_.Exception.Message); $script:AppIconPath = '' }
+
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NETWORK TOOL // root@lan'
+if ($script:AppIconPath -ne '') { try { $form.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
 try { $lbl0 = Get-NtDataNetworkLabel -State $State; if ($lbl0 -ne '') { $form.Text += ' // ' + $lbl0 } } catch { }
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 # start centred on the screen the mouse is on, at 85 % of its usable height (no wider than about
@@ -359,6 +460,7 @@ $form.Controls.Add($stage)
 # tray icon for alert balloons
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Information
+if ($script:AppIconPath -ne '') { try { $notify.Icon = New-Object System.Drawing.Icon($script:AppIconPath, [System.Windows.Forms.SystemInformation]::SmallIconSize) } catch { } }
 $notify.Text = 'Network tool'
 $notify.Visible = $true
 $State.Mon.Notify = $notify
@@ -1018,6 +1120,7 @@ function Set-StartWithWindows {
     $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached -StartMinimized' -f $scriptPath)
     $lnk.WorkingDirectory = $root
     $lnk.Description = 'Network tool (starts minimized in the system tray)'
+    if ([string]$script:AppIconPath -ne '' -and (Test-Path -LiteralPath $script:AppIconPath)) { $lnk.IconLocation = ('{0},0' -f $script:AppIconPath) }
     $lnk.Save()
     [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
     Write-NtLog ('Start with Windows: on ({0})' -f $startupLink)
@@ -1087,6 +1190,8 @@ $trayMenu.Add_Opening({
 $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Start with Windows (minimized)')
 $miStartup.CheckOnClick = $true
 $miStartup.Checked = (Test-StartWithWindows)
+# keep the startup shortcut's icon in step with the theme
+if ($miStartup.Checked) { try { Set-StartWithWindows $true } catch { } }
 [void]$trayMenu.Items.Add($miStartup)
 $miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
 $miMinTray.CheckOnClick = $true

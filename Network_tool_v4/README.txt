@@ -716,3 +716,9 @@ ADDRESS BAR
   Click it or press Ctrl+L to search (tabs, tools, settings, quick commands,
   devices, actions); results drop down under the bar. Enter opens, Esc goes back
   to the path.
+
+ICON
+  The window, taskbar button, tray icon and startup shortcut use the tool's own icon
+  (a small network on a dark tile) drawn in the colours of the current theme. It is
+  written to Data\icon-<theme>.ico. The tool has its own taskbar identity, so it is
+  not grouped under PowerShell.

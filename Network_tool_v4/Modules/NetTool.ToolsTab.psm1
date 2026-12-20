@@ -19,6 +19,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras.psm1') -DisableNameChecki
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Reports.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras2.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Watch.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Presence.psm1') -DisableNameChecking
 
 $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
@@ -76,7 +77,9 @@ $script:ToolList = @(
     @('hotspot', 'Hotspot / captive portal check'),
     @('devreview', 'Device security review'),
     @('syslog', 'Router logs (syslog)'),
-    @('schedule', 'Scheduled tasks')
+    @('schedule', 'Scheduled tasks'),
+    @('mtu', 'MTU / fragmentation finder'),
+    @('uptime', 'Device uptime leaderboard')
 )
 
 # the list on the left is alphabetical
@@ -86,7 +89,7 @@ $script:ToolList = @($script:ToolList | Sort-Object { [string]$_[1] })
 $script:SchedTools = @(
     @('dnsfilter', 'DNS filtering test', ''), @('exposure', 'What the internet sees', ''), @('shares', 'Shared folders (LAN)', ''),
     @('ipv6', 'IPv6 overview', ''), @('hotspot', 'Hotspot / captive portal check', ''), @('devreview', 'Device security review', ''),
-    @('wifilog', 'Wi-Fi drops and roaming', ''), @('bt', 'Bluetooth scan', ''), @('snmp', 'SNMP read device', 'device IP'),
+    @('wifilog', 'Wi-Fi drops and roaming', ''), @('bt', 'Bluetooth scan', ''), @('mtu', 'MTU / fragmentation finder', ''), @('snmp', 'SNMP read device', 'device IP'),
     @('cmds', 'Quick command', 'command name start, then | and target, e.g. ping - 4 pings|192.168.1.1')
 )
 $script:SchedRunning = @{}
@@ -747,6 +750,21 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'mtu' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'mtu'; return }
+            $ui.Out.Clear()
+            $x = ([string]$ui.Target.Text).Trim()
+            if ($x -ne '' -and $x -notmatch '^[A-Za-z0-9\.\-]+$') { Add-NtToolOutput 'mtu' 'Extra target should be a host name or IP address.'; return }
+            Start-NtToolJob 'mtu' $Key 'Invoke-NtToolMtu' @{ Gateway = [string]$st.GwIP; Extra = $x }
+        }
+        'uptime' {
+            $days = 7
+            if ([string]$ui.Days.SelectedItem -match '^(\d+)') { $days = [int]$Matches[1] }
+            $sort = 'least'
+            switch ($ui.Sort.SelectedIndex) { 1 { $sort = 'drops' } 2 { $sort = 'most' } }
+            try { Save-NtPresence -State $st } catch { }
+            Set-NtTextKeepScroll $ui.Out (Get-NtUptimeBoard -State $st -Days $days -Sort $sort)
         }
         'ipv6' {
             $ui.Out.Clear()
@@ -1717,6 +1735,21 @@ function New-NtToolsTab {
     $u.Out.BringToFront()
     $script:UI['wifiqr'] = $u
 
+    # ---- MTU
+    $u = New-NtToolPanel 'mtu' 'MTU / fragmentation finder' 'Finds the biggest packet that reaches the router and the internet in one piece (don''t-fragment pings). A too-small or broken path MTU makes VPNs, games, VoIP or some web pages stall; the tool says what to set.'
+    $u.Target = New-NtTBox '' 200
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Find MTU' 'mtu' 'run'), (New-NtTButton 'Stop' 'mtu' 'stop'), (New-NtTLabel 'Also test (optional)'), $u.Target))
+    $script:UI['mtu'] = $u
+
+    # ---- Uptime leaderboard
+    $u = New-NtToolPanel 'uptime' 'Device uptime leaderboard' 'How much each device was online this week or month (from the device timeline), how often it dropped off and its longest absence - spots the flaky camera, smart plug or access point.'
+    $u.Days = New-NtTCombo -Items @('7 days', '30 days', '1 day') -Width 90
+    $u.Sort = New-NtTCombo -Items @('Least online first', 'Most drops first', 'Most online first') -Width 170
+    $u.Days.Add_SelectedIndexChanged({ try { Invoke-NtToolAction -Key 'uptime' -Action 'run' } catch { } })
+    $u.Sort.Add_SelectedIndexChanged({ try { Invoke-NtToolAction -Key 'uptime' -Action 'run' } catch { } })
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Period'), $u.Days, (New-NtTLabel 'Sort'), $u.Sort, (New-NtTButton 'Refresh' 'uptime' 'run')))
+    $script:UI['uptime'] = $u
+
     # ---- IPv6
     $u = New-NtToolPanel 'ipv6' 'IPv6 overview' 'Whether IPv6 works end to end: this PC''s IPv6 addresses (global, privacy, local), the prefix from your ISP, the router''s IPv6 route and DNS, which LAN devices use IPv6, and common setup problems.'
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Check IPv6' 'ipv6' 'run')))
@@ -1858,6 +1891,7 @@ function Show-NtToolPanel {
         }
         'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
         'spikes' { try { Invoke-NtToolAction -Key 'spikes' -Action 'run' } catch { } }
+        'uptime' { try { Invoke-NtToolAction -Key 'uptime' -Action 'run' } catch { } }
         'syslog' { $script:SyslogShownVer = -1; try { Update-NtSyslogPanel -Force $true } catch { } }
         'schedule' { try { Show-NtSchedules } catch { } }
         'wifiqr' { if ($ui.Profile.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'wifiqr' -Action 'refresh' } catch { } } }

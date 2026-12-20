@@ -681,6 +681,100 @@ function Invoke-NtToolDevReview {
     Write-NtToolLine $Sync 'What to do: log in to the device yourself, change any factory password, and look for a firmware update in its admin page or on the maker''s support site. A device that gets no updates any more is best kept on a guest / IoT network.'
 }
 
+# ============================================================================ MTU / fragmentation finder
+
+# One "don't fragment" ping with a payload of $Size bytes: 'ok', 'big' (too big for the path) or
+# 'lost' (no answer). Tries twice so one lost packet is not taken for "too big".
+function Test-NtDfPing {
+    param([string]$Target, [int]$Size, [int]$TimeoutMs = 1500)
+    $p = New-Object System.Net.NetworkInformation.Ping
+    try {
+        $buf = New-Object byte[] $Size
+        $opt = New-Object System.Net.NetworkInformation.PingOptions(64, $true)
+        $res = 'lost'
+        for ($i = 0; $i -lt 2; $i++) {
+            try {
+                $r = $p.Send($Target, $TimeoutMs, $buf, $opt)
+                $st = [string]$r.Status
+                if ($st -eq 'Success') { return 'ok' }
+                if ($st -eq 'PacketTooBig') { $res = 'big'; break }
+            } catch { }
+        }
+        $res
+    } finally { $p.Dispose() }
+}
+
+# Largest ping payload that gets through without being split, found by halving the range.
+# Returns @{ Mtu; Payload; Note } (Mtu 0 = target does not answer ping).
+function Find-NtPathMtu {
+    param([string]$Target, $Sync)
+    if ((Test-NtDfPing $Target 64) -ne 'ok') { return @{ Mtu = 0; Payload = 0; Note = 'does not answer ping' } }
+    if ((Test-NtDfPing $Target 1472) -eq 'ok') { return @{ Mtu = 1500; Payload = 1472; Note = '' } }
+    $lo = 64; $hi = 1472
+    $sawBig = $false
+    while ($hi - $lo -gt 1) {
+        if ($null -ne $Sync -and $Sync.Cancel) { break }
+        $mid = [int](($lo + $hi) / 2)
+        $r = Test-NtDfPing $Target $mid
+        if ($r -eq 'ok') { $lo = $mid } else { $hi = $mid; if ($r -eq 'big') { $sawBig = $true } }
+    }
+    $note = ''
+    if (-not $sawBig) { $note = 'big packets were silently dropped (no "too big" message): a black hole router, the classic cause of pages that hang' }
+    @{ Mtu = $lo + 28; Payload = $lo; Note = $note }
+}
+
+function Invoke-NtToolMtu {
+    [CmdletBinding()]
+    param($Sync, [string]$Gateway = '', [string]$Extra = '')
+    Write-NtToolLine $Sync 'MTU / FRAGMENTATION FINDER'
+    Write-NtToolLine $Sync 'Sends "don''t fragment" pings of different sizes to find the biggest packet that gets through in one piece.'
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'THIS PC (interface MTU)'
+    try {
+        foreach ($i in @(Get-NetIPInterface -AddressFamily IPv4 -ConnectionState Connected -ErrorAction Stop | Where-Object { $_.InterfaceAlias -notmatch 'Loopback' } | Sort-Object InterfaceMetric)) {
+            Write-NtToolLine $Sync ('  {0,-32} {1,5}{2}' -f $i.InterfaceAlias, $i.NlMtu, $(if ([int]$i.NlMtu -lt 1500) { '   (smaller than normal: VPN, tunnel or PPPoE adapter)' } else { '' }))
+        }
+    } catch { Write-NtToolLine $Sync ('  could not read: ' + $_.Exception.Message) }
+    Write-NtToolLine $Sync ''
+    $targets = @()
+    if ($Gateway -match '^\d{1,3}(\.\d{1,3}){3}$') { $targets += ,@($Gateway, 'Router') }
+    $targets += ,@('1.1.1.1', 'Internet (Cloudflare)')
+    $targets += ,@('8.8.8.8', 'Internet (Google)')
+    if ($Extra -ne '') { $targets += ,@($Extra, $Extra) }
+    Write-NtToolLine $Sync 'PATH MTU (largest packet in one piece)'
+    $inet = 0
+    $holes = $false
+    foreach ($t in $targets) {
+        if ($Sync.Cancel) { return }
+        $r = Find-NtPathMtu ([string]$t[0]) $Sync
+        if ($r.Mtu -eq 0) { Write-NtToolLine $Sync ('  {0,-24} {1,-16} {2}' -f $t[1], $t[0], 'no answer to ping - skipped'); continue }
+        $what = switch ($r.Mtu) {
+            1500 { 'normal Ethernet size' }
+            1492 { 'PPPoE (fibre / DSL login) - normal for that' }
+            default {
+                if ($r.Mtu -ge 1480) { 'slightly reduced (tunnel or PPPoE variant)' }
+                elseif ($r.Mtu -ge 1400) { 'reduced: VPN or tunnel on the way' }
+                else { 'small: VPN, mobile network or a misconfigured router' }
+            }
+        }
+        Write-NtToolLine $Sync ('  {0,-24} {1,-16} MTU {2,4}  (ping payload {3})  {4}' -f $t[1], $t[0], $r.Mtu, $r.Payload, $what)
+        if ($r.Note) { Write-NtToolLine $Sync ('      ! ' + $r.Note); $holes = $true }
+        if ([string]$t[1] -like 'Internet*' -and ($inet -eq 0 -or $r.Mtu -lt $inet)) { $inet = $r.Mtu }
+    }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'VERDICT'
+    if ($inet -eq 0) { Write-NtToolLine $Sync '  Could not measure the internet path (ping blocked?).' }
+    elseif ($inet -ge 1500) { Write-NtToolLine $Sync '  Full 1500 bytes all the way: nothing to fix.' }
+    else {
+        Write-NtToolLine $Sync ('  Packets bigger than {0} bytes are split or dropped on the way to the internet.' -f $inet)
+        Write-NtToolLine $Sync ('  - Usually harmless when the router does "MSS clamping" (most do); if some sites or VPNs hang or stall, set the router''s WAN MTU to {0}, or the VPN adapter''s MTU to about {1}.' -f $inet, ($inet - 80))
+        Write-NtToolLine $Sync ('  - Windows: netsh interface ipv4 set subinterface "<adapter>" mtu={0} store=persistent  (admin; undo with mtu=1500)' -f $inet)
+    }
+    if ($holes) { Write-NtToolLine $Sync '  - A "black hole" (big packets dropped without a message) makes some pages, downloads or VPNs stall: lowering the MTU as above works around it.' }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'MTU = biggest IP packet; ping payload = MTU - 28 bytes of IP and ICMP headers. Games, VoIP and VPNs are the usual victims of a too-small or broken MTU.'
+}
+
 # ============================================================================ syslog listener
 
 # Runs until $Sync.Cancel: receives syslog messages (UDP) and queues "ip|text" lines.
@@ -706,4 +800,4 @@ function Invoke-NtSyslogListener {
     } finally { if ($null -ne $u) { try { $u.Close() } catch { } } }
 }
 
-Export-ModuleMember -Function Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener
+Export-ModuleMember -Function Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener

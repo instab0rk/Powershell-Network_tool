@@ -75,6 +75,7 @@ function New-NtHostNode {
         ColorName = $colorName
         Alive     = [bool]$Device.Alive
         IsNew     = [bool]$Device.IsNew
+        Icon      = $(try { Get-NtDeviceIcon -State $State -Device $Device -Intel $intel } catch { '' })
         Device    = $Device
         Tip       = ('{0}{1}{2}{3}{4}' -f $title, "`n", $Device.IP, "`n", ('{0} {1}' -f $intel.Vendor, $intel.Type).Trim())
     }
@@ -212,6 +213,7 @@ function Update-NtLayout {
     $nw = 190; $nh = 58; $gx = 14; $pitch = $nh + 34
     $cx = [int]($Width / 2)
     $y = 20
+    if ($State -is [hashtable] -and $State.ContainsKey('HeadX') -and [int]$State['HeadX'] -gt 0) { $y = 42 }   # below the saved-networks drop-down
 
     # internet node
     $pub = $State.Public

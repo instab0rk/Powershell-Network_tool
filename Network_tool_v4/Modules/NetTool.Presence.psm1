@@ -131,6 +131,116 @@ function Update-NtPresence {
     $true
 }
 
+# ============================================================================ uptime leaderboard
+
+if (-not ('NtUptimeV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+public static class NtUptimeV1 {
+    // '1' where any line has a value ('0' or '1'), '.' elsewhere: the minutes the tool was running.
+    public static string RunMask(string[] lines) {
+        char[] m = new string('.', 1440).ToCharArray();
+        foreach (string s in lines) { if (s == null || s.Length != 1440) continue; for (int i = 0; i < 1440; i++) if (s[i] != '.') m[i] = '1'; }
+        return new string(m);
+    }
+    // { on, off, drops, longest off streak, last online minute (-1 = none) } over the running minutes.
+    public static int[] Scan(string s, string run) {
+        int on = 0, off = 0, drops = 0, longest = 0, cur = 0, last = -1; char prev = ' ';
+        bool has = s != null && s.Length == 1440;
+        for (int i = 0; i < 1440; i++) {
+            if (run[i] != '1') { prev = ' '; cur = 0; continue; }
+            if (has && s[i] == '1') { on++; last = i; prev = '1'; cur = 0; }
+            else { off++; if (prev == '1') drops++; prev = '0'; cur++; if (cur > longest) longest = cur; }
+        }
+        return new int[] { on, off, drops, longest, last };
+    }
+}
+'@
+}
+
+# Online share per device over the last $Days days, from the device timeline. Only minutes when the
+# tool was running count (any device has a value then); a known device that was not seen in such a
+# minute counts as offline. Drops = online -> offline changes. Returns the report text.
+function Get-NtUptimeBoard {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [int]$Days = 7, [ValidateSet('least', 'drops', 'most')][string]$Sort = 'least')
+    $pr = $State.Pres
+    $dir = Get-NtPresenceDir $State
+    $stats = @{}
+    $runTotal = 0
+    for ($i = $Days - 1; $i -ge 0; $i--) {
+        $day = (Get-Date).Date.AddDays(-$i).ToString('yyyy-MM-dd')
+        $map = $null
+        if ($null -ne $pr -and $pr.Days.ContainsKey($day)) { $map = $pr.Days[$day] }
+        elseif ($dir -ne '') {
+            $f = Join-Path $dir ($day + '.txt')
+            if (Test-Path -LiteralPath $f) {
+                $map = @{}
+                try {
+                    foreach ($line in [System.IO.File]::ReadAllLines($f)) {
+                        $p = $line.Split("`t")
+                        if ($p.Count -ge 3 -and $p[2].Length -eq 1440) { $map[$p[0]] = $p[2]; if ($null -ne $pr -and -not $pr.Names.ContainsKey($p[0])) { $pr.Names[$p[0]] = $p[1] } }
+                    }
+                } catch { }
+            }
+        }
+        if ($null -eq $map -or $map.Count -eq 0) { continue }
+        # minutes when the tool was running
+        $run = [NtUptimeV1]::RunMask([string[]]@($map.Values))
+        $runTotal += ($run.Length - $run.Replace('1', '').Length)
+        foreach ($k in @($map.Keys)) {
+            if (-not $stats.ContainsKey($k)) { $stats[$k] = @{ On = 0; Off = 0; Drops = 0; Longest = 0; Last = $null } }
+        }
+        foreach ($k in @($stats.Keys)) {
+            $st = $stats[$k]
+            $sv = $null
+            if ($map.ContainsKey($k)) { $sv = [string]$map[$k] }
+            $r = [NtUptimeV1]::Scan($sv, $run)
+            $st.On += $r[0]; $st.Off += $r[1]; $st.Drops += $r[2]
+            if ($r[3] -gt $st.Longest) { $st.Longest = $r[3] }
+            if ($r[4] -ge 0) { $st.Last = (Get-Date).Date.AddDays(-$i).AddMinutes($r[4]) }
+        }
+    }
+    $L = New-Object System.Collections.ArrayList
+    [void]$L.Add(('DEVICE UPTIME, LAST {0} DAYS   (measured while the tool was running: {1:N1} h)' -f $Days, ($runTotal / 60.0)))
+    [void]$L.Add('Online % = share of the measured time the device was on the network. Drops = times it went from online to offline.')
+    [void]$L.Add('')
+    if ($stats.Count -eq 0) { [void]$L.Add('No device timeline data yet - it builds up while the tool runs.'); return (($L.ToArray()) -join "`r`n") }
+    $rows = @()
+    foreach ($k in @($stats.Keys)) {
+        $st = $stats[$k]
+        $tot = $st.On + $st.Off
+        if ($tot -lt 30 -or $st.On -eq 0) { continue }
+        $nm = [string]$k
+        if ($null -ne $pr -and $pr.Names.ContainsKey($k)) { $nm = [string]$pr.Names[$k] }
+        if ($null -ne $State.Mon -and $State.Mon.Inventory.ContainsKey($k)) {
+            $e = $State.Mon.Inventory[$k]
+            $lab = [string]$e.Label
+            if ($lab -ne '') { $nm = ('{0}  ({1})' -f $lab, $e.IP) }
+        }
+        $rows += [pscustomobject]@{ Name = $nm; Pct = (100.0 * $st.On / $tot); On = $st.On; Drops = $st.Drops; Longest = $st.Longest; Last = $st.Last }
+    }
+    switch ($Sort) {
+        'least' { $rows = @($rows | Sort-Object Pct, @{ Expression = 'Drops'; Descending = $true }) }
+        'drops' { $rows = @($rows | Sort-Object @{ Expression = 'Drops'; Descending = $true }, Pct) }
+        'most'  { $rows = @($rows | Sort-Object @{ Expression = 'Pct'; Descending = $true }, Drops) }
+    }
+    $fmt = { param([int]$min) if ($min -ge 1440) { '{0:N1} d' -f ($min / 1440.0) } elseif ($min -ge 60) { '{0:N1} h' -f ($min / 60.0) } else { '{0} min' -f $min } }
+    [void]$L.Add(('{0,3}  {1,-42} {2,7}  {3,-20} {4,8} {5,6}  {6,-14} {7}' -f '#', 'DEVICE', 'ONLINE', '', 'TIME ON', 'DROPS', 'LONGEST OFF', 'LAST SEEN'))
+    $n = 0
+    foreach ($r in $rows) {
+        $n++
+        $nm = [string]$r.Name; if ($nm.Length -gt 42) { $nm = $nm.Substring(0, 41) + '~' }
+        $bar = ('#' * [int][Math]::Round($r.Pct / 5)).PadRight(20, '.')
+        $last = '-'; if ($null -ne $r.Last) { $last = ([DateTime]$r.Last).ToString('dd.MM HH:mm') }
+        $flag = ''
+        if ($r.Drops -ge 10 * [Math]::Max(1, $Days / 7)) { $flag = '  <- flaky' }
+        [void]$L.Add(('{0,3}  {1,-42} {2,6:N1}%  {3}  {4,8} {5,6}  {6,-14} {7}{8}' -f $n, $nm, $r.Pct, $bar, (& $fmt $r.On), $r.Drops, (& $fmt $r.Longest), $last, $flag))
+    }
+    [void]$L.Add('')
+    [void]$L.Add('Reading it: phones and laptops come and go - that is normal. Always-on things (cameras, smart plugs, NAS, access points, printers) with many drops or a low % have a weak Wi-Fi link, power problems or a failing device.')
+    (($L.ToArray()) -join "`r`n")
+}
+
 # ============================================================================ drawing
 
 # Presence string for one device over the shown window (1440 chars for 24 h, 7 x 1440 for 7 days).
@@ -335,4 +445,4 @@ function New-NtPresenceBitmap {
     $bmp
 }
 
-Export-ModuleMember -Function Initialize-NtPresence, Save-NtPresence, Update-NtPresence, Invoke-NtDrawPresence, New-NtPresenceTab, New-NtPresenceBitmap
+Export-ModuleMember -Function Get-NtUptimeBoard, Initialize-NtPresence, Save-NtPresence, Update-NtPresence, Invoke-NtDrawPresence, New-NtPresenceTab, New-NtPresenceBitmap

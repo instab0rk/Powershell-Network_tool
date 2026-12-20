@@ -325,6 +325,15 @@ function Enable-NtThemeList {
             $b = New-Object System.Drawing.SolidBrush($bg)
             try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
             $rect = [System.Drawing.Rectangle]::new(($e.Bounds.X + 4), $e.Bounds.Y, ($e.Bounds.Width - 6), $e.Bounds.Height)
+            # device icon in the first column (ImageKey = icon name, drawn by NtGlyphV1 from Render)
+            if ($e.ColumnIndex -eq 0 -and [string]$e.Item.ImageKey -ne '') {
+                $gt = 'NtGlyphV1' -as [type]
+                if ($null -ne $gt) {
+                    $isz = [single][Math]::Max(10, $e.Bounds.Height - 6)
+                    $gt::Draw($e.Graphics, [string]$e.Item.ImageKey, [single]($e.Bounds.X + 4), [single]($e.Bounds.Y + ($e.Bounds.Height - $isz) / 2), $isz, $fg)
+                    $rect = [System.Drawing.Rectangle]::new([int]($e.Bounds.X + 8 + $isz), $e.Bounds.Y, [int][Math]::Max(1, $e.Bounds.Width - 10 - $isz), $e.Bounds.Height)
+                }
+            }
             [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, [string]$e.SubItem.Text, $sender.Font, $rect, $fg,
                 ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         } catch { }

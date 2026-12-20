@@ -594,6 +594,61 @@ function Get-NtExposure {
     , ([string[]]$f.ToArray())
 }
 
+# ---------------------------------------------------------------------------- device icons
+
+# Icon names (key, label) for the edit dialog; '' = automatic.
+$script:DeviceIcons = @(
+    @('pc', 'Desktop PC'), @('laptop', 'Laptop'), @('phone', 'Phone'), @('tablet', 'Tablet'), @('watch', 'Watch'),
+    @('tv', 'TV / media player'), @('speaker', 'Speaker'), @('console', 'Game console'), @('printer', 'Printer'),
+    @('camera', 'Camera'), @('nas', 'NAS / storage'), @('server', 'Server'), @('router', 'Router'), @('ap', 'Access point / mesh'),
+    @('switch', 'Switch'), @('light', 'Light'), @('plug', 'Smart plug'), @('thermostat', 'Thermostat / sensor'), @('iot', 'IoT gadget'), @('other', 'Other')
+)
+
+function Get-NtDeviceIconList { $script:DeviceIcons }
+
+# The icon of a device: the one chosen in "Edit details", else a guess from what is known about it.
+# '' when nothing fits (no icon is drawn then).
+function Get-NtDeviceIcon {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device, $Intel = $null)
+    if ($null -eq $Device) { return '' }
+    try {
+        $key = Get-NtInventoryKey $Device
+        if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory -and $State.Mon.Inventory.ContainsKey($key)) {
+            $ic = [string]$State.Mon.Inventory[$key]['Icon']
+            if ($ic -ne '') { return $ic }
+        }
+    } catch { }
+    $role = [string](Get-NtProp $Device 'Role' '')
+    if ($role -eq 'Gateway') { return 'router' }
+    if ($role -eq 'This PC') { return 'pc' }
+    if ($null -eq $Intel) { try { $Intel = Get-NtHostIntel -State $State -Device $Device } catch { return '' } }
+    $hay = ('{0} | {1} | {2} {3} {4} | {5} | {6} {7} | {8}' -f $Intel.Type, $Intel.Vendor, $Intel.UpnpName, $Intel.UpnpModel, $Intel.UpnpMaker, $Intel.MdnsModel, $Intel.MdnsName, $Intel.MdnsKind, $Intel.MdnsServices)
+    $hay += ' | ' + [string](Get-NtProp $Device 'Name' '')
+    $rules = @(
+        @('printer', 'Printer|LaserJet|OfficeJet|DeskJet|Brother|Epson|Canon|Kyocera|_ipp|_pdl-datastream|_printer'),
+        @('console', 'Game console|PlayStation|Xbox|Nintendo|Steam ?Deck'),
+        @('camera', 'camera|Hikvision|Dahua|Reolink|Axis Comm|Arlo|Wyze|Ring |Doorbell|_rtsp'),
+        @('nas', '\bNAS\b|Synology|QNAP|DiskStation|TrueNAS|Western Digital|My Cloud|_afpovertcp'),
+        @('tv', 'Chromecast|Google TV|Media player / TV|Smart ?TV|Bravia|webOS|Roku|Apple ?TV|SHIELD|Fire ?TV|Samsung.*TV|_googlecast|MediaRenderer'),
+        @('speaker', 'Sonos|Speaker|HomePod|Echo|Google Home|Nest (Mini|Audio)|_raop'),
+        @('light', 'Hue|Smart lighting|LIFX|Nanoleaf|bulb|light'),
+        @('thermostat', 'thermostat|Nest Learning|Netatmo|tado|Smart home \(Nest\)|sensor'),
+        @('plug', 'Shelly|Tasmota|smart plug|Tuya|Meross|TP-Link Kasa|Kasa'),
+        @('ap', 'access point|UniFi AP|\bU6\b|Deco|eero|AiMesh|Orbi|mesh|Network gear'),
+        @('switch', '\bswitch\b'),
+        @('phone', 'iPhone|Phone / tablet|Android|Pixel|Galaxy S|OnePlus|Xiaomi|Huawei P|private MAC'),
+        @('tablet', 'iPad|tablet|Galaxy Tab'),
+        @('watch', 'Watch'),
+        @('laptop', 'MacBook|laptop|ThinkPad|Latitude|XPS|Surface'),
+        @('server', 'Raspberry|Linux / SSH|server|Proxmox|Virtual machine|Media server|Plex|Home ?Assistant'),
+        @('pc', 'Windows PC|Windows / file|iMac|Mac mini|Mac Pro|DESKTOP-'),
+        @('iot', 'IoT|Espressif|ESP|Tuya|Amazon device|Smart home')
+    )
+    foreach ($r in $rules) { if ($hay -match ('(?i)' + [string]$r[1])) { return [string]$r[0] } }
+    ''
+}
+
 # Makers whose devices (at least older models) ship with a well-known factory login. The tool never
 # tries to log in anywhere: this is only a reminder to check that the factory login was changed.
 $script:FactoryLogin = @(
@@ -696,5 +751,5 @@ function Merge-NtIntelResult {
     Write-NtLog -Message ('Intel scan done: {0} hosts probed, {1} with open ports' -f @($Result.Hosts.Keys).Count, $withPorts)
 }
 
-Export-ModuleMember -Function Get-NtDefaultLoginHint, Import-NtOuiFile, Update-NtOuiDatabase, Get-NtOuiCount, Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
+Export-ModuleMember -Function Get-NtDeviceIconList, Get-NtDeviceIcon, Get-NtDefaultLoginHint, Import-NtOuiFile, Update-NtOuiDatabase, Get-NtOuiCount, Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
     Get-NtDeviceGuess, Get-NtHostIntel, Get-NtUpnpPortMaps, Get-NtExposure, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult

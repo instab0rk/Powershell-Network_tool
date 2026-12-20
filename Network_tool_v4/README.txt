@@ -722,3 +722,35 @@ ICON
   (a small network on a dark tile) drawn in the colours of the current theme. It is
   written to Data\icon-<theme>.ico. The tool has its own taskbar identity, so it is
   not grouped under PowerShell.
+
+DEVICE ICONS
+  Every device gets a small icon in the topology (top right of its box) and in LAN
+  details (first column): PC, laptop, phone, tablet, watch, TV, speaker, game
+  console, printer, camera, NAS, server, router, access point, switch, light,
+  smart plug, thermostat / sensor, IoT gadget, other. Chosen automatically from
+  what the tool knows (router, this PC, UPnP / mDNS model, vendor, name); pick your
+  own in Edit details (double-click a device) -> Icon, or back to "Automatic".
+
+MTU / FRAGMENTATION FINDER (Tools)
+  "Don't fragment" pings of different sizes to the router, Cloudflare, Google and
+  an optional host find the largest packet that gets through in one piece. Shows
+  the interface MTUs, explains the result (1500 normal, 1492 PPPoE, lower =
+  VPN / tunnel), detects "black hole" routers that drop big packets silently, and
+  gives the router / netsh setting to fix it. Can be scheduled.
+
+DEVICE UPTIME LEADERBOARD (Tools)
+  From the device timeline (kept 31 days): per device the online share of the
+  time the tool was running, time online, drops (online -> offline), the longest
+  absence and when it was last seen, for 1 / 7 / 30 days, sorted by least online,
+  most drops or most online. Always-on devices with many drops are marked "flaky".
+
+SAVED NETWORKS IN THE TOPOLOGY
+  The drop-down at the top left of the Topology tab lists every network in
+  Data\Networks (the connected one first, marked * ... (connected)). Pick another
+  one to see its map from the last visit: router and known devices with your
+  labels, groups, rooms, notes and icons; click a device for its saved details.
+  Nothing is pinged or scanned and nothing is changed in that folder. The header
+  says NOT CONNECTED and when you were last there. "Back to connected network"
+  (or picking the connected one) returns to the live map; the other tabs always
+  show the connected network. Switching to the network you are viewing returns
+  to the live view by itself.

@@ -396,6 +396,30 @@ $canvas.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]
 $scroll.Controls.Add($canvas)
 $pageTopo.Controls.AddRange(@($scroll, $right))         # Fill control first
 
+# saved networks: a drop-down at the top left of the topology to look at the map of another network
+# in Data\Networks (read-only), and a button back to the network this PC is on
+$topoBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$topoBar.AutoSize = $true
+$topoBar.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+$topoBar.WrapContents = $false
+$topoBar.BackColor = $cBack
+$topoBar.Location = New-Object System.Drawing.Point(4, 4)
+$topoNets = New-Object System.Windows.Forms.ComboBox
+$topoNets.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$topoNets.Width = 330
+$topoNets.Margin = New-Object System.Windows.Forms.Padding(0, 2, 6, 0)
+$topoLive = New-Object System.Windows.Forms.Button
+$topoLive.Text = 'Back to connected network'
+$topoLive.AutoSize = $true
+$topoLive.Visible = $false
+$topoLive.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
+$topoBar.Controls.AddRange(@($topoNets, $topoLive))
+$pageTopo.Controls.Add($topoBar)
+$topoBar.BringToFront()
+$script:TopoView = $null          # $null = live; else a read-only state built from a saved network folder
+$script:TopoNetDirs = @()
+$script:TopoComboBusy = $false
+
 # LAN details tab (adapters, vendors, ports, UPnP)
 $pageInfo = New-NtInfoTab -State $State
 
@@ -767,24 +791,127 @@ function Write-GuiError {
     Write-NtLog -Level Error -Message ('{0}: {1}' -f $Where, $ErrorRecord.Exception.Message)
 }
 
+# ---- saved-network view of the topology
+function Get-TopoState { if ($null -ne $script:TopoView) { return $script:TopoView } $State }
+
+# A small, read-only state with the map of a saved network: its known devices (devices.json),
+# router, labels, groups and icons. Nothing is pinged or scanned.
+function New-TopoViewState {
+    param([string]$Dir)
+    $info = $null
+    try { $info = [System.IO.File]::ReadAllText((Join-Path $Dir 'network.json')) | ConvertFrom-Json } catch { }
+    $label = Split-Path -Leaf $Dir
+    $gwIp = ''; $gwMac = ''; $last = ''
+    if ($null -ne $info) { $label = [string]$info.Label; $gwIp = [string]$info.GwIP; $gwMac = [string]$info.GwMac; $last = [string]$info.LastSeen }
+    $vs = New-NtState
+    $vs.Mon = New-NtMonitorState -DataDir $Dir
+    Import-NtInventory -State $vs
+    $vs.Settings = $State.Settings
+    $model = ''
+    try { $rj = [System.IO.File]::ReadAllText((Join-Path $Dir 'router.json')) | ConvertFrom-Json; $model = [string]$rj.Model } catch { }
+    # devices: the router from network.json, the rest from the inventory
+    $gw = $null
+    $hosts = New-Object System.Collections.ArrayList
+    foreach ($e in @($vs.Mon.Inventory.Values | Sort-Object { try { ConvertTo-NtIPLong ([string]$_.IP) } catch { 0 } })) {
+        if ([string]$e.IP -eq '') { continue }
+        $isGw = (([string]$e.IP -eq $gwIp -and $gwIp -ne '') -or ([string]$e.Mac -ne '' -and ([string]$e.Mac).Replace(':', '-').ToUpper() -eq $gwMac))
+        $d = New-NtDevice -Role $(if ($isGw -and $null -eq $gw) { 'Gateway' } else { 'Host' }) -IP ([string]$e.IP) -Mac ([string]$e.Mac) -Name ([string]$e.Name) -ArpState 'saved' -Alive $true
+        $vs.Cache[$d.Key] = New-NtNameEntry -Name ([string]$e.Name) -Method $(if ([string]$e.Name -ne '') { 'saved' } else { 'none' })
+        if ($d.Role -eq 'Gateway') { $gw = $d } else { [void]$hosts.Add($d) }
+    }
+    if ($null -eq $gw -and $gwIp -ne '') { $gw = New-NtDevice -Role 'Gateway' -IP $gwIp -Mac $gwMac.Replace('-', ':') -Name 'Router' -ArpState 'saved' -Alive $true }
+    $self = New-NtDevice -Role 'This PC' -IP '' -Name ([string]$env:COMPUTERNAME) -ArpState 'local' -Alive $true
+    $cidr = ''
+    if ($gwIp -match '^(\d+\.\d+\.\d+)\.\d+$') { $cidr = $Matches[1] + '.0/24' }
+    $sub = New-NtSubnet -Interface ('saved: ' + $label) -Cidr $cidr -Gateway $gw -Self $self -Hosts @($hosts.ToArray())
+    $lastTxt = 'last visit unknown'
+    if ($last -ne '') { $lastTxt = 'last connected ' + $last.Substring(0, [Math]::Min(16, $last.Length)) }
+    $pub = [pscustomobject]@{ IP = 'not connected'; Org = $(if ($model -ne '') { 'router: ' + $model } else { '' }); Location = $lastTxt; Found = $true }
+    $vs.Topology = New-NtTopology -Subnets @($sub) -Public $pub
+    $vs.Public = $pub
+    $vs.HasData = $true
+    $vs.ViewLabel = $label
+    $vs.ViewNote = $lastTxt
+    $vs.ViewDir = $Dir
+    $vs
+}
+
+# Fills the drop-down with the folders in Data\Networks; the connected one is marked.
+function Update-TopoNetList {
+    $root = Join-Path ([string]$State.Mon.RootDir) 'Networks'
+    $items = @()
+    $dirs = @()
+    if (Test-Path -LiteralPath $root) {
+        foreach ($d in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
+            $lbl = $d.Name; $last = ''
+            try { $o = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'network.json')) | ConvertFrom-Json; if ([string]$o.Label -ne '') { $lbl = [string]$o.Label }; $last = [string]$o.LastSeen } catch { }
+            $dirs += [pscustomobject]@{ Dir = $d.FullName; Label = $lbl; Last = $last; Live = ($d.FullName -eq [string]$State.Mon.DataDir) }
+        }
+    }
+    $dirs = @($dirs | Sort-Object @{ Expression = { -not $_.Live } }, @{ Expression = 'Last'; Descending = $true })
+    $script:TopoComboBusy = $true
+    try {
+        $topoNets.BeginUpdate()
+        $topoNets.Items.Clear()
+        $script:TopoNetDirs = @()
+        $sel = -1
+        foreach ($d in $dirs) {
+            $t = [string]$d.Label
+            if ($d.Live) { $t = '* ' + $t + '   (connected)' } else { $t = '  ' + $t }
+            [void]$topoNets.Items.Add($t)
+            $script:TopoNetDirs += [string]$d.Dir
+            $cur = $(if ($null -ne $script:TopoView) { [string]$script:TopoView.ViewDir } else { [string]$State.Mon.DataDir })
+            if ($d.Dir -eq $cur) { $sel = $topoNets.Items.Count - 1 }
+        }
+        if ($topoNets.Items.Count -eq 0) { [void]$topoNets.Items.Add('  (no saved networks yet)'); $script:TopoNetDirs = @(''); $sel = 0 }
+        $topoNets.SelectedIndex = [Math]::Max(0, $sel)
+    } finally { $topoNets.EndUpdate(); $script:TopoComboBusy = $false }
+}
+
+function Set-TopoView {
+    param([string]$Dir)
+    if ($Dir -eq '' -or $Dir -eq [string]$State.Mon.DataDir) { $script:TopoView = $null }
+    else {
+        try { $script:TopoView = New-TopoViewState $Dir } catch { Write-GuiError 'Saved network' $_; $script:TopoView = $null }
+    }
+    $topoLive.Visible = ($null -ne $script:TopoView)
+    Update-TopoNetList
+    Update-Canvas
+}
+
+$topoNets.Add_DropDown({ try { Update-TopoNetList } catch { } })
+$topoNets.Add_SelectionChangeCommitted({
+    try {
+        $i = $topoNets.SelectedIndex
+        if ($i -ge 0 -and $i -lt $script:TopoNetDirs.Count) { Set-TopoView ([string]$script:TopoNetDirs[$i]) }
+    } catch { Write-GuiError 'Saved network' $_ }
+})
+$topoLive.Add_Click({ try { Set-TopoView '' } catch { Write-GuiError 'Saved network' $_ } })
+try { Update-TopoNetList } catch { }
+
 function Update-Canvas {
     $s = Get-NtUiScale
     $wPx = [Math]::Max(300, $scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
     $w = [int][Math]::Max(400, $wPx / $s)              # logical width for the layout
-    $res = @(Update-NtLayout -State $State -Width $w)
+    $ts = Get-TopoState
+    $ts['HeadX'] = [int](($topoBar.Width + 14) / $s)
+    $res = @(Update-NtLayout -State $ts -Width $w)
     $h = 120
     if ($res.Count -gt 0) { $h = ConvertTo-NtInt $res[$res.Count - 1] 120 }
     $canvas.Size = New-Object System.Drawing.Size([int]($w * $s), ([Math]::Max([int]($h * $s), $scroll.ClientSize.Height)))
 
     # keep the selection across refreshes
-    $State.Selected = $null
-    if ($State.SelKey) {
-        foreach ($n in $State.Nodes) {
-            if ($n.Key -eq $State.SelKey) { $State.Selected = $n; break }
+    $ts.Selected = $null
+    if ($ts.SelKey) {
+        foreach ($n in $ts.Nodes) {
+            if ($n.Key -eq $ts.SelKey) { $ts.Selected = $n; break }
         }
     }
-    $State.LastDetail = Get-NtNodeDetail -State $State -Node $State.Selected
-    Set-NtTextKeepScroll $details $State.LastDetail
+    $ts.LastDetail = Get-NtNodeDetail -State $ts -Node $ts.Selected
+    if ($null -ne $script:TopoView -and $null -eq $ts.Selected) {
+        $ts.LastDetail = ('SAVED NETWORK (not connected): {0}{1}{2}{1}{3} known devices. This is the map from the last visit - nothing is pinged.{1}Click a device for its saved details; "Back to connected network" returns to the live view.' -f $ts.ViewLabel, "`r`n", $ts.ViewNote, $ts.Mon.Inventory.Count)
+    }
+    Set-NtTextKeepScroll $details $ts.LastDetail
     $canvas.Invalidate()
     $statsPanel.Invalidate()
 }
@@ -928,6 +1055,7 @@ function Invoke-DataNetworkChanged {
     else { try { $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History } catch { Write-GuiError 'History reload' $_ } }
     try { if ($null -ne $State.EvTl) { $State.EvTl.Loaded = [DateTime]::MinValue } } catch { }
     try { Update-NtToolsNetwork } catch { }
+    try { if ($null -ne $script:TopoView -and [string]$script:TopoView.ViewDir -eq [string]$State.Mon.DataDir) { Set-TopoView '' } else { Update-TopoNetList } } catch { }
     Update-FormTitle
 }
 
@@ -1007,7 +1135,7 @@ $canvas.Add_Paint({
             param($g)
             $s = Get-NtUiScale
             $g.ScaleTransform([single]$s, [single]$s)
-            Invoke-NtDrawTopology -State $State -Graphics $g
+            Invoke-NtDrawTopology -State (Get-TopoState) -Graphics $g
         })
     } catch { Write-GuiError 'Paint (topology)' $_ }
 })
@@ -1028,9 +1156,10 @@ $canvas.Add_MouseMove({
     param($sender, $e)
     try {
         $s = Get-NtUiScale
-        $n = Find-NtNode -State $State -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
-        if (-not [object]::ReferenceEquals($n, $State.Hover)) {
-            $State.Hover = $n
+        $ts = Get-TopoState
+        $n = Find-NtNode -State $ts -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
+        if (-not [object]::ReferenceEquals($n, $ts.Hover)) {
+            $ts.Hover = $n
             if ($null -ne $n) {
                 $canvas.Cursor = [System.Windows.Forms.Cursors]::Hand
                 $tooltip.SetToolTip($canvas, [string]$n.Tip)
@@ -1046,11 +1175,12 @@ $canvas.Add_MouseClick({
     param($sender, $e)
     try {
         $s = Get-NtUiScale
-        $State.Selected = Find-NtNode -State $State -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
-        $State.SelKey = ''
-        if ($null -ne $State.Selected) { $State.SelKey = [string]$State.Selected.Key }
-        $State.LastDetail = Get-NtNodeDetail -State $State -Node $State.Selected
-        $details.Text = $State.LastDetail
+        $ts = Get-TopoState
+        $ts.Selected = Find-NtNode -State $ts -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
+        $ts.SelKey = ''
+        if ($null -ne $ts.Selected) { $ts.SelKey = [string]$ts.Selected.Key }
+        $ts.LastDetail = Get-NtNodeDetail -State $ts -Node $ts.Selected
+        $details.Text = $ts.LastDetail
         $canvas.Invalidate()
         $statsPanel.Invalidate()
     } catch { Write-GuiError 'MouseClick' $_ }
@@ -1676,7 +1806,7 @@ function Edit-DeviceDetails {
     $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
     $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
     $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.ShowInTaskbar = $false
-    $dlg.ClientSize = New-Object System.Drawing.Size([int](520 * $s), [int](300 * $s))
+    $dlg.ClientSize = New-Object System.Drawing.Size([int](520 * $s), [int](340 * $s))
     $dlg.BackColor = Get-NtColor 'Back'
     $fnt = New-Object System.Drawing.Font('Consolas', [single](10 * $s))
     $dlg.Font = $fnt
@@ -1699,26 +1829,66 @@ function Edit-DeviceDetails {
     $cRoom = New-Object System.Windows.Forms.ComboBox
     $cRoom.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
     foreach ($g in (Get-NtDeviceGroups -State $State -Which 'Room')) { [void]$cRoom.Items.Add($g) }
+    # icon: automatic (the guess) or one of the list, each shown with its picture
+    $autoIcon = ''
+    try {
+        $tmpInv = $null
+        $ik = Get-NtInventoryKey $row.Device
+        if ($State.Mon.Inventory.ContainsKey($ik)) { $tmpInv = [string]$State.Mon.Inventory[$ik]['Icon']; $State.Mon.Inventory[$ik]['Icon'] = '' }
+        $autoIcon = Get-NtDeviceIcon -State $State -Device $row.Device
+        if ($null -ne $tmpInv) { $State.Mon.Inventory[$ik]['Icon'] = $tmpInv }
+    } catch { }
+    $iconKeys = @('') + @(Get-NtDeviceIconList | ForEach-Object { [string]$_[0] })
+    $cIcon = New-Object System.Windows.Forms.ComboBox
+    $cIcon.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cIcon.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+    $cIcon.ItemHeight = [int]($fnt.GetHeight() + 8)
+    $cIcon.MaxDropDownItems = 12
+    [void]$cIcon.Items.Add($(if ($autoIcon -ne '') { 'Automatic (' + $autoIcon + ')' } else { 'Automatic (none)' }))
+    foreach ($ic in @(Get-NtDeviceIconList)) { [void]$cIcon.Items.Add([string]$ic[1]) }
+    $cIcon.Tag = @{ Keys = $iconKeys; Auto = $autoIcon }
+    $cIcon.Add_DrawItem({
+        param($sender, $e)
+        try {
+            if ($e.Index -lt 0) { return }
+            $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+            $bg = Get-NtColor 'Input'; $fg = Get-NtColor 'Text'
+            if ($sel) { $bg = Get-NtColor 'Text'; $fg = Get-NtColor 'Back' }
+            $b = New-Object System.Drawing.SolidBrush($bg)
+            try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
+            $k = [string]$sender.Tag.Keys[$e.Index]
+            if ($k -eq '') { $k = [string]$sender.Tag.Auto }
+            $isz = [single]([Math]::Max(10, $e.Bounds.Height - 6))
+            if ($k -ne '') { [NtGlyphV1]::Draw($e.Graphics, $k, [single]($e.Bounds.X + 4), [single]($e.Bounds.Y + 3), $isz, $fg) }
+            $r2 = [System.Drawing.Rectangle]::new([int]($e.Bounds.X + 10 + $isz), $e.Bounds.Y, [int]($e.Bounds.Width - 12 - $isz), $e.Bounds.Height)
+            [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, [string]$sender.Items[$e.Index], $sender.Font, $r2, $fg, ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left))
+        } catch { }
+    })
+    $curIcon = ''
+    if ($null -ne $e) { $curIcon = [string]$e['Icon'] }
+    $cIcon.SelectedIndex = [Math]::Max(0, [array]::IndexOf([string[]]$iconKeys, $curIcon))
     $tNote = New-Object System.Windows.Forms.TextBox
     $tNote.Multiline = $true
     $tNote.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
     if ($null -ne $e) { $cGroup.Text = [string]$e['Group']; $cRoom.Text = [string]$e['Room']; $tNote.Text = [string]$e['Note'] }
     & $mk 'Label' 0 $tLabel
-    & $mk 'Group' 1 $cGroup
-    & $mk 'Room' 2 $cRoom
-    & $mk 'Note' 3 $tNote 80
+    & $mk 'Icon' 1 $cIcon
+    & $mk 'Group' 2 $cGroup
+    & $mk 'Room' 3 $cRoom
+    & $mk 'Note' 4 $tNote 80
     $ok = New-Object System.Windows.Forms.Button
     $ok.Text = 'Save'; $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $ok.SetBounds([int](316 * $s), [int](250 * $s), [int](90 * $s), [int](32 * $s))
+    $ok.SetBounds([int](316 * $s), [int](292 * $s), [int](90 * $s), [int](32 * $s))
     $cancel = New-Object System.Windows.Forms.Button
     $cancel.Text = 'Cancel'; $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-    $cancel.SetBounds([int](416 * $s), [int](250 * $s), [int](90 * $s), [int](32 * $s))
+    $cancel.SetBounds([int](416 * $s), [int](292 * $s), [int](90 * $s), [int](32 * $s))
     $dlg.Controls.AddRange(@($ok, $cancel))
     $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
     try { Set-NtThemeControl -Control $ok; Set-NtThemeControl -Control $cancel } catch { }
     $ok.Font = $fnt; $cancel.Font = $fnt
     if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
-        Set-NtDeviceDetails -State $State -Device $row.Device -Label $tLabel.Text -Group $cGroup.Text -Room $cRoom.Text -Note $tNote.Text
+        $iconPick = [string]$iconKeys[[Math]::Max(0, $cIcon.SelectedIndex)]
+        Set-NtDeviceDetails -State $State -Device $row.Device -Label $tLabel.Text -Group $cGroup.Text -Room $cRoom.Text -Note $tNote.Text -Icon $iconPick
         $State.Info.Force = [int]$State.Info.Force + 1
         $State.Info.LastTick = [long]-5000
         Update-Canvas
@@ -1924,6 +2094,11 @@ function Get-NavPath {
                 if ($n -eq '' -or $n -eq '-') { $n = [string]$it.SubItems[4].Text }
                 $sub = ('{0} ({1})' -f $n, $it.SubItems[0].Text)
             }
+        }
+        elseif ($sel -eq $pageTopo -and $null -ne $script:TopoView) {
+            $sub = 'saved: ' + [string]$script:TopoView.ViewLabel
+            $tsel = $script:TopoView.Selected
+            if ($null -ne $tsel -and $null -ne (Get-NtProp $tsel 'Device' $null)) { $sub += '  >  ' + [string]$tsel.Title }
         }
         elseif ($sel -eq $pageTopo) { if ($null -ne $State.Selected) { $d = Get-NtProp $State.Selected 'Device' $null; if ($null -ne $d) { $n = Get-NtDeviceLabel -State $State -Device $d; if ($n -eq '') { $n = [string](Get-NtDisplayName -State $State -Device $d -NoLabel).Name }; $sub = ('{0} ({1})' -f $n, $d.IP) } else { $sub = 'Internet' } } }
         elseif ($null -ne $sel.Tag -and $null -ne $sel.Tag.PSObject -and $sel.Tag -is [hashtable] -and $sel.Tag.ContainsKey('UrlLabel')) { $sub = [string]$sel.Tag.UrlLabel.Text }
@@ -2152,7 +2327,7 @@ function New-TopologyExport {
     $cw = [int]$canvas.Width; $ch = [int]$canvas.Height
     $sw = [int]$statsPanel.Width; $sh = [int]$statsPanel.Height
     $us = Get-NtUiScale
-    $topo = New-PanelBitmap $cw $ch { param($g) $g.ScaleTransform([single]$us, [single]$us); Invoke-NtDrawTopology -State $State -Graphics $g }
+    $topo = New-PanelBitmap $cw $ch { param($g) $g.ScaleTransform([single]$us, [single]$us); Invoke-NtDrawTopology -State (Get-TopoState) -Graphics $g }
     $stats = New-PanelBitmap $sw $sh { param($g) $g.ScaleTransform([single]$us, [single]$us); Invoke-NtDrawStats -State $State -Graphics $g -Width ([int]($sw / $us)) }
     try {
         $lines = @(([string]$details.Text) -split "`r?`n")

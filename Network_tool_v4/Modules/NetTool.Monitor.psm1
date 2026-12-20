@@ -1090,7 +1090,7 @@ function Import-NtInventory {
                 Key = $key; Mac = [string]$it.Mac; IP = [string]$it.IP; Name = [string]$it.Name; Label = [string]$it.Label
                 Vendor = [string]$it.Vendor; FirstSeen = $first; LastSeen = $last; Present = $null
                 WatchOn = [bool]$it.WatchOn; WatchOff = [bool]$it.WatchOff
-                Group = [string]$it.Group; Room = [string]$it.Room; Note = [string]$it.Note
+                Group = [string]$it.Group; Room = [string]$it.Room; Note = [string]$it.Note; Icon = [string]$it.Icon
             }
         }
         $m.InvBaseline = ($m.Inventory.Count -gt 0)
@@ -1111,7 +1111,7 @@ function Save-NtInventory {
                 Key = $e.Key; Mac = $e.Mac; IP = $e.IP; Name = $e.Name; Label = $e.Label; Vendor = $e.Vendor
                 FirstSeen = ([DateTime]$e.FirstSeen).ToString('s'); LastSeen = ([DateTime]$e.LastSeen).ToString('s')
                 WatchOn = [bool]$e['WatchOn']; WatchOff = [bool]$e['WatchOff']
-                Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']
+                Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']; Icon = [string]$e['Icon']
             }
         }
         $json = @($rows) | ConvertTo-Json -Depth 3
@@ -1330,7 +1330,7 @@ function Set-NtDeviceLabel {
 # Label, group, room and note of a device in one go (LAN details right-click "Edit details").
 function Set-NtDeviceDetails {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$State, $Device, [string]$Label = '', [string]$Group = '', [string]$Room = '', [string]$Note = '')
+    param([Parameter(Mandatory)]$State, $Device, [string]$Label = '', [string]$Group = '', [string]$Room = '', [string]$Note = '', [string]$Icon = $null)
     if ($null -eq $Device) { return }
     $key = Get-NtInventoryKey $Device
     $m = $State.Mon
@@ -1342,6 +1342,7 @@ function Set-NtDeviceDetails {
     $e['Group'] = $Group.Trim()
     $e['Room'] = $Room.Trim()
     $e['Note'] = ($Note -replace "`r?`n", ' / ').Trim()
+    if ($null -ne $Icon) { $e['Icon'] = $Icon.Trim() }
     $m.Ver = [int]$m.Ver + 1
     Save-NtInventory -State $State
 }

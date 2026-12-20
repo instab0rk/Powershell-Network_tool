@@ -9,6 +9,83 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Models.psm1') -DisableNameChecki
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Live.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
 
+if (-not ('NtGlyphV1' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+// Small line icons for device types, drawn on a 16 x 16 grid and scaled to any size.
+public static class NtGlyphV1 {
+    public static void Draw(Graphics g, string kind, float x, float y, float size, Color color) {
+        if (string.IsNullOrEmpty(kind)) return;
+        float k = size / 16f;
+        SmoothingMode old = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (Pen p = new Pen(color, Math.Max(1f, 1.25f * k)))
+        using (SolidBrush b = new SolidBrush(color)) {
+            p.LineJoin = LineJoin.Round; p.StartCap = LineCap.Round; p.EndCap = LineCap.Round;
+            Func<float, float> X = v => x + v * k;
+            Func<float, float> Y = v => y + v * k;
+            Action<float, float, float, float> R = (a, c, w, h) => g.DrawRectangle(p, X(a), Y(c), w * k, h * k);
+            Action<float, float, float, float> L = (a, c, d, e) => g.DrawLine(p, X(a), Y(c), X(d), Y(e));
+            Action<float, float, float> D = (a, c, r) => g.FillEllipse(b, X(a) - r * k, Y(c) - r * k, 2 * r * k, 2 * r * k);
+            Action<float, float, float> O = (a, c, r) => g.DrawEllipse(p, X(a) - r * k, Y(c) - r * k, 2 * r * k, 2 * r * k);
+            Action<float, float, float, float, float> RR = (a, c, w, h, rad) => {
+                using (GraphicsPath gp = new GraphicsPath()) {
+                    float d = 2 * rad * k, l = X(a), t = Y(c), wi = w * k, he = h * k;
+                    gp.AddArc(l, t, d, d, 180, 90); gp.AddArc(l + wi - d, t, d, d, 270, 90);
+                    gp.AddArc(l + wi - d, t + he - d, d, d, 0, 90); gp.AddArc(l, t + he - d, d, d, 90, 90);
+                    gp.CloseFigure(); g.DrawPath(p, gp);
+                }
+            };
+            switch (kind) {
+                case "pc": R(1, 2, 14, 9); L(8, 11, 8, 13.5f); L(4.5f, 14.5f, 11.5f, 14.5f); break;
+                case "laptop": R(3, 3, 10, 7); L(1, 13, 15, 13); L(3, 10, 1, 13); L(13, 10, 15, 13); break;
+                case "phone": RR(4.5f, 1, 7, 14, 1.5f); D(8, 12.3f, 0.8f); break;
+                case "tablet": RR(2.5f, 1.5f, 11, 13, 1.5f); D(8, 12.3f, 0.8f); break;
+                case "watch": RR(4, 4, 8, 8, 2); R(5.5f, 1, 5, 3); R(5.5f, 12, 5, 3); L(8, 8, 8, 6.3f); L(8, 8, 9.5f, 8); break;
+                case "tv": R(1, 4, 14, 8.5f); L(4.5f, 14.5f, 11.5f, 14.5f); L(5.5f, 0.8f, 8, 3.5f); L(10.5f, 0.8f, 8, 3.5f); break;
+                case "speaker": RR(3.5f, 1, 9, 14, 1.5f); O(8, 9.5f, 2.8f); D(8, 4, 1); break;
+                case "console": RR(1, 4.5f, 14, 7.5f, 3); L(4.5f, 6.8f, 4.5f, 9.8f); L(3, 8.3f, 6, 8.3f); D(11, 7.4f, 0.9f); D(12.6f, 9.2f, 0.9f); break;
+                case "printer": R(4, 1, 8, 4); R(1, 5, 14, 6); R(4, 9, 8, 5.5f); D(12.5f, 7, 0.7f); break;
+                case "camera": RR(1, 4, 10, 8, 1.5f); O(6, 8, 2); g.DrawPolygon(p, new PointF[] { new PointF(X(11), Y(7)), new PointF(X(15), Y(4.5f)), new PointF(X(15), Y(11.5f)), new PointF(X(11), Y(9)) }); break;
+                case "nas": R(2, 1.5f, 12, 6); R(2, 8.5f, 12, 6); D(4.7f, 4.5f, 0.8f); D(4.7f, 11.5f, 0.8f); L(8, 4.5f, 12, 4.5f); L(8, 11.5f, 12, 11.5f); break;
+                case "server": R(2, 1, 12, 4); R(2, 6, 12, 4); R(2, 11, 12, 4); D(4.5f, 3, 0.7f); D(4.5f, 8, 0.7f); D(4.5f, 13, 0.7f); break;
+                case "router": R(1, 8.5f, 14, 5.5f); L(4, 8.5f, 3, 2); L(12, 8.5f, 13, 2); D(4.5f, 11.2f, 0.8f); D(7.5f, 11.2f, 0.8f); D(10.5f, 11.2f, 0.8f); break;
+                case "ap":
+                    D(8, 12.5f, 1.4f);
+                    g.DrawArc(p, X(4), Y(6.5f), 8 * k, 8 * k, 225, 90);
+                    g.DrawArc(p, X(1), Y(3.5f), 14 * k, 14 * k, 225, 90);
+                    break;
+                case "switch": R(1, 4.5f, 14, 7); for (int i = 0; i < 4; i++) g.FillRectangle(b, X(3 + i * 3), Y(7.2f), 1.8f * k, 1.8f * k); break;
+                case "light": O(8, 6.5f, 5); L(6, 12, 10, 12); L(6.5f, 14, 9.5f, 14); L(8, 6.5f, 8, 11.5f); break;
+                case "plug": RR(3, 5, 10, 9.5f, 2.5f); L(6, 1.5f, 6, 5); L(10, 1.5f, 10, 5); D(8, 10, 0.9f); break;
+                case "thermostat": O(8, 8, 6.5f); L(8, 8, 11, 5); D(8, 8, 1.1f); break;
+                case "iot": R(4, 4, 8, 8); R(6.5f, 6.5f, 3, 3); for (int i = 0; i < 2; i++) { float v = 6 + i * 4; L(v, 1.5f, v, 4); L(v, 12, v, 14.5f); L(1.5f, v, 4, v); L(12, v, 14.5f, v); } break;
+                default: O(8, 8, 6.5f); D(8, 8, 1.6f); break;
+            }
+        }
+        g.SmoothingMode = old;
+    }
+
+    // A transparent bitmap of one icon (for lists).
+    public static Bitmap Bitmap(string kind, int size, Color color) {
+        Bitmap bm = new Bitmap(size, size, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(bm)) { g.Clear(Color.Transparent); float m = Math.Max(1f, size / 16f); Draw(g, kind, m * 0.5f, m * 0.5f, size - m, color); }
+        return bm;
+    }
+}
+'@
+}
+
+# A device-type icon (see Get-NtDeviceIconList) at X, Y with the given size, in a theme colour.
+function Invoke-NtDrawDeviceIcon {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [string]$Kind, [single]$X, [single]$Y, [single]$Size, [string]$ColorName = 'Text')
+    if ($Kind -eq '') { return }
+    [NtGlyphV1]::Draw($Graphics, $Kind, $X, $Y, $Size, (Get-NtColor $ColorName))
+}
+
 function ConvertFrom-NtHex {
     param([string]$Hex)
     [System.Drawing.ColorTranslator]::FromHtml($Hex)
@@ -187,7 +264,14 @@ function Invoke-NtDrawTopology {
         Invoke-NtDrawScanlines -Graphics $g
         return
     }
-    $g.DrawString(('root@lan:~# nettool --topology   [scan #{0}]' -f $State.ScanNo), $script:Font['Small'], $script:Brush['Sub'], 8, 3)
+    # leave room for the saved-networks drop-down in the top left corner
+    $hx = 8
+    if ($State -is [hashtable] -and $State.ContainsKey('HeadX') -and [int]$State['HeadX'] -gt 0) { $hx = [int]$State['HeadX'] }
+    if ($State -is [hashtable] -and $State.ContainsKey('ViewLabel')) {
+        $g.DrawString(('root@lan:~# nettool --saved "{0}"   [NOT CONNECTED - {1}]' -f $State.ViewLabel, $State.ViewNote), $script:Font['Small'], $script:Brush['Gw'], $hx, 3)
+    } else {
+        $g.DrawString(('root@lan:~# nettool --topology   [scan #{0}]' -f $State.ScanNo), $script:Font['Small'], $script:Brush['Sub'], $hx, 3)
+    }
 
     $linePen = New-Object System.Drawing.Pen($script:Col['Line'], 2)
     try {
@@ -236,7 +320,15 @@ function Invoke-NtDrawTopology {
                 $mainBrush = $script:Brush['Text']
                 if (-not $alive) { $mainBrush = $script:Brush['Sub'] }
 
-                $g.DrawString([string]$n.Title, $script:Font['Bold'], $titleBrush, (New-NtRectF $tx ($r.Y + 6) $tw 18), $script:SfLeft)
+                $icon = [string]$n.Icon
+                $titleW = $tw
+                if ($icon -ne '') {
+                    $iconC = 'Text'
+                    if ($n.Dim -or -not $alive) { $iconC = 'Sub' }
+                    Invoke-NtDrawDeviceIcon -Graphics $g -Kind $icon -X ([single]($r.Right - 25)) -Y ([single]($r.Y + 7)) -Size 17 -ColorName $iconC
+                    $titleW = $tw - 24
+                }
+                $g.DrawString([string]$n.Title, $script:Font['Bold'], $titleBrush, (New-NtRectF $tx ($r.Y + 6) $titleW 18), $script:SfLeft)
                 $g.DrawString([string]$n.Sub1, $script:Font['Norm'], $mainBrush, (New-NtRectF $tx ($r.Y + 24) ($tw - 62) 16), $script:SfLeft)
 
                 $stat = $null
@@ -400,5 +492,5 @@ function Invoke-NtDrawStats {
     Invoke-NtDrawScanlines -Graphics $g
 }
 
-Export-ModuleMember -Function Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+Export-ModuleMember -Function Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

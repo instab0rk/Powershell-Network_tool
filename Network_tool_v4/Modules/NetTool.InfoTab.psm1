@@ -139,12 +139,14 @@ function Update-NtInfoColumns {
     if ($key -eq [string]$Info.FitKey) { return }
     $Info.FitKey = $key
     $pad = [int][Math]::Ceiling($font.Size * 2.2) + 8
+    $iconW = [int][Math]::Ceiling($font.GetHeight()) + 4        # first column also holds the device icon
     $cap = 1400
     $flags = [System.Windows.Forms.TextFormatFlags]::NoPrefix -bor [System.Windows.Forms.TextFormatFlags]::SingleLine
     $list.BeginUpdate()
     try {
         for ($i = 0; $i -lt $n -and $i -lt $list.Columns.Count; $i++) {
             $w = [System.Windows.Forms.TextRenderer]::MeasureText($longest[$i], $font, (New-Object System.Drawing.Size(4000, 100)), $flags).Width + $pad
+            if ($i -eq 0) { $w += $iconW }
             if ($w -gt $cap) { $w = $cap }
             if ($list.Columns[$i].Width -ne $w) { $list.Columns[$i].Width = $w }
         }
@@ -214,6 +216,7 @@ function Get-NtInfoRows {
             }
 
             [void]$rows.Add([pscustomobject]@{
+                Icon = $(try { Get-NtDeviceIcon -State $State -Device $d -Intel $intel } catch { '' })
                 IP = $ip; Label = $label; Group = $grp; Room = $room; Note = $note; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
                 Ports = $portText; Risk = (@($risk) -join ', '); Upnp = $up; Services = $svc; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
                 FirstSeen = $first; Device = $d
@@ -256,7 +259,7 @@ function Get-NtInventoryRows {
             $sort = [long]0
             try { $sort = ConvertTo-NtIPLong ([string]$e.IP) } catch { }
             [void]$out.Add([pscustomobject]@{
-                Status = 'offline'; Label = [string]$e.Label; Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']; Name = [string]$e.Name; IP = [string]$e.IP; MAC = [string]$e.Mac; Vendor = [string]$e.Vendor; Type = ''
+                Status = 'offline'; Icon = [string]$e['Icon']; Label = [string]$e.Label; Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']; Name = [string]$e.Name; IP = [string]$e.IP; MAC = [string]$e.Mac; Vendor = [string]$e.Vendor; Type = ''
                 OpenPorts = ''; Risk = ''; Services = ''; Model = ''; OsHint = ''; Ping = ''; Loss = ''
                 FirstSeen = ([DateTime]$e.FirstSeen).ToString('yyyy-MM-dd HH:mm'); LastSeen = ([DateTime]$e.LastSeen).ToString('yyyy-MM-dd HH:mm'); Alerts = ($w -join '+'); Sort = $sort
             })
@@ -459,6 +462,7 @@ function Update-NtInfoTab {
             }
             $tip = Get-NtInfoTip $cells
             if ($item.ToolTipText -ne $tip) { $item.ToolTipText = $tip }
+            if ($item.ImageKey -ne [string]$rows[$i].Icon) { $item.ImageKey = [string]$rows[$i].Icon; $list.Invalidate($item.Bounds) }
         }
     } else {
         $topIdx = -1
@@ -473,6 +477,7 @@ function Update-NtInfoTab {
                 for ($ci = 1; $ci -lt $cells.Count; $ci++) { [void]$item.SubItems.Add([string]$cells[$ci]) }
                 $item.Tag = [string]$r.IP
                 $item.ToolTipText = (Get-NtInfoTip $cells)
+                $item.ImageKey = [string]$r.Icon
                 if ($selTags -contains [string]$r.IP) { $item.Selected = $true }
                 [void]$list.Items.Add($item)
             }

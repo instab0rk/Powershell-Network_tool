@@ -302,14 +302,17 @@ function New-NtPresenceTab {
         try {
             $st = $script:PrState
             $sc = $st.PresUi.Scroll
-            $s = Get-NtUiScale
-            $wPx = [Math]::Max(400, $sc.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
-            $wl = [int][Math]::Max(700, $wPx / $s)
-            $e.Graphics.ScaleTransform([single]$s, [single]$s)
-            $h = Invoke-NtDrawPresence -State $st -Graphics $e.Graphics -Width $wl -Height ([int]($sc.ClientSize.Height / $s))
-            $w = [int]($wl * $s)
-            $h = [Math]::Max([int]([int]$h * $s), $sc.ClientSize.Height)
-            if ($sender.Width -ne $w -or $sender.Height -ne $h) { $sender.Size = New-Object System.Drawing.Size($w, $h) }
+            [void](Invoke-NtCachedPaint $sender $e {
+                param($g)
+                $s = Get-NtUiScale
+                $wPx = [Math]::Max(400, $sc.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+                $wl = [int][Math]::Max(700, $wPx / $s)
+                $g.ScaleTransform([single]$s, [single]$s)
+                $h = Invoke-NtDrawPresence -State $st -Graphics $g -Width $wl -Height ([int]($sc.ClientSize.Height / $s))
+                $w = [int]($wl * $s)
+                $h = [Math]::Max([int]([int]$h * $s), $sc.ClientSize.Height)
+                if ($sender.Width -ne $w -or $sender.Height -ne $h) { $sender.Size = New-Object System.Drawing.Size($w, $h) }
+            })
         } catch { Write-NtLog -Level Error -Message ('Paint (device timeline): {0}' -f $_.Exception.Message) }
     })
     $scroll.Add_Resize({ param($sender, $e) try { $sender.Controls[0].Invalidate() } catch { } })

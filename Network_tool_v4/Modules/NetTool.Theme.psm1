@@ -139,11 +139,17 @@ function Invoke-NtDrawCheckGlyph {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Windows.Forms.CheckBox]$Box, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
     $p = $script:Palette
+    # same size as the native glyph, so the label text (placed by Windows) is never covered
+    # the room Windows left before the label: box width minus the text width
     $size = 13
-    $sc = 1.0
-    try { $sc = Get-NtUiScale } catch { }
-    $Graphics.ScaleTransform([single]$sc, [single]$sc)
-    $y = [int](($Box.ClientSize.Height / $sc - $size) / 2)
+    try {
+        $tw = [System.Windows.Forms.TextRenderer]::MeasureText([string]$Box.Text, $Box.Font).Width
+        $room = [int]$Box.ClientSize.Width - $tw - $Box.Padding.Horizontal
+        if ($room -ge 12) { $size = [Math]::Min($room - 3, [int]($Box.Font.GetHeight() * 0.95)) }
+    } catch { }
+    if ($size -lt 9) { $size = 9 }
+    $k = $size / 13.0
+    $y = [int](($Box.ClientSize.Height - $size) / 2)
     $bg = $p['Node']
     if ($null -ne $Box.Parent) { $bg = $Box.Parent.BackColor }
     $g = $Graphics
@@ -156,14 +162,15 @@ function Invoke-NtDrawCheckGlyph {
     $tick.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
     $tick.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
     try {
-        $g.FillRectangle($bBg, 0, ($y - 2), ($size + 3), ($size + 4))
+        $g.FillRectangle($bBg, 0, ($y - 2), ($size + 2), ($size + 4))
         $g.FillRectangle($bFill, 1, $y, ($size - 1), ($size - 1))
         $g.DrawRectangle($border, 1, $y, ($size - 1), ($size - 1))
         if ($Box.Checked) {
+            $tick.Width = [single](2.2 * $k)
             $pts = [System.Drawing.PointF[]]@(
-                [System.Drawing.PointF]::new(3.5, ($y + 6.5)),
-                [System.Drawing.PointF]::new(6.0, ($y + 9.5)),
-                [System.Drawing.PointF]::new(11.0, ($y + 3.0))
+                [System.Drawing.PointF]::new([single](3.5 * $k), [single]($y + 6.5 * $k)),
+                [System.Drawing.PointF]::new([single](6.0 * $k), [single]($y + 9.5 * $k)),
+                [System.Drawing.PointF]::new([single](11.0 * $k), [single]($y + 3.0 * $k))
             )
             $g.DrawLines($tick, $pts)
         }

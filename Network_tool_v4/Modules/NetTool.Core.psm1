@@ -264,7 +264,58 @@ $script:UiScale = 1.0
 function Get-NtUiScale { [double]$script:UiScale }
 function Set-NtUiScale { param([double]$Scale) if ($Scale -gt 0.3 -and $Scale -lt 6) { $script:UiScale = $Scale } }
 
-Export-ModuleMember -Function Get-NtUiScale, Set-NtUiScale, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
+# ---------------------------------------------------------------------------- live-resize paint cache
+# Drawn pages are slow to render in PowerShell. Every paint renders the visible part into a
+# bitmap and keeps it; while the window edge is being dragged ("busy") a page is re-rendered at
+# most every 250 ms and shows the kept bitmap in between, so the window follows the mouse live.
+$script:UiBusy = $false
+$script:PaintCache = @{}
+$script:PaintClock = [System.Diagnostics.Stopwatch]::StartNew()
+function Set-NtUiBusy { param([bool]$Busy) $script:UiBusy = $Busy }
+function Test-NtUiBusy { [bool]$script:UiBusy }
+
+# $Draw gets a Graphics whose origin is the control's top-left corner (control pixels).
+# Returns $true when it really rendered, $false when it showed the kept bitmap.
+function Invoke-NtCachedPaint {
+    param($Control, $Event, [scriptblock]$Draw)
+    $vx = 0; $vy = 0; $vw = $Control.ClientSize.Width; $vh = $Control.ClientSize.Height
+    $par = $Control.Parent
+    if ($null -ne $par -and $par -is [System.Windows.Forms.ScrollableControl] -and $par.AutoScroll) {
+        # only the part visible in the scrolling parent
+        $vx = [Math]::Max(0, -$Control.Left); $vy = [Math]::Max(0, -$Control.Top)
+        $vw = [Math]::Min($vw - $vx, $par.ClientSize.Width); $vh = [Math]::Min($vh - $vy, $par.ClientSize.Height)
+    }
+    if ($vw -lt 1 -or $vh -lt 1) { return $false }
+    $key = $Control.GetHashCode()
+    $c = $script:PaintCache[$key]
+    $now = $script:PaintClock.ElapsedMilliseconds
+    if ($script:UiBusy -and $null -ne $c -and ($now - [long]$c.T) -lt 250) {
+        $Event.Graphics.DrawImageUnscaled($c.Bmp, [int]$c.X, [int]$c.Y)
+        return $false
+    }
+    $bmp = $null
+    if ($null -ne $c -and $c.Bmp.Width -eq $vw -and $c.Bmp.Height -eq $vh) { $bmp = $c.Bmp }
+    else {
+        if ($null -ne $c) { try { $c.Bmp.Dispose() } catch { } }
+        $bmp = New-Object System.Drawing.Bitmap($vw, $vh, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+    }
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.TranslateTransform([single](-$vx), [single](-$vy))
+        & $Draw $g
+    } finally { $g.Dispose() }
+    $Event.Graphics.DrawImageUnscaled($bmp, $vx, $vy)
+    $script:PaintCache[$key] = @{ Bmp = $bmp; X = $vx; Y = $vy; T = $script:PaintClock.ElapsedMilliseconds }
+    # keep memory in check: at most 4 pages cached
+    if ($script:PaintCache.Count -gt 4) {
+        $old = @($script:PaintCache.Keys | Where-Object { $_ -ne $key } | Sort-Object { [long]$script:PaintCache[$_].T })[0]
+        try { $script:PaintCache[$old].Bmp.Dispose() } catch { }
+        $script:PaintCache.Remove($old)
+    }
+    $true
+}
+
+Export-ModuleMember -Function Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
     Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

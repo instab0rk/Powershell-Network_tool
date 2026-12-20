@@ -633,9 +633,12 @@ function New-NtSpeedTab {
     $canvas.Add_Paint({
         param($sender, $e)
         try {
-            $s = Get-NtUiScale
-            $e.Graphics.ScaleTransform([single]$s, [single]$s)
-            Invoke-NtDrawSpeedTab -State $State -Graphics $e.Graphics -Width ([int]($canvas.ClientSize.Width / $s)) -Height ([int]($canvas.ClientSize.Height / $s))
+            [void](Invoke-NtCachedPaint $sender $e {
+                param($g)
+                $s = Get-NtUiScale
+                $g.ScaleTransform([single]$s, [single]$s)
+                Invoke-NtDrawSpeedTab -State $State -Graphics $g -Width ([int]($canvas.ClientSize.Width / $s)) -Height ([int]($canvas.ClientSize.Height / $s))
+            })
         } catch { Write-NtLog -Level Error -Message ('Paint (speed tab): {0}' -f $_.Exception.Message) }
     }.GetNewClosure())
     $canvas.Add_Resize({ try { $canvas.Invalidate() } catch { } }.GetNewClosure())

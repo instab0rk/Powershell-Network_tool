@@ -209,7 +209,13 @@ $btnExport.Text = 'Export PNG'
 $btnExport.Width = 90
 $btnExport.FlatStyle = [System.Windows.Forms.FlatStyle]::System
 $btnExport.Margin = New-Object System.Windows.Forms.Padding(12, 3, 0, 0)
-$top.Controls.AddRange(@($btnScan, $chkAuto, $chkSweep, $chkPub, $chkPause, $btnExport))
+$btnKeys = New-Object System.Windows.Forms.Button
+$btnKeys.Text = 'Shortcuts (F1)'
+$btnKeys.AutoSize = $true
+$btnKeys.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+$btnKeys.Margin = New-Object System.Windows.Forms.Padding(8, 3, 0, 0)
+$btnKeys.Add_Click({ try { Show-Hotkeys } catch { } })
+$top.Controls.AddRange(@($btnScan, $chkAuto, $chkSweep, $chkPub, $chkPause, $btnExport, $btnKeys))
 
 # status bar
 $status = New-Object System.Windows.Forms.Label
@@ -506,16 +512,39 @@ function Update-UiScale {
     foreach ($c in @($canvas, $statsPanel, $assistant)) { try { $c.Invalidate() } catch { } }
     try { $tabs.SelectedTab.Invalidate($true) } catch { }
 }
-# While the window edge is being dragged the content is frozen (no re-layout, no repainting of
-# the drawn pages, which PowerShell renders slowly); it is laid out and redrawn once on release.
-# Maximize / restore / snap apply at once.
-$form.Add_Resize({ try { if (-not $script:InSizeMove) { Update-UiScale } } catch { Write-GuiError 'Scale' $_ } })
+# Live resize: while the window edge is dragged the layout follows the mouse (stage re-centred at
+# most every 30 ms); drawn pages show their last picture and re-render at most every 250 ms
+# (Invoke-NtCachedPaint). Text size is re-scaled once the drag ends. Maximize / restore / snap
+# apply at once.
 $script:InSizeMove = $false
-$form.Add_ResizeBegin({ $script:InSizeMove = $true; try { $stage.SuspendLayout() } catch { } })
+$script:LiveTick = [System.Diagnostics.Stopwatch]::StartNew()
+$script:CanvasPending = $false
+function Set-StageBounds {
+    $cw = [int]$form.ClientSize.Width; $ch = [int]$form.ClientSize.Height
+    $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
+    $r = New-Object System.Drawing.Rectangle([int](($cw - $sw) / 2), 0, $sw, $ch)
+    if ($stage.Bounds -ne $r) { $stage.Bounds = $r }
+}
+$form.Add_Resize({
+    try {
+        if (-not $script:InSizeMove) { Update-UiScale; return }
+        if ($script:LiveTick.ElapsedMilliseconds -ge 30) { $script:LiveTick.Restart(); Set-StageBounds }
+    } catch { Write-GuiError 'Scale' $_ }
+})
+$script:SizeAtBegin = [System.Drawing.Size]::Empty
+$form.Add_ResizeBegin({ $script:InSizeMove = $true; $script:SizeAtBegin = $form.ClientSize; Set-NtUiBusy $true })
 $form.Add_ResizeEnd({
     $script:InSizeMove = $false
-    try { $stage.ResumeLayout($false) } catch { }
-    try { Update-UiScale } catch { Write-GuiError 'Scale' $_ }
+    Set-NtUiBusy $false
+    if ($form.ClientSize -eq $script:SizeAtBegin) { return }      # the window was only moved
+    try {
+        Set-StageBounds
+        Update-UiScale
+        if ($State.HasData) { Update-Canvas }
+        $script:CanvasPending = $false
+        try { $tabs.SelectedTab.Invalidate($true) } catch { }
+        $statsPanel.Invalidate()
+    } catch { Write-GuiError 'Scale' $_ }
 })
 # fewer flickers: double-buffer the form and the stage
 foreach ($c in @($form, $stage)) { try { $c.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($c, $true, $null) } catch { } }
@@ -724,18 +753,24 @@ function Start-Resolve {
 $canvas.Add_Paint({
     param($sender, $e)
     try {
-        $s = Get-NtUiScale
-        $e.Graphics.ScaleTransform([single]$s, [single]$s)
-        Invoke-NtDrawTopology -State $State -Graphics $e.Graphics
+        [void](Invoke-NtCachedPaint $sender $e {
+            param($g)
+            $s = Get-NtUiScale
+            $g.ScaleTransform([single]$s, [single]$s)
+            Invoke-NtDrawTopology -State $State -Graphics $g
+        })
     } catch { Write-GuiError 'Paint (topology)' $_ }
 })
 
 $statsPanel.Add_Paint({
     param($sender, $e)
     try {
-        $s = Get-NtUiScale
-        $e.Graphics.ScaleTransform([single]$s, [single]$s)
-        Invoke-NtDrawStats -State $State -Graphics $e.Graphics -Width ([int]($statsPanel.Width / $s))
+        [void](Invoke-NtCachedPaint $sender $e {
+            param($g)
+            $s = Get-NtUiScale
+            $g.ScaleTransform([single]$s, [single]$s)
+            Invoke-NtDrawStats -State $State -Graphics $g -Width ([int]($statsPanel.Width / $s))
+        })
     } catch { Write-GuiError 'Paint (stats)' $_ }
 })
 
@@ -771,8 +806,15 @@ $canvas.Add_MouseClick({
     } catch { Write-GuiError 'MouseClick' $_ }
 })
 
+$script:CanvasTick = [System.Diagnostics.Stopwatch]::StartNew()
 $scroll.Add_Resize({
-    try { if ($State.HasData) { Update-Canvas } } catch { Write-GuiError 'Resize' $_ }
+    try {
+        if (-not $State.HasData) { return }
+        if ((Test-NtUiBusy) -and $script:CanvasTick.ElapsedMilliseconds -lt 250) { $script:CanvasPending = $true; return }
+        $script:CanvasTick.Restart()
+        $script:CanvasPending = $false
+        Update-Canvas
+    } catch { Write-GuiError 'Resize' $_ }
 })
 
 # ---- ISP report
@@ -1012,15 +1054,15 @@ $mon.Health.Report.Add_Click({ try { New-IspReportFile } catch { Write-GuiError 
 # ---- monitoring tabs
 $mon.Path.Canvas.Add_Paint({
     param($sender, $e)
-    try { Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Path -Which 'Path' -Graphics $e.Graphics } catch { Write-GuiError 'Paint (path)' $_ }
+    try { [void](Invoke-NtCachedPaint $sender $e { param($g) Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Path -Which 'Path' -Graphics $g }) } catch { Write-GuiError 'Paint (path)' $_ }
 })
 $mon.Health.Canvas.Add_Paint({
     param($sender, $e)
-    try { Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Health -Which 'Health' -Graphics $e.Graphics } catch { Write-GuiError 'Paint (health)' $_ }
+    try { [void](Invoke-NtCachedPaint $sender $e { param($g) Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Health -Which 'Health' -Graphics $g }) } catch { Write-GuiError 'Paint (health)' $_ }
 })
 $mon.Wifi.Canvas.Add_Paint({
     param($sender, $e)
-    try { Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Wifi -Which 'Wifi' -Graphics $e.Graphics } catch { Write-GuiError 'Paint (wifi)' $_ }
+    try { [void](Invoke-NtCachedPaint $sender $e { param($g) Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Wifi -Which 'Wifi' -Graphics $g }) } catch { Write-GuiError 'Paint (wifi)' $_ }
 })
 foreach ($ui in @($mon.Path, $mon.Health, $mon.Wifi)) {
     $ui.Scroll.Add_Resize({ param($sender, $e) try { $sender.Controls[0].Invalidate() } catch { } })
@@ -1208,6 +1250,7 @@ $script:HotkeyHelp = @(
     'F5            scan now',
     'Ctrl+E        export the current tab (PNG / TXT)',
     'Ctrl+T        run the speed + loss test',
+    'Ctrl+Left / Right  previous / next tab (wraps around)',
     'Ctrl+1 .. 9   switch to tab 1-9 (Ctrl+0 = tab 10)',
     'Ctrl+Tab      next tab (Windows default)',
     'Ctrl+L        Log tab',
@@ -1216,19 +1259,36 @@ $script:HotkeyHelp = @(
     'Ctrl+M        minimize to the tray',
     'Ctrl+R        rename the selected device (LAN details)'
 ) -join "`r`n"
+function Show-Hotkeys {
+    [void][System.Windows.Forms.MessageBox]::Show($form, $script:HotkeyHelp, 'Keyboard shortcuts', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+}
 $form.KeyPreview = $true
 $form.Add_KeyDown({
     param($sender, $e)
     try {
         $handled = $true
         if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
-            [void][System.Windows.Forms.MessageBox]::Show($script:HotkeyHelp, 'Keyboard shortcuts')
+            Show-Hotkeys
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
             Reset-NtNameRetry -State $State
             Start-Scan $true
         } elseif ($e.Control -and -not $e.Alt) {
             $k = [int]$e.KeyCode
-            if ($k -ge [int][System.Windows.Forms.Keys]::D0 -and $k -le [int][System.Windows.Forms.Keys]::D9) {
+            $isArrow = ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Right)
+            # in text fields Ctrl+arrow keeps moving by word
+            $typing = $false
+            $fc = $form.ActiveControl
+            while ($fc -is [System.Windows.Forms.ContainerControl] -and $null -ne $fc.ActiveControl) { $fc = $fc.ActiveControl }
+            if ($fc -is [System.Windows.Forms.TextBoxBase] -and -not $fc.ReadOnly) { $typing = $true }
+            if ($fc -is [System.Windows.Forms.ComboBox] -and [string]$fc.DropDownStyle -eq 'DropDown') { $typing = $true }
+            if ($fc -is [System.Windows.Forms.UpDownBase]) { $typing = $true }
+            if ($isArrow -and $typing) {
+                $handled = $false
+            } elseif ($isArrow) {
+                $n = $tabs.TabPages.Count
+                $step = 1; if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left) { $step = -1 }
+                $tabs.SelectedIndex = (($tabs.SelectedIndex + $step) % $n + $n) % $n
+            } elseif ($k -ge [int][System.Windows.Forms.Keys]::D0 -and $k -le [int][System.Windows.Forms.Keys]::D9) {
                 $n = $k - [int][System.Windows.Forms.Keys]::D0
                 $idx = $n - 1
                 if ($n -eq 0) { $idx = 9 }
@@ -1427,6 +1487,14 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 250
 $timer.Add_Tick({
     try {
+        # live resize: catch up the layout and the drawn page even when the mouse pauses
+        if ($script:InSizeMove) {
+            try {
+                Set-StageBounds
+                if ($script:CanvasPending -and $State.HasData) { $script:CanvasTick.Restart(); $script:CanvasPending = $false; Update-Canvas }
+                $tabs.SelectedTab.Invalidate($true)
+            } catch { }
+        }
         try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
         try {
             if (Update-NtLinks -State $State) { $canvas.Invalidate() }

@@ -137,7 +137,7 @@ $script:PortNames = [ordered]@{
 function Get-NtPortName {
     [CmdletBinding()]
     param([int]$Port)
-    if ($script:PortNames.Contains($Port)) { return [string]$script:PortNames[$Port] }
+    if ($script:PortNames.Contains($Port)) { return [string]$script:PortNames[[object]$Port] }
     'tcp'
 }
 

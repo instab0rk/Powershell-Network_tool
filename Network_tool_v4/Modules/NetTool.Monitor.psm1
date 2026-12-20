@@ -2445,6 +2445,19 @@ function Merge-NtChecksResult {
         }
         $m.LastDhcp = $ds
     }
+    # rogue DHCP server / duplicate IP from the checks: alert once per finding
+    if ($null -eq $m.ChecksTold) { $m.ChecksTold = @{} }
+    foreach ($c in @($Result.Items)) {
+        $ck = [string]$c.Key
+        if ($ck -ne 'dhcp' -and $ck -ne 'dupip') { continue }
+        $st = [string]$c.Status
+        if ($st -ne 'bad' -and $st -ne 'warn') { $m.ChecksTold.Remove($ck); continue }
+        $sig = $st + '|' + [string]$c.Value
+        if ([string]$m.ChecksTold[$ck] -eq $sig) { continue }
+        $m.ChecksTold[$ck] = $sig
+        if ($ck -eq 'dhcp') { Add-NtAlert -State $State -Level $(if ($st -eq 'bad') { 'bad' } else { 'warn' }) -Text ('Rogue DHCP server? ' + [string]$c.Detail) }
+        else { Add-NtAlert -State $State -Level 'bad' -Text ('IP address conflict reported by Windows: ' + [string]$c.Detail) }
+    }
     $m.ChecksTime = Get-Date
     $m.Ver = [int]$m.Ver + 1
 }

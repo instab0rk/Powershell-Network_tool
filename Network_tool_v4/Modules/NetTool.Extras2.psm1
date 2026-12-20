@@ -9,6 +9,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameCheckin
 Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Checks.psm1') -DisableNameChecking
 
 if (-not ('NtPcapV1' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -1086,6 +1087,173 @@ function Invoke-NtToolPoe {
     Write-NtToolLine $Sync 'Settings -> POE WATCH checks this switch regularly and alerts when a port stops delivering power (camera / access point lost power).'
 }
 
+# ============================================================================ DNS benchmark
+
+# Which DNS service answers fastest from this connection? Your own DNS (router / ISP) against the
+# big public ones: cached answers (popular names) and uncached lookups (random names the resolver
+# has to look up from scratch). Plain DNS queries only.
+function Invoke-NtToolDnsBench {
+    [CmdletBinding()]
+    param($Sync, [string[]]$OwnDns = @())
+    $names = @('www.google.com', 'www.youtube.com', 'www.facebook.com', 'www.instagram.com', 'www.wikipedia.org', 'www.amazon.com', 'www.netflix.com',
+        'www.microsoft.com', 'www.apple.com', 'www.vg.no', 'www.nrk.no', 'www.finn.no', 'www.dnb.no', 'www.reddit.com', 'www.twitch.tv',
+        'open.spotify.com', 'github.com', 'www.cloudflare.com', 'outlook.office.com', 'web.whatsapp.com')
+    $res = New-Object System.Collections.ArrayList
+    foreach ($d in @($OwnDns | Where-Object { $_ -match '^\d{1,3}(\.\d{1,3}){3}$' } | Select-Object -Unique)) { [void]$res.Add(@($d, 'Your DNS (router / ISP)')) }
+    foreach ($r in @(@('1.1.1.1', 'Cloudflare'), @('8.8.8.8', 'Google'), @('9.9.9.9', 'Quad9 (blocks malware)'), @('208.67.222.222', 'OpenDNS (Cisco)'), @('94.140.14.14', 'AdGuard (blocks ads)'))) {
+        if (@($res | Where-Object { $_[0] -eq $r[0] }).Count -eq 0) { [void]$res.Add($r) }
+    }
+    $med = { param($a) $x = @($a | Sort-Object); if ($x.Count -eq 0) { return -1 }; [double]$x[[int][Math]::Floor($x.Count / 2)] }
+    $rows = New-Object System.Collections.ArrayList
+    $sb = New-Object System.Text.StringBuilder
+    $draw = {
+        [void]$sb.Clear()
+        [void]$sb.AppendLine('DNS BENCHMARK  -  20 popular names (cached) and 6 random names (uncached) per DNS service')
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine(('{0,-16} {1,-26} {2,9} {3,10} {4,7}' -f 'SERVER', 'SERVICE', 'CACHED', 'UNCACHED', 'FAILED'))
+        foreach ($r in $rows) {
+            [void]$sb.AppendLine(('{0,-16} {1,-26} {2,9} {3,10} {4,7}' -f $r.Ip, $r.Name, $(if ($r.Cached -ge 0) { '{0:N0} ms' -f $r.Cached } else { '-' }), $(if ($r.Uncached -ge 0) { '{0:N0} ms' -f $r.Uncached } else { '-' }), $r.Fail))
+        }
+    }
+    foreach ($r in $res) {
+        if ($Sync.Cancel) { return }
+        $row = [pscustomobject]@{ Ip = $r[0]; Name = $r[1]; Cached = -1.0; Uncached = -1.0; Fail = 0; Score = 99999.0 }
+        [void]$rows.Add($row)
+        & $draw; [void]$sb.AppendLine(''); [void]$sb.AppendLine(('testing {0} ...' -f $r[1])); $Sync.Table = $sb.ToString()
+        # warm-up round fills the resolver's cache, the second round measures cached answers
+        $cached = @()
+        foreach ($n in $names) { [void](Invoke-NtDnsQuery -Server $r[0] -Name $n -TimeoutMs 1500) }
+        foreach ($n in $names) {
+            if ($Sync.Cancel) { return }
+            $q = Invoke-NtDnsQuery -Server $r[0] -Name $n -TimeoutMs 1500
+            if ($q.Ok) { $cached += [double]$q.Ms } else { $row.Fail++ }
+        }
+        $unc = @()
+        for ($i = 0; $i -lt 6; $i++) {
+            $rnd = ('nt{0}.example.com' -f ([Guid]::NewGuid().ToString('N').Substring(0, 12)))
+            $q = Invoke-NtDnsQuery -Server $r[0] -Name $rnd -TimeoutMs 2500
+            if ($q.Ok -or [string]$q.Error -like 'rcode*' -or [string]$q.Error -eq 'no answer') { $unc += [double]$q.Ms } else { $row.Fail++ }
+        }
+        $row.Cached = & $med $cached
+        $row.Uncached = & $med $unc
+        if ($row.Cached -ge 0) { $row.Score = $row.Cached + 0.3 * [Math]::Max(0, $row.Uncached) + 50 * $row.Fail }
+    }
+    & $draw
+    [void]$sb.AppendLine('')
+    $ok = @($rows | Where-Object { $_.Cached -ge 0 -and $_.Fail -le 3 } | Sort-Object Score)
+    foreach ($bad in @($rows | Where-Object { $_.Fail -gt 3 })) { [void]$sb.AppendLine(('{0} ({1}) is unreliable from here: {2} of 26 lookups failed.' -f $bad.Name, $bad.Ip, $bad.Fail)) }
+    if ($ok.Count -eq 0) { [void]$sb.AppendLine('No DNS service answered reliably - is the internet connection up? Some networks block outside DNS (port 53).') }
+    else {
+        $best = $ok[0]
+        [void]$sb.AppendLine(('FASTEST: {0} ({1}) - {2:N0} ms cached, {3:N0} ms uncached.' -f $best.Name, $best.Ip, $best.Cached, $best.Uncached))
+        $own = @($rows | Where-Object { $_.Name -like 'Your DNS*' -and $_.Cached -ge 0 -and $_.Fail -le 3 } | Sort-Object Score)
+        if ($own.Count -gt 0) {
+            $o = $own[0]
+            if ($o.Ip -eq $best.Ip -or ($o.Score - $best.Score) -lt 8) { [void]$sb.AppendLine('Your current DNS is as good as the fastest - no need to change.') }
+            else { [void]$sb.AppendLine(('Switching from your DNS ({0}) would save about {1:N0} ms per new lookup. Set it in the router (DHCP / DNS settings) so all devices get it, or per PC in the adapter settings.' -f $o.Ip, ([Math]::Max(0, $o.Score - $best.Score)))) }
+        }
+        [void]$sb.AppendLine('Speed is not everything: your router''s DNS may know local names, and Quad9 / AdGuard filter on purpose.')
+    }
+    $Sync.Table = $sb.ToString()
+}
+
+# ============================================================================ service board
+
+# Is it me or them? DNS, TCP connect (443) and an HTTPS answer for popular services. Any HTTP
+# answer (also 403 / 404) counts as reachable. $Extra: "Name=host" items.
+function Invoke-NtToolServiceBoard {
+    [CmdletBinding()]
+    param($Sync, [string[]]$Extra = @())
+    $list = New-Object System.Collections.ArrayList
+    foreach ($x in @(
+        @('Google', 'www.google.com'), @('YouTube', 'www.youtube.com'), @('Microsoft 365 / Outlook', 'outlook.office.com'), @('Teams', 'teams.microsoft.com'),
+        @('Netflix', 'www.netflix.com'), @('Spotify', 'open.spotify.com'), @('Steam', 'store.steampowered.com'), @('PlayStation Network', 'my.account.sony.com'),
+        @('Xbox network', 'xsts.auth.xboxlive.com'), @('Discord', 'discord.com'), @('Twitch', 'www.twitch.tv'), @('Apple iCloud', 'www.icloud.com'),
+        @('WhatsApp', 'web.whatsapp.com'), @('Facebook', 'www.facebook.com'), @('Instagram', 'www.instagram.com'), @('GitHub', 'github.com'),
+        @('Cloudflare', 'www.cloudflare.com'), @('BankID', 'www.bankid.no'), @('Vipps', 'vipps.no'), @('NRK', 'www.nrk.no'), @('Altinn', 'www.altinn.no'), @('Finn', 'www.finn.no'))) { [void]$list.Add($x) }
+    foreach ($e in $Extra) { $p = ([string]$e).Split('='); if ($p.Count -eq 2 -and $p[1].Trim() -match '^[A-Za-z0-9\.\-]+$') { [void]$list.Add(@($p[0].Trim(), $p[1].Trim())) } }
+    $rows = New-Object System.Collections.ArrayList
+    $sb = New-Object System.Text.StringBuilder
+    $draw = {
+        [void]$sb.Clear()
+        [void]$sb.AppendLine(('SERVICE BOARD  {0}   -  is it me or them?' -f (Get-Date).ToString('HH:mm:ss')))
+        [void]$sb.AppendLine('')
+        [void]$sb.AppendLine(('{0,-24} {1,-6} {2,8} {3,9} {4,10}  {5}' -f 'SERVICE', 'STATE', 'DNS', 'CONNECT', 'HTTPS', 'NOTE'))
+        foreach ($r in $rows) { [void]$sb.AppendLine(('{0,-24} {1,-6} {2,8} {3,9} {4,10}  {5}' -f $r.Name, $r.State, $r.Dns, $r.Tcp, $r.Http, $r.Note)) }
+    }
+    foreach ($svc in $list) {
+        if ($Sync.Cancel) { return }
+        $r = [pscustomobject]@{ Name = $svc[0]; Host = $svc[1]; State = '...'; Dns = ''; Tcp = ''; Http = ''; Note = ''; DnsOk = $false; Up = $false }
+        [void]$rows.Add($r); & $draw; $Sync.Table = $sb.ToString()
+        $ip = $null
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        try { $ip = @([System.Net.Dns]::GetHostAddresses($svc[1]) | Where-Object { $_.AddressFamily -eq 'InterNetwork' })[0]; $r.Dns = ('{0} ms' -f $sw.ElapsedMilliseconds); $r.DnsOk = ($null -ne $ip) } catch { $r.Dns = 'FAIL'; $r.Note = 'name not found' }
+        if ($null -ne $ip) {
+            $c = New-Object System.Net.Sockets.TcpClient
+            try {
+                $sw.Restart()
+                $iar = $c.BeginConnect($ip, 443, $null, $null)
+                if ($iar.AsyncWaitHandle.WaitOne(3000) -and $c.Connected) { $r.Tcp = ('{0} ms' -f $sw.ElapsedMilliseconds) } else { $r.Tcp = 'FAIL'; $r.Note = 'no connection on 443' }
+            } catch { $r.Tcp = 'FAIL'; $r.Note = 'connection refused' } finally { $c.Close() }
+            if ($r.Tcp -ne 'FAIL') {
+                try {
+                    $sw.Restart()
+                    $req = [System.Net.HttpWebRequest]::Create(('https://{0}/' -f $svc[1]))
+                    $req.Method = 'HEAD'; $req.Timeout = 5000; $req.AllowAutoRedirect = $false; $req.UserAgent = 'Mozilla/5.0 NetworkTool'
+                    $code = 0
+                    try { $resp = $req.GetResponse(); $code = [int]$resp.StatusCode; $resp.Close() }
+                    catch [System.Net.WebException] { if ($null -ne $_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode; $_.Exception.Response.Close() } else { throw } }
+                    $r.Http = ('{0} ms' -f $sw.ElapsedMilliseconds)
+                    $r.Up = $true
+                    if ($code -ge 500) { $r.Note = ('server error {0} - their problem' -f $code); $r.Up = $false }
+                } catch { $r.Http = 'FAIL'; $r.Note = 'no HTTPS answer' }
+            }
+        }
+        $r.State = $(if ($r.Up) { 'UP' } elseif ($r.DnsOk) { 'DOWN' } else { 'DOWN' })
+    }
+    & $draw
+    [void]$sb.AppendLine('')
+    $down = @($rows | Where-Object { -not $_.Up })
+    $dnsFail = @($rows | Where-Object { -not $_.DnsOk })
+    if ($down.Count -eq 0) { [void]$sb.AppendLine('VERDICT: everything answers - if an app still fails, it is the app or your account, not the connection.') }
+    elseif ($dnsFail.Count -ge [Math]::Max(3, $rows.Count - 2)) { [void]$sb.AppendLine('VERDICT: it is YOU - names cannot be looked up. DNS is not working (router / DNS server). Try the DNS benchmark, or restart the router.') }
+    elseif ($down.Count -ge [Math]::Max(3, $rows.Count - 2)) { [void]$sb.AppendLine('VERDICT: it is YOU - almost nothing answers. The internet connection is down (see Health and Events).') }
+    else { [void]$sb.AppendLine(('VERDICT: it is THEM - your connection works, but {0} does not answer. Check their status page or downdetector.no.' -f ((@($down | ForEach-Object { $_.Name })) -join ', '))) }
+    $Sync.Table = $sb.ToString()
+}
+
+# ============================================================================ public IP / country (VPN watch)
+
+function Get-NtPublicGeo {
+    [CmdletBinding()]
+    param([int]$TimeoutSec = 6)
+    $r = @{ Ok = $false; IP = ''; Country = ''; City = ''; Org = '' }
+    try {
+        $g = Invoke-RestMethod -Uri 'https://ipinfo.io/json' -TimeoutSec $TimeoutSec -ErrorAction Stop
+        $r.IP = [string]$g.ip; $r.Country = [string]$g.country; $r.City = [string]$g.city; $r.Org = ([string]$g.org -replace '^AS\d+\s+', '')
+        $r.Ok = ($r.IP -ne '')
+    } catch { }
+    $r
+}
+
+# ============================================================================ public Wi-Fi check
+
+# Captive portal (login page) and the Windows network category of the connection.
+function Get-NtPublicNetInfo {
+    [CmdletBinding()]
+    param()
+    $r = @{ Captive = $false; CaptiveText = ''; Category = '' }
+    try {
+        $c = Test-NtCaptivePortal
+        if ([string]$c.Status -eq 'warn') { $r.Captive = $true; $r.CaptiveText = [string]$c.Detail }
+    } catch { }
+    try {
+        $p = @(Get-NetConnectionProfile -ErrorAction Stop | Where-Object { $_.IPv4Connectivity -eq 'Internet' -or $_.IPv4Connectivity -eq 'LocalNetwork' })
+        if ($p.Count -gt 0) { $r.Category = [string]$p[0].NetworkCategory }
+    } catch { }
+    $r
+}
+
 # ============================================================================ syslog listener
 
 # Runs until $Sync.Cancel: receives syslog messages (UDP) and queues "ip|text" lines.
@@ -1111,4 +1279,4 @@ function Invoke-NtSyslogListener {
     } finally { if ($null -ne $u) { try { $u.Close() } catch { } } }
 }
 
-Export-ModuleMember -Function Invoke-NtToolRoam, Invoke-NtToolSegment, Invoke-NtWakeAndVerify, ConvertFrom-NtOidMac, Invoke-NtToolSwitchPorts, Get-NtPoeData, Invoke-NtToolPoe, Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener
+Export-ModuleMember -Function Invoke-NtToolDnsBench, Invoke-NtToolServiceBoard, Get-NtPublicGeo, Get-NtPublicNetInfo, Invoke-NtToolRoam, Invoke-NtToolSegment, Invoke-NtWakeAndVerify, ConvertFrom-NtOidMac, Invoke-NtToolSwitchPorts, Get-NtPoeData, Invoke-NtToolPoe, Test-NtDfPing, Find-NtPathMtu, Invoke-NtToolMtu, Enable-NtTls, Invoke-NtToolPcapView, Test-NtTcp6, Get-NtV6Kind, Invoke-NtToolIpv6, Get-NtEventData, Invoke-NtToolWifiLog, Invoke-NtToolHotspot, Get-NtKernelAge, Get-NtSoftwareHints, Invoke-NtToolDevReview, Invoke-NtSyslogListener

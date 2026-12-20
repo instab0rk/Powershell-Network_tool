@@ -6,6 +6,7 @@
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Models.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Intel.psm1') -DisableNameChecking
 
 $script:WatchModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
@@ -339,4 +340,128 @@ function Merge-NtPoeWatch {
     $pw.Last = $now
 }
 
-Export-ModuleMember -Function Start-NtPoeWatchJob, Merge-NtPoeWatch, Update-NtSyslog, Stop-NtSyslog, Get-NtSyslogStatus, Update-NtSpikes, Get-NtSpikeReport, Get-NtRouterBookmark, Set-NtRouterBookmark, Get-NtRouterAdminUrl, Update-NtRouterBookmark, Get-NtNightSummary
+# ============================================================================ new open ports
+
+# Learns which ports each known device offers (from the port probe). A device that later opens a
+# port it did not have before raises an alert ("camera now offers Telnet"). The first time a
+# device is seen its ports are learned quietly. Kept per network in ports-known.json.
+function Update-NtPortWatch {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $dir = [string]$State.Mon.DataDir
+    if ($dir -eq '' -or $null -eq $State.Topology) { return }
+    if ($null -eq $State.PortWatch -or [string]$State.PortWatch.Dir -ne $dir) {
+        $known = @{}
+        $f = Join-Path $dir 'ports-known.json'
+        try { if (Test-Path -LiteralPath $f) { $o = [System.IO.File]::ReadAllText($f) | ConvertFrom-Json; foreach ($p in $o.PSObject.Properties) { $known[$p.Name] = [int[]]@($p.Value) } } } catch { }
+        $State.PortWatch = @{ Dir = $dir; File = $f; Known = $known }
+    }
+    $pw = $State.PortWatch
+    $changed = $false
+    foreach ($sn in @($State.Topology.Subnets)) {
+        foreach ($d in (@($sn.Hosts) + $sn.Hub)) {
+            if ($null -eq $d -or [string]$d.Role -eq 'This PC' -or [string]$d.IP -eq '' -or [string]$d.Mac -eq '') { continue }
+            $ip = [string]$d.IP
+            if (-not $State.Intel.ContainsKey($ip)) { continue }
+            $rec = $State.Intel[$ip]
+            if ($null -eq $rec -or $null -eq $rec.Ports) { continue }
+            $ports = [int[]]@($rec.Ports)
+            $key = Get-NtInventoryKey $d
+            if ($key -eq '') { continue }
+            if (-not $pw.Known.ContainsKey($key)) { $pw.Known[$key] = $ports; $changed = $true; continue }
+            $new = @($ports | Where-Object { $pw.Known[$key] -notcontains $_ })
+            if ($new.Count -eq 0) { continue }
+            $pw.Known[$key] = [int[]]@(@($pw.Known[$key]) + $new | Sort-Object -Unique)
+            $changed = $true
+            if ([bool]$State.Settings['PortWatchAlerts']) {
+                $nm = ''
+                try { $nm = [string](Get-NtDeviceLabel -State $State -Device $d) } catch { }
+                if ($nm -eq '') { try { $nm = [string](Get-NtDisplayName -State $State -Device $d -NoLabel).Name } catch { } }
+                if ($nm -eq '') { $nm = $ip }
+                $txt = (@($new | ForEach-Object { $n = ''; try { $n = [string](Get-NtPortName $_) } catch { }; if ($n -ne '' -and $n -ne [string]$_) { '{0} ({1})' -f $_, $n } else { [string]$_ } }) -join ', ')
+                $risky = @($new | Where-Object { $_ -in 21, 23, 445, 3389, 5900, 1883, 2323, 8291 }).Count -gt 0
+                Add-NtAlert -State $State -Level $(if ($risky) { 'bad' } else { 'warn' }) -Text ('New open port on {0} ({1}): {2}' -f $nm, $ip, $txt)
+            }
+        }
+    }
+    if ($changed) {
+        try {
+            $o = [ordered]@{}
+            foreach ($k in @($pw.Known.Keys | Sort-Object)) { $o[$k] = @($pw.Known[$k]) }
+            [System.IO.File]::WriteAllText($pw.File, (ConvertTo-Json -InputObject $o -Depth 3 -Compress))
+        } catch { }
+    }
+}
+
+# ============================================================================ IP conflicts / ARP spoofing
+
+# Watches which MAC answers for each IP. The router's address suddenly answering with the MAC of
+# another device on the LAN is the classic sign of ARP spoofing (someone in the middle); an IP that
+# keeps flipping between two MACs is an IP conflict. Listens only (uses the scan results).
+function Update-NtArpGuard {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    if ($null -eq $State.Topology) { return }
+    if ($null -eq $State.ArpGuard -or [string]$State.ArpGuard.Dir -ne [string]$State.Mon.DataDir) { $State.ArpGuard = @{ Dir = [string]$State.Mon.DataDir; Hist = @{}; Told = @{} } }
+    $ag = $State.ArpGuard
+    $now = Get-Date
+    $byMac = @{}
+    $cur = @{}
+    foreach ($sn in @($State.Topology.Subnets)) {
+        foreach ($d in (@($sn.Hosts) + $sn.Hub)) {
+            if ($null -eq $d -or [string]$d.IP -eq '' -or [string]$d.Mac -eq '' -or [string]$d.Role -eq 'This PC') { continue }
+            $mac = ([string]$d.Mac).ToUpper()
+            $cur[[string]$d.IP] = $mac
+            if (-not $byMac.ContainsKey($mac)) { $byMac[$mac] = New-Object System.Collections.ArrayList }
+            [void]$byMac[$mac].Add([string]$d.IP)
+        }
+    }
+    foreach ($ip in @($cur.Keys)) {
+        $mac = $cur[$ip]
+        if (-not $ag.Hist.ContainsKey($ip)) { $ag.Hist[$ip] = New-Object System.Collections.ArrayList }
+        $h = $ag.Hist[$ip]
+        if ($h.Count -eq 0 -or [string]$h[$h.Count - 1].Mac -ne $mac) { [void]$h.Add(@{ Mac = $mac; T = $now }) }
+        while ($h.Count -gt 0 -and ($now - [DateTime]$h[0].T).TotalMinutes -gt 30) { $h.RemoveAt(0) }
+        $macs = @($h | ForEach-Object { [string]$_.Mac } | Select-Object -Unique)
+        $isGw = ($ip -eq [string]$State.GwIP)
+        # the router's IP answered by a MAC that is also another device's MAC: spoofing
+        if ($isGw -and $byMac.ContainsKey($mac) -and @($byMac[$mac] | Where-Object { $_ -ne $ip }).Count -gt 0) {
+            $k = 'spoof|' + $mac
+            if (-not $ag.Told.ContainsKey($k) -or ($now - [DateTime]$ag.Told[$k]).TotalHours -ge 6) {
+                $ag.Told[$k] = $now
+                Add-NtAlert -State $State -Level 'bad' -Text ('POSSIBLE ARP SPOOFING: the router address {0} is answered by {1}, which is also {2}. Someone may be listening in on the network.' -f $ip, $mac, ((@($byMac[$mac] | Where-Object { $_ -ne $ip })) -join ', '))
+            }
+            continue
+        }
+        # an IP flipping between MACs (A -> B -> A) within 30 minutes: conflict
+        if ($macs.Count -ge 2 -and $h.Count -ge 3) {
+            $k = 'conflict|' + $ip
+            if (-not $ag.Told.ContainsKey($k) -or ($now - [DateTime]$ag.Told[$k]).TotalHours -ge 6) {
+                $ag.Told[$k] = $now
+                Add-NtAlert -State $State -Level $(if ($isGw) { 'bad' } else { 'warn' }) -Text ('IP conflict: {0} is used by more than one device ({1}). Give one of them another address or a DHCP reservation.' -f $ip, ($macs -join ', '))
+            }
+        }
+    }
+}
+
+# ============================================================================ VPN watch
+
+$script:VpnRx = '(?i)tap-|wintun|wireguard|openvpn|vpn|nordlynx|pangp|anyconnect|fortinet|forticlient|tailscale|zerotier|proton|mullvad|expressvpn|surfshark|juniper|sonicwall|ikev2|l2tp|sstp'
+
+# VPN adapters that are up right now (names), sorted.
+function Get-NtVpnAdapters {
+    [CmdletBinding()]
+    param()
+    $out = @()
+    try {
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            if ([string]$nic.OperationalStatus -ne 'Up') { continue }
+            $t = [string]$nic.NetworkInterfaceType
+            if ($t -eq 'Loopback') { continue }
+            if ($t -eq 'Ppp' -or [string]$nic.Description -match $script:VpnRx -or [string]$nic.Name -match $script:VpnRx) { $out += [string]$nic.Name }
+        }
+    } catch { }
+    @($out | Sort-Object)
+}
+
+Export-ModuleMember -Function Update-NtPortWatch, Update-NtArpGuard, Get-NtVpnAdapters, Start-NtPoeWatchJob, Merge-NtPoeWatch, Update-NtSyslog, Stop-NtSyslog, Get-NtSyslogStatus, Update-NtSpikes, Get-NtSpikeReport, Get-NtRouterBookmark, Set-NtRouterBookmark, Get-NtRouterAdminUrl, Update-NtRouterBookmark, Get-NtNightSummary

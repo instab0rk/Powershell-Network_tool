@@ -172,6 +172,7 @@ $State.Runspaces = @{
     Route   = (New-NtRunspace)
     Bt      = (New-NtRunspace)
     Poe     = (New-NtRunspace)
+    Guard   = (New-NtRunspace)
 }
 $State.Mdns = @{}
 
@@ -207,6 +208,7 @@ $script:BtJob = $null
 $script:NextBt = (Get-Date).AddMinutes(1)
 $script:NextPoe = (Get-Date).AddMinutes(1)
 $script:PoeJob = $null
+$script:LastArpGuard = [DateTime]::MinValue
 $script:NetIdNext = (Get-Date).AddSeconds(20)
 $script:NetIdForce = $false
 $script:NetIdPending = $false
@@ -963,8 +965,151 @@ function Update-Canvas {
 
 function Sync-Paused {
     $onWebTab = ([bool]$chkPause.Checked -and (Test-NtWebTabPage $tabs.SelectedTab))
-    $State.Paused = ($onWebTab -or (Test-NtSpeedRunning $State) -or $script:UserPaused)
+    $State.Paused = ($onWebTab -or (Test-NtSpeedRunning $State) -or $script:UserPaused -or $script:PublicMode)
 }
+
+# ---- public Wi-Fi mode: on open Wi-Fi or behind a captive portal (hotel, cafe, airport) the tool
+# keeps watching its own connection but stops scanning, probing and name lookups of other
+# people's devices. Checked every minute in the background.
+$script:PublicMode = $false
+$script:PublicWhy = ''
+$script:PublicJob = $null
+$script:PublicForce = $false
+$script:NextPublic = (Get-Date).AddSeconds(20)
+function Test-PublicIgnored {
+    $lbl = ''
+    try { $lbl = [string](Get-NtDataNetworkLabel -State $State) } catch { }
+    if ($lbl -eq '') { return $false }
+    foreach ($x in (([string]$State.Settings['PublicModeIgnore']) -split ',')) { if ($x.Trim() -ne '' -and $x.Trim() -eq $lbl) { return $true } }
+    $false
+}
+function Set-PublicMode {
+    param([bool]$On, [string]$Why = '')
+    if ($On -eq $script:PublicMode -and $Why -eq $script:PublicWhy) { return }
+    $was = $script:PublicMode
+    $script:PublicMode = $On
+    $script:PublicWhy = $Why
+    Sync-Paused
+    if ($On -and -not $was) {
+        Add-NtAlert -State $State -Level 'info' -Text ('Public Wi-Fi mode on ({0}): no scanning of other devices here. Ctrl+L -> "public" switches it off for this network.' -f $Why)
+        try { Set-NtAssistantSay -State $State -Text ('Public Wi-Fi ({0})! I will keep my scanners to myself here and only watch our own connection.' -f $Why) -Mood 'normal' } catch { }
+    } elseif (-not $On -and $was) {
+        Add-NtAlert -State $State -Level 'info' -Text 'Public Wi-Fi mode off: normal monitoring again'
+        if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) }
+    }
+}
+function Update-PublicMode {
+    if ($null -ne $script:PublicJob) {
+        if (-not (Test-NtWorkerDone $script:PublicJob)) { return }
+        $w = $script:PublicJob; $script:PublicJob = $null
+        $r = $null
+        try { $r = Complete-NtWorker $w } catch { }
+        if ($null -eq $r) { return }
+        $why = ''
+        $wifi = $null
+        try { $wifi = Get-NtWifiSummary $State.Mon.Wifi.Info } catch { }
+        if ([bool]$r.Captive) { $why = 'login page / captive portal' }
+        elseif ($null -ne $wifi -and [string]$wifi.SSID -ne '' -and [string]$wifi.Auth -match '(?i)^open') { $why = ('open Wi-Fi "{0}" without password' -f $wifi.SSID) }
+        elseif ([bool]$State.Settings['PublicModeWinPublic'] -and [string]$r.Category -eq 'Public') { $why = 'Windows calls this network Public' }
+        $on = ($why -ne '' -and [bool]$State.Settings['PublicModeAuto'] -and -not (Test-PublicIgnored))
+        if ($script:PublicForce) { $on = $true; if ($why -eq '') { $why = 'switched on by you' } }
+        Set-PublicMode -On $on -Why $(if ($on) { $why } else { '' })
+        return
+    }
+    if ($script:UserPaused -or (Get-Date) -lt $script:NextPublic) { return }
+    $script:NextPublic = (Get-Date).AddSeconds(60)
+    $script:PublicJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Extras2.psm1')) -Command 'Get-NtPublicNetInfo'
+}
+function Switch-PublicModeHere {
+    $lbl = ''
+    try { $lbl = [string](Get-NtDataNetworkLabel -State $State) } catch { }
+    $list = @((([string]$State.Settings['PublicModeIgnore']) -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+    if ($script:PublicMode) {
+        # off for this network from now on
+        $script:PublicForce = $false
+        if ($lbl -ne '' -and $list -notcontains $lbl) { $list += $lbl }
+        $State.Settings['PublicModeIgnore'] = ($list -join ', ')
+        try { Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { }
+        Set-PublicMode -On $false
+    } else {
+        $State.Settings['PublicModeIgnore'] = ((@($list | Where-Object { $_ -ne $lbl })) -join ', ')
+        try { Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { }
+        $script:PublicForce = $true
+        Set-PublicMode -On $true -Why 'switched on by you'
+    }
+}
+
+# ---- VPN watch: VPN adapters (local, every 10 s); on a change, and every 15 minutes, the public
+# IP and its country are looked up in the background
+$script:VpnNames = $null
+$script:VpnTag = ''
+$script:VpnJob = $null
+$script:NextVpn = [DateTime]::MinValue
+$script:NextVpnGeo = [DateTime]::MinValue
+$script:VpnGeoWanted = $true
+function Update-VpnWatch {
+    if (-not [bool]$State.Settings['VpnWatch']) { $script:VpnTag = ''; return }
+    if ($null -ne $script:VpnJob) {
+        if (-not (Test-NtWorkerDone $script:VpnJob)) { return }
+        $w = $script:VpnJob; $script:VpnJob = $null
+        $g = $null
+        try { $g = Complete-NtWorker $w } catch { }
+        $on = (@($script:VpnNames).Count -gt 0)
+        $where = ''
+        if ($null -ne $g -and [bool]$g.Ok) {
+            $where = [string]$g.Country
+            if ([string]$g.City -ne '') { $where += ', ' + [string]$g.City }
+            if ([string]$g.Org -ne '') { $where += ' - ' + [string]$g.Org }
+        }
+        $script:VpnTag = $(if ($on) { 'VPN on' } else { 'no VPN' }) + $(if ($where -ne '') { ': internet sees you in ' + $where } else { '' })
+        return
+    }
+    if ((Get-Date) -lt $script:NextVpn) { return }
+    $script:NextVpn = (Get-Date).AddSeconds(10)
+    $now = @()
+    Enter-NtLocalIo
+    try { $now = @(Get-NtVpnAdapters) } finally { Exit-NtLocalIo }
+    $sig = ($now -join ', ')
+    if ($null -ne $script:VpnNames) {
+        $old = ((@($script:VpnNames)) -join ', ')
+        if ($sig -ne $old) {
+            if ($now.Count -gt 0 -and $old -eq '') { Add-NtAlert -State $State -Level 'info' -Text ('VPN connected ({0})' -f $sig) }
+            elseif ($now.Count -eq 0) { Add-NtAlert -State $State -Level 'warn' -Text ('VPN disconnected ({0}) - traffic goes through your own internet connection again' -f $old) }
+            else { Add-NtAlert -State $State -Level 'info' -Text ('VPN changed: {0}' -f $sig) }
+            $script:VpnGeoWanted = $true
+            $script:VpnTag = $(if ($now.Count -gt 0) { 'VPN on' } else { 'no VPN' })
+        }
+    }
+    $script:VpnNames = $now
+    if (-not $script:VpnGeoWanted -and (Get-Date) -lt $script:NextVpnGeo) { return }
+    if ($script:UserPaused) { return }
+    $script:VpnGeoWanted = $false
+    $script:NextVpnGeo = (Get-Date).AddMinutes(15)
+    $script:VpnJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Extras2.psm1')) -Command 'Get-NtPublicGeo'
+}
+
+# ---- rebuild reminder: the code next to NetworkTool.exe is newer than the exe
+$script:NextRebuildCheck = (Get-Date).AddSeconds(45)
+$script:RebuildTold = $false
+function Test-RebuildNeeded {
+    if ($script:RebuildTold -or -not [bool]$State.Settings['RebuildReminder'] -or (Get-Date) -lt $script:NextRebuildCheck) { return }
+    $script:NextRebuildCheck = (Get-Date).AddMinutes(30)
+    $exe = $script:ExePath
+    if ($exe -eq '') { $exe = Join-Path $root 'NetworkTool.exe' }
+    if (-not (Test-Path -LiteralPath $exe)) { return }
+    $codeDir = Split-Path -Parent $exe
+    if (-not (Test-Path -LiteralPath (Join-Path $codeDir 'Network_tool.ps1'))) { return }
+    $files = @(Get-Item -LiteralPath (Join-Path $codeDir 'Network_tool.ps1')) + @(Get-ChildItem -LiteralPath (Join-Path $codeDir 'Modules') -File -ErrorAction SilentlyContinue)
+    foreach ($x in 'speed-servers.json', 'Launcher\NetworkTool.cs') { $f = Join-Path $codeDir $x; if (Test-Path -LiteralPath $f) { $files += @(Get-Item -LiteralPath $f) } }
+    $newest = @($files | Sort-Object LastWriteTime -Descending)[0]
+    $built = (Get-Item -LiteralPath $exe).LastWriteTime
+    if ($null -eq $newest -or $newest.LastWriteTime -le $built.AddMinutes(1)) { return }
+    $script:RebuildTold = $true
+    $msg = ('The code has changed since NetworkTool.exe was built ({0} is from {1}, the exe from {2}). Run Build-Exe.ps1 to update the exe.' -f $newest.Name, $newest.LastWriteTime.ToString('yyyy-MM-dd HH:mm'), $built.ToString('yyyy-MM-dd HH:mm'))
+    Add-NtAlert -State $State -Level 'info' -Text $msg
+    try { Set-NtAssistantSay -State $State -Text ('Psst! My code is newer than NetworkTool.exe. Run Build-Exe.ps1 so the exe gets the new stuff{0}' -f $(if ($script:ExePath -ne '') { ', then restart me.' } else { '.' })) -Mood 'happy' } catch { }
+}
+
 
 # Stop / resume all monitoring (button in the APP USAGE box): no pings, scans, name lookups, port
 # probes, health / Wi-Fi checks, watches, scheduled tests or tasks while paused. Tools you start
@@ -1050,6 +1195,8 @@ function Get-NetShortText {
 
 function Invoke-NetworkChanged {
     param([string]$Old, [string]$New, [bool]$Full)
+    $script:NextPublic = (Get-Date).AddSeconds(5)      # public Wi-Fi / VPN: look again on the new network
+    $script:VpnGeoWanted = $true
     $txt = ('Network changed: {0}  ->  {1}' -f (Get-NetShortText $Old), (Get-NetShortText $New))
     if (-not $Full) { $txt = $New }
     try { Add-NtAlert -State $State -Level 'info' -Text $txt } catch { Write-NtLog -Level Info -Message $txt }
@@ -2043,7 +2190,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2092,6 +2239,7 @@ function Invoke-PaletteEntry {
                 'admin'  { & $State.Tools.OnRestartAdmin }
                 'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } }
                 'pausemon' { Set-MonitoringPaused (-not $script:UserPaused) }
+                'public' { Switch-PublicModeHere }
             }
         }
     }
@@ -2643,6 +2791,8 @@ $timer.Add_Tick({
 
         if (-not $State.HasData -and $tabs.SelectedTab -eq $pageTopo) { $canvas.Invalidate() }
 
+        if ($script:PublicMode) { $status.Text = ([string]$status.Text) + ('   |   PUBLIC WI-FI MODE ({0}) - no device scans' -f $script:PublicWhy) }
+        if ($script:VpnTag -ne '') { $status.Text = ([string]$status.Text) + '   |   ' + $script:VpnTag }
         # blinking terminal cursor on the status line
         if ((([Environment]::TickCount -shr 9) -band 1) -eq 1) { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') + ' _' }
         else { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') }
@@ -2669,6 +2819,7 @@ $timer.Add_Tick({
                 $w = $script:IntelJob
                 $script:IntelJob = $null
                 Merge-NtIntelResult -State $State -Result (Complete-NtWorker $w)
+                try { Update-NtPortWatch -State $State } catch { Write-GuiError 'Port watch' $_ }
                 if ($State.HasData) { Update-Canvas }
             }
         } elseif ($State.HasData -and -not $State.Paused -and $null -eq $script:ScanJob) {
@@ -2762,6 +2913,10 @@ $timer.Add_Tick({
         try { Update-NavBar } catch { }
         try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
+        try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
+        try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
+        try { Test-RebuildNeeded } catch { }
+        if (-not $script:UserPaused -and $State.HasData -and ((Get-Date) - $script:LastArpGuard).TotalSeconds -ge 15) { $script:LastArpGuard = Get-Date; try { Update-NtArpGuard -State $State } catch { Write-GuiError 'IP conflict watch' $_ } }
         if (-not $script:UserPaused) {
             try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
             try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }

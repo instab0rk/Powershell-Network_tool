@@ -74,6 +74,13 @@ function Get-NtDefaultSettings {
         PoeMinutes       = 5
         DhcpPoolStart    = 0
         DhcpPoolEnd      = 0
+        PortWatchAlerts  = $true
+        VpnWatch         = $true
+        PublicModeAuto   = $true
+        PublicModeWinPublic = $false
+        PublicModeIgnore = ''
+        ServiceBoardExtra = ''
+        RebuildReminder  = $true
         DashboardEnabled = $false
         DashboardPort    = 8787
         DashboardKey     = ''
@@ -187,6 +194,15 @@ $script:Spec = @(
     @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
     @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
     @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
+    @{ Section = 'SECURITY WATCH' },
+    @{ Key = 'PortWatchAlerts'; Label = 'Alert when a known device opens a new port (e.g. a camera suddenly offers Telnet)'; Type = 'bool' },
+    @{ Key = 'VpnWatch'; Label = 'Show VPN status and country in the status bar, alert when the VPN connects / drops'; Type = 'bool' },
+    @{ Section = 'NETWORKTOOL.EXE' },
+    @{ Key = 'RebuildReminder'; Label = 'Remind me to run Build-Exe.ps1 when the code is newer than NetworkTool.exe'; Type = 'bool' },
+    @{ Section = 'PUBLIC WI-FI MODE (hotel, cafe, airport: no scanning of other people''s devices)' },
+    @{ Key = 'PublicModeAuto'; Label = 'Switch on automatically on open Wi-Fi (no password) or behind a login page (captive portal)'; Type = 'bool' },
+    @{ Key = 'PublicModeWinPublic'; Label = 'Also when Windows calls the network "Public" (many home networks are set to Public too)'; Type = 'bool' },
+    @{ Key = 'PublicModeIgnore'; Label = 'Never on these networks (comma separated network names)'; Type = 'text'; Width = 320 },
     @{ Section = 'POE WATCH (managed PoE switch with SNMP, read-only)' },
     @{ Key = 'PoeWatch'; Label = 'Alert when a PoE port stops delivering power (camera / access point lost power) or reports a fault'; Type = 'bool' },
     @{ Key = 'PoeHost'; Label = 'Switch IP address'; Type = 'text'; Width = 160 },

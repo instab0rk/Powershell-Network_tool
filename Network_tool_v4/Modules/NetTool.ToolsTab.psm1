@@ -83,7 +83,9 @@ $script:ToolList = @(
     @('roam', 'Wi-Fi roaming test'),
     @('segment', 'VLAN / segmentation check'),
     @('swports', 'Switch port map (SNMP)'),
-    @('poe', 'PoE power (SNMP)')
+    @('poe', 'PoE power (SNMP)'),
+    @('dnsbench', 'DNS benchmark'),
+    @('svcboard', 'Service board (is it me or them?)')
 )
 
 # the list on the left is alphabetical
@@ -97,7 +99,8 @@ $script:SchedTools = @(
     @('cmds', 'Quick command', 'command name start, then | and target, e.g. ping - 4 pings|192.168.1.1'),
     @('wake', 'Wake device (Wake-on-LAN + check it came up)', 'MAC address or device name'),
     @('segment', 'VLAN / segmentation check', 'saved network name (as in Data\Networks)'),
-    @('poe', 'PoE power (SNMP)', 'switch IP')
+    @('poe', 'PoE power (SNMP)', 'switch IP'),
+    @('svcboard', 'Service board (is it me or them?)', '')
 )
 $script:SchedRunning = @{}
 $script:SchedTick = [DateTime]::MinValue
@@ -647,6 +650,11 @@ function Complete-NtScheduled {
         Add-NtAlert -State $script:TS -Level 'info' -Text ('Scheduled: {0} - {1}' -f $name, $(if ($res -eq 'already') { 'it was already awake' } elseif ($res -eq 'up') { 'it woke up' } else { 'magic packet sent' }))
         return
     }
+    if ($JobKey -eq 'svcboard') {
+        $tbl = ''
+        try { $tbl = [string]$Job.Sync.Table } catch { }
+        if ($tbl -match 'VERDICT: it is (YOU|THEM)[^\r\n]*') { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled service board: ' + ($Matches[0] -replace '^VERDICT: ', '')); return }
+    }
     if ($JobKey -eq 'segment' -and $txt -match 'NOT isolated') { Add-NtAlert -State $script:TS -Level 'warn' -Text ('Scheduled: {0} - networks are NOT isolated (see Tools -> VLAN / segmentation check)' -f $name); return }
     Add-NtAlert -State $script:TS -Level 'info' -Text ('Scheduled: {0} finished (Tools -> Scheduled tasks -> Open results log)' -f $name)
 }
@@ -840,6 +848,18 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'dnsbench' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'dnsbench'; return }
+            $ui.Out.Clear()
+            Start-NtToolJob 'dnsbench' $Key 'Invoke-NtToolDnsBench' @{ OwnDns = [string[]]@($st.DnsServers) }
+        }
+        'svcboard' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'svcboard'; return }
+            $extra = ([string]$ui.Extra.Text).Trim()
+            if ([string]$st.Settings['ServiceBoardExtra'] -ne $extra) { $st.Settings['ServiceBoardExtra'] = $extra; try { Save-NtAppSettings -State $st } catch { } }
+            $ui.Out.Clear()
+            Start-NtToolJob 'svcboard' $Key 'Invoke-NtToolServiceBoard' @{ Extra = [string[]]@(($extra -split '[,;]') | Where-Object { $_.Trim() -ne '' }) }
         }
         'roam' {
             if ($Action -eq 'stop') { Stop-NtToolJob 'roam'; return }
@@ -1877,6 +1897,17 @@ function New-NtToolsTab {
     $u.Out.BringToFront()
     $script:UI['wifiqr'] = $u
 
+    # ---- DNS benchmark
+    $u = New-NtToolPanel 'dnsbench' 'DNS benchmark' 'Which DNS service answers fastest from your connection? Your own DNS (router / ISP) against Cloudflare, Google, Quad9, OpenDNS and AdGuard: cached answers for popular names and uncached lookups. Takes about half a minute.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Run benchmark' 'dnsbench' 'run'), (New-NtTButton 'Stop' 'dnsbench' 'stop')))
+    $script:UI['dnsbench'] = $u
+
+    # ---- service board
+    $u = New-NtToolPanel 'svcboard' 'Service board (is it me or them?)' 'Checks popular services (Google, Microsoft 365, Teams, Netflix, Steam, PlayStation, Xbox, Discord, BankID, Vipps, NRK, Altinn ...): name lookup, connection and an HTTPS answer. If only one service fails it is them; if everything fails it is your connection. Add your own as name=host.'
+    $u.Extra = New-NtTBox '' 380
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check now' 'svcboard' 'run'), (New-NtTButton 'Stop' 'svcboard' 'stop'), (New-NtTLabel 'Also check'), $u.Extra))
+    $script:UI['svcboard'] = $u
+
     # ---- Wi-Fi roaming test
     $u = New-NtToolPanel 'roam' 'Wi-Fi roaming test' 'Walk through the house with the laptop while this runs: it shows which access point / band / channel you are on, the signal, and for every switch of access point (handover) how long the connection stalled. Type where you are and press "Mark spot" as you go. Saved as roaming-*.csv.'
     $u.Spot = New-NtTBox '' 180
@@ -2062,6 +2093,7 @@ function Show-NtToolPanel {
         'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
         'spikes' { try { Invoke-NtToolAction -Key 'spikes' -Action 'run' } catch { } }
         'uptime' { try { Invoke-NtToolAction -Key 'uptime' -Action 'run' } catch { } }
+        'svcboard' { if ([string]$ui.Extra.Text -eq '' -and [string]$script:TS.Settings['ServiceBoardExtra'] -ne '') { $ui.Extra.Text = [string]$script:TS.Settings['ServiceBoardExtra'] } }
         'segment' { if ($ui.Net.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'segment' -Action 'refresh' } catch { } } }
         'swports' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
         'poe' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices); if ([string]$script:TS.Settings['PoeHost'] -ne '') { $ui.Target.Text = [string]$script:TS.Settings['PoeHost'] } } }

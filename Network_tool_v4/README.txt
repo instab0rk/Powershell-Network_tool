@@ -842,3 +842,43 @@ NETWORKTOOL.EXE (build it yourself) AND PINNING
   Only one copy runs at a time: starting it again (pin, exe, script) brings the running window to
   the front, also out of the tray. "Start with Windows", "Restart as administrator" and theme
   restarts use the exe when the tool runs as the exe (or when the exe is next to the script).
+
+DNS BENCHMARK (Tools -> DNS benchmark)
+  Compares your own DNS (router / ISP) with Cloudflare, Google, Quad9, OpenDNS and AdGuard from
+  your connection: median time for popular names (cached) and for random names the resolver has
+  to look up from scratch (uncached), plus failures. Tells you the fastest and how much you would
+  save by switching. Plain DNS queries only; takes about half a minute.
+
+SERVICE BOARD (Tools -> Service board)
+  "Is it me or them?" Checks name lookup, connection and an HTTPS answer for popular services
+  (Google, YouTube, Microsoft 365, Teams, Netflix, Spotify, Steam, PlayStation, Xbox, Discord,
+  iCloud, WhatsApp, BankID, Vipps, NRK, Altinn, Finn ...). Add your own as name=host, comma
+  separated. Verdict: everything fine / it is you (DNS or internet down) / it is them. Can be
+  scheduled (Scheduled tasks): you get an alert when something does not answer.
+
+SECURITY WATCH (Settings -> SECURITY WATCH)
+  New open ports: the tool learns which ports each known device offers; when a device later opens
+  a new one (e.g. a camera suddenly offers Telnet) you get an alert (risky ones as "bad").
+  Kept per network in ports-known.json.
+  Rogue DHCP / IP conflicts: the network checks' DHCP probe and Windows' duplicate-IP events now
+  raise alerts. The tool also watches which MAC answers for each address: an IP that flips
+  between two devices is an IP conflict, and the router's address answered by another LAN
+  device's MAC is flagged as possible ARP spoofing. Listening only.
+
+VPN STATUS
+  With a VPN up, the status bar shows "VPN on" and where the internet sees you (country, city,
+  provider; looked up every 15 minutes and on changes). You get an alert when the VPN connects
+  and a warning when it drops. Switch off in Settings -> SECURITY WATCH. The full check is still
+  Tools -> VPN leak test.
+
+PUBLIC WI-FI MODE
+  On open Wi-Fi (no password) or behind a login page (captive portal) - hotel, cafe, airport -
+  the tool switches to public Wi-Fi mode: it keeps watching its own connection (pings, graphs,
+  speed tests on request) but stops scanning, port probing and name lookups of other people's
+  devices. Shown in the status bar. Ctrl+L -> "public" switches it off for the current network
+  (remembered) or on by hand. Optionally also when Windows calls the network "Public"
+  (Settings -> PUBLIC WI-FI MODE).
+
+REBUILD REMINDER
+  When Network_tool.ps1 or the modules next to NetworkTool.exe are newer than the exe, AIKO and
+  an alert remind you to run Build-Exe.ps1 (once per session; Settings -> NETWORKTOOL.EXE).

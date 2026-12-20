@@ -38,17 +38,16 @@ function ConvertTo-NtVersion {
 }
 
 function Get-NtGitHubJson {
-    param([string]$Url, [string]$Token = '')
+    param([string]$Url)
     try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
     $h = @{ 'User-Agent' = 'NetworkTool-update'; 'Accept' = 'application/vnd.github+json' }
-    if ($Token -ne '') { $h['Authorization'] = 'Bearer ' + $Token }
     Invoke-RestMethod -Uri $Url -Headers $h -TimeoutSec 20 -ErrorAction Stop
 }
 
 # Worker: is there an update? Returns @{ Mode; Available; Current; Latest; Behind; Log; Notes; ZipUrl; Dirty; Error }
 function Get-NtUpdateInfo {
     [CmdletBinding()]
-    param([string]$Root, [string]$Repo = '', [string]$Token = '', [string]$Current = '0.0.0')
+    param([string]$Root, [string]$Repo = '', [string]$Current = '0.0.0')
     $r = @{ Mode = 'none'; Available = $false; Current = $Current; Latest = ''; Behind = 0; Log = @(); Notes = ''; ZipUrl = ''; Dirty = $false; Error = '' }
     $git = Get-NtGitExe
     if ((Test-Path -LiteralPath (Join-Path $Root '.git')) -and $git -ne '') {
@@ -69,13 +68,12 @@ function Get-NtUpdateInfo {
     if ($Repo -notmatch '^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$') { $r.Error = 'no repository set (Settings -> UPDATES)'; return $r }
     $r.Mode = 'release'
     try {
-        $rel = Get-NtGitHubJson ('https://api.github.com/repos/{0}/releases/latest' -f $Repo) $Token
+        $rel = Get-NtGitHubJson ('https://api.github.com/repos/{0}/releases/latest' -f $Repo)
         $r.Latest = [string]$rel.tag_name
         $r.Notes = [string]$rel.body
         $asset = @($rel.assets | Where-Object { [string]$_.name -like '*.zip' })[0]
-        # a .zip attached to the release (via the API address, which also works for private
-        # repositories), else GitHub's source zip of the tag
-        $r.ZipUrl = $(if ($null -ne $asset) { [string]$asset.url } else { [string]$rel.zipball_url })
+        # a .zip attached to the release, else GitHub's source zip of the tag (public repository)
+        $r.ZipUrl = $(if ($null -ne $asset) { [string]$asset.browser_download_url } else { [string]$rel.zipball_url })
         $lv = ConvertTo-NtVersion $r.Latest
         $cv = ConvertTo-NtVersion $Current
         $r.Available = ($null -ne $lv -and $null -ne $cv -and $lv -gt $cv)
@@ -86,7 +84,7 @@ function Get-NtUpdateInfo {
 # Worker: apply. Returns @{ Ok; Message }.
 function Invoke-NtUpdateApply {
     [CmdletBinding()]
-    param([string]$Root, [string]$Mode, [string]$ZipUrl = '', [string]$Token = '', [string]$BackupDir = '', [string]$Current = '')
+    param([string]$Root, [string]$Mode, [string]$ZipUrl = '', [string]$BackupDir = '', [string]$Current = '')
     $res = @{ Ok = $false; Message = '' }
     if ($Mode -eq 'git') {
         $git = Get-NtGitExe
@@ -102,8 +100,6 @@ function Invoke-NtUpdateApply {
         [void](New-Item -ItemType Directory -Path $tmp -Force)
         $zip = Join-Path $tmp 'update.zip'
         $h = @{ 'User-Agent' = 'NetworkTool-update' }
-        if ($Token -ne '') { $h['Authorization'] = 'Bearer ' + $Token }
-        if ($ZipUrl -match '/releases/assets/\d+$') { $h['Accept'] = 'application/octet-stream' }
         Invoke-WebRequest -Uri $ZipUrl -Headers $h -OutFile $zip -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $ex = Join-Path $tmp 'x'

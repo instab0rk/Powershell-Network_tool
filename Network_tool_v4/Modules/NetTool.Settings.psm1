@@ -84,7 +84,6 @@ function Get-NtDefaultSettings {
         AskOnNewNetwork  = $true
         UpdateCheck      = $true
         UpdateRepo       = ''
-        UpdateToken      = ''
         UpdateSkip       = ''
         LastUpdateCheck  = ''
         MonitoredNetworks = ''
@@ -105,7 +104,7 @@ function Get-NtSettingsPath {
 }
 
 # Settings that are secrets: stored encrypted for this Windows user (DPAPI) in settings.json.
-$script:SecretKeys = @('DiscordWebhook', 'NtfyUrl', 'NtfyToken', 'MqttPassword', 'DashboardKey', 'PoeCommunity', 'UpdateToken')
+$script:SecretKeys = @('DiscordWebhook', 'NtfyUrl', 'NtfyToken', 'MqttPassword', 'DashboardKey', 'PoeCommunity')
 
 # Loads settings.json over the defaults into $State.Settings. $Overrides: launch parameters.
 function Initialize-NtAppSettings {
@@ -220,7 +219,6 @@ $script:Spec = @(
     @{ Section = 'UPDATES (GitHub)' },
     @{ Key = 'UpdateCheck'; Label = 'Check for updates after start (once a day): git pull if this folder is a git copy, else the latest release'; Type = 'bool' },
     @{ Key = 'UpdateRepo'; Label = 'GitHub repository for releases (owner/name; not needed for a git copy)'; Type = 'text'; Width = 260 },
-    @{ Key = 'UpdateToken'; Label = 'GitHub token (only for a private repository; stored encrypted)'; Type = 'secret'; Width = 300 },
     @{ Section = 'NETWORKTOOL.EXE' },
     @{ Key = 'RebuildReminder'; Label = 'Remind me to run Build-Exe.ps1 when the code is newer than NetworkTool.exe'; Type = 'bool' },
     @{ Section = 'PUBLIC WI-FI MODE (hotel, cafe, airport: no scanning of other people''s devices)' },

@@ -1034,8 +1034,8 @@ UPDATES FROM GITHUB
                v1.0.1). Yes downloads it (the release's .zip, or GitHub's source zip) and
                replaces the program files only - Network_tool.ps1, Modules, Launcher,
                Build-Exe.ps1, README, speed-servers.json. Data and Libs are never touched; the old
-               files are kept in Data\backups\code-<version>_<date>. For a private repository
-               set a GitHub token (stored encrypted).
+               files are kept in Data\backups\code-<version>_<date>.
+               The repository must be public (no login or token is used).
   After the update the tool restarts on the new code. Run as NetworkTool.exe, it first rebuilds
   the exe with Build-Exe.ps1 (in the background, log in %TEMP%\nettool-update-build.log) and
   then starts it.

@@ -1187,7 +1187,7 @@ function Start-UpdateCheck {
     param([bool]$Manual = $false)
     if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
     $script:UpdManual = $Manual
-    $script:UpdJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Get-NtUpdateInfo' -Arguments @{ Root = [string]$root; Repo = [string]$State.Settings['UpdateRepo']; Token = [string]$State.Settings['UpdateToken']; Current = [string]$script:AppVersion }
+    $script:UpdJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Get-NtUpdateInfo' -Arguments @{ Root = [string]$root; Repo = [string]$State.Settings['UpdateRepo']; Current = [string]$script:AppVersion }
 }
 function Update-UpdateCheck {
     if ($null -ne $script:UpdApplyJob) {
@@ -1242,7 +1242,7 @@ function Show-UpdatePrompt {
     Add-NtAlert -State $State -Level 'info' -Text ('Updating to {0}...' -f $I.Latest)
     $bk = ''; try { $bk = Get-NtDataFile -State $State -Name 'backups' } catch { }
     if ([string]$bk -eq '') { $bk = Join-Path $root 'Data\backups' }
-    $script:UpdApplyJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Invoke-NtUpdateApply' -Arguments @{ Root = [string]$root; Mode = [string]$I.Mode; ZipUrl = [string]$I.ZipUrl; Token = [string]$State.Settings['UpdateToken']; BackupDir = [string]$bk; Current = [string]$I.Current }
+    $script:UpdApplyJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Invoke-NtUpdateApply' -Arguments @{ Root = [string]$root; Mode = [string]$I.Mode; ZipUrl = [string]$I.ZipUrl; BackupDir = [string]$bk; Current = [string]$I.Current }
 }
 # Restart on the new code. As the exe: a small helper waits for this copy to close, rebuilds
 # NetworkTool.exe from the updated files (Build-Exe.ps1) and starts it again.

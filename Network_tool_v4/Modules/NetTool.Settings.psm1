@@ -374,7 +374,18 @@ function Get-NtSettingsCatalog {
 function Get-NtSettingsActions {
     [CmdletBinding()]
     param()
-    foreach ($a in @($script:SetActions)) { [pscustomobject]@{ Text = [string]$a[0]; Action = [string]$a[1] } }
+    # full sentences for the search list (the buttons themselves are short, "Back up..." etc.)
+    $long = @{
+        save = 'Save and apply the settings'; reload = 'Undo unsaved changes'
+        discord = 'Send a test message to Discord'; ntfy = 'Send a test message to ntfy'; mqtt = 'Test the connection to the MQTT broker'
+        summary = 'Send the daily summary now'; weekly = 'Send the weekly report now'; file = 'Open settings.json in Notepad'
+        backup = 'Back up all data and settings to a zip file (you pick where)'; restore = 'Restore data and settings from a backup zip (you pick the file)'
+    }
+    foreach ($a in @($script:SetActions)) {
+        $t = [string]$a[0]
+        if ($long.ContainsKey([string]$a[1])) { $t = [string]$long[[string]$a[1]] }
+        [pscustomobject]@{ Text = $t; Action = [string]$a[1] }
+    }
 }
 
 function Invoke-NtSettingsButton {

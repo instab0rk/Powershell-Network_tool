@@ -471,7 +471,29 @@ $omniList.TabStop = $false
 $omniList.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $omniList.BackColor = $cNode
 $omniList.ForeColor = $cText
-$omniList.Font = New-NtThemeFont 10
+$omniList.Font = New-NtThemeFont 10.5
+$omniList.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+# drawn like the rest: kind in the dim colour, name in the text colour, selection in inverse video
+$omniList.Add_DrawItem({
+    param($sender, $e)
+    try {
+        if ($e.Index -lt 0) { return }
+        $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+        $bg = Get-NtColor 'Node'; $fg = Get-NtColor 'Text'; $fk = Get-NtColor 'Sub'
+        if ($sel) { $bg = Get-NtColor 'Text'; $fg = Get-NtColor 'Back'; $fk = Get-NtColor 'Back' }
+        $b = New-Object System.Drawing.SolidBrush($bg)
+        try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
+        $txt = [string]$sender.Items[$e.Index]
+        $kind = $txt.Substring(0, [Math]::Min(8, $txt.Length)).Trim()
+        $rest = $txt.Substring([Math]::Min(9, $txt.Length))
+        $flags = [System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis
+        $kw = [int]([System.Windows.Forms.TextRenderer]::MeasureText('Command  ', $sender.Font).Width)
+        $r1 = [System.Drawing.Rectangle]::new(($e.Bounds.X + 8), $e.Bounds.Y, $kw, $e.Bounds.Height)
+        $r2 = [System.Drawing.Rectangle]::new(($e.Bounds.X + 8 + $kw), $e.Bounds.Y, [Math]::Max(1, $e.Bounds.Width - $kw - 12), $e.Bounds.Height)
+        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $kind, $sender.Font, $r1, $fk, $flags)
+        [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $rest, $sender.Font, $r2, $fg, $flags)
+    } catch { }
+})
 $form.Controls.Add($omniList)
 $omniList.BringToFront()
 $script:OmniEditing = $false
@@ -1605,7 +1627,7 @@ function Edit-DeviceDetails {
 $script:HotkeyHelp = @(
     'F1            this list',
     'F5            scan now',
-    'Ctrl+E        export the current tab (PNG / TXT)',
+    'Ctrl+E        export the current tab (PNG / TXT) - works anywhere, also in text boxes',
     'Ctrl+T        run the speed + loss test',
     'Ctrl+Left / Right  previous / next tab (wraps around)',
     'Ctrl+1 .. 9   switch to tab 1-9 (Ctrl+0 = tab 10)',
@@ -1742,6 +1764,10 @@ function Show-Palette {
     $omni.ForeColor = Get-NtColor 'Hi'
     $omniHost.BackColor = Get-NtColor 'Line'
     $omni.BackColor = Get-NtColor 'Line'
+    # same text size as the address bar (it follows the UI scale)
+    if ($omniList.Font -ne $omni.Font) { $omniList.Font = $omni.Font }
+    $ih = [Math]::Min(255, [int]([Math]::Ceiling($omni.Font.GetHeight()) + [Math]::Max(6, $omni.Font.GetHeight() * 0.45)))
+    if ($omniList.ItemHeight -ne $ih) { $omniList.ItemHeight = $ih }
     Update-PaletteList
     Set-OmniListBounds
     $omniList.Visible = $true
@@ -1751,7 +1777,8 @@ function Show-Palette {
 
 function Set-OmniListBounds {
     $pt = $form.PointToClient($omniHost.PointToScreen((New-Object System.Drawing.Point(0, $omniHost.Height))))
-    $rows = [Math]::Min(16, [Math]::Max(1, $omniList.Items.Count))
+    # as many rows as there are results, down to the bottom of the window (then it scrolls)
+    $rows = [Math]::Max(1, $omniList.Items.Count)
     $h = [int]($omniList.ItemHeight * $rows + 4)
     $maxH = [int]($form.ClientSize.Height - $pt.Y - 10)
     $omniList.SetBounds($pt.X, $pt.Y, [int]$omniHost.Width, [Math]::Max([int]$omniList.ItemHeight + 4, [Math]::Min($h, $maxH)))
@@ -1864,15 +1891,16 @@ $form.Add_Resize({ try { if ($script:OmniEditing) { Set-OmniListBounds } } catch
 
 # Ctrl+L works from anywhere in the window, also inside text boxes that would otherwise take the
 # key for themselves: an application-wide message filter catches it before any control does.
-if (-not ('NtKeyFilterV2' -as [type])) {
+if (-not ('NtKeyFilterV3' -as [type])) {
     Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-public class NtKeyFilterV2 : IMessageFilter {
+public class NtKeyFilterV3 : IMessageFilter {
     [DllImport("user32.dll")] static extern short GetKeyState(int key);
     public Form Target;
     public event EventHandler Palette;
+    public event EventHandler Export;
     public event EventHandler Back;
     public event EventHandler Forward;
     public bool PreFilterMessage(ref Message m) {
@@ -1883,23 +1911,27 @@ public class NtKeyFilterV2 : IMessageFilter {
             if (x != null) { Target.BeginInvoke(x, new object[] { this, EventArgs.Empty }); return true; }
             return false;
         }
-        // WM_KEYDOWN, L, Ctrl down, Alt and Shift up, in our main window
-        if (m.Msg != 0x100 || (int)m.WParam != 0x4C) return false;
+        // WM_KEYDOWN, Ctrl+L (address bar) or Ctrl+E (export), Alt and Shift up, in our main window
+        if (m.Msg != 0x100) return false;
+        int key = (int)m.WParam;
+        if (key != 0x4C && key != 0x45) return false;
         if (GetKeyState(0x11) >= 0 || GetKeyState(0x12) < 0 || GetKeyState(0x10) < 0) return false;
         if (Target == null || Form.ActiveForm != Target) return false;
-        EventHandler h = Palette;
+        EventHandler h = key == 0x4C ? Palette : Export;
         if (h != null) Target.BeginInvoke(h, new object[] { this, EventArgs.Empty });
         return true;
     }
 }
 '@
 }
-$script:KeyFilter = New-Object NtKeyFilterV2
+$script:KeyFilter = New-Object NtKeyFilterV3
 $script:KeyFilter.Target = $form
 $script:KeyFilter.add_Palette({ try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } })
+$script:KeyFilter.add_Export({ try { if ($btnExport.Enabled) { $btnExport.PerformClick() } } catch { Write-GuiError 'Export (Ctrl+E)' $_ } })
 $script:KeyFilter.add_Back({ try { Invoke-NavStep -1 } catch { } })
 $script:KeyFilter.add_Forward({ try { Invoke-NavStep 1 } catch { } })
 [System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
+$State.Hooks.Export = { try { if ($btnExport.Enabled) { $btnExport.PerformClick() } } catch { } }
 $State.Hooks.ShowCmdsTab = { $tabs.SelectedTab = $pageCmds }
 $State.Hooks.Palette = { try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } }
 
@@ -1941,7 +1973,7 @@ $form.Add_KeyDown({
                 if ($idx -lt $tabs.TabPages.Count) { $tabs.SelectedIndex = $idx }
             } else {
                 switch ($e.KeyCode) {
-                    ([System.Windows.Forms.Keys]::E) { if ($btnExport.Enabled) { $btnExport.PerformClick() } }
+                    ([System.Windows.Forms.Keys]::E) { }      # handled by the message filter (works in text boxes too)
                     ([System.Windows.Forms.Keys]::T) { $script:SpeedTrigger = 'Manual'; $tabs.SelectedTab = $pageSuite; Start-NtSpeedRun -State $State }
                     ([System.Windows.Forms.Keys]::L) { }      # handled by the message filter (works in text boxes too)
                     ([System.Windows.Forms.Keys]::G) { $tabs.SelectedTab = $pageLog }

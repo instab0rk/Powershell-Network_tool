@@ -347,6 +347,10 @@ function New-NtWebView {
                 $e.Handled = $true
                 $null = $sender.BeginInvoke([Action]{ & $State.Hooks.Palette }.GetNewClosure())
             }
+            if ($e.Control -and -not $e.Alt -and -not $e.Shift -and $e.KeyCode -eq [System.Windows.Forms.Keys]::E -and $null -ne $State.Hooks -and $null -ne $State.Hooks.Export) {
+                $e.Handled = $true
+                $null = $sender.BeginInvoke([Action]{ & $State.Hooks.Export }.GetNewClosure())
+            }
         } catch { }
     }.GetNewClosure())
     $wv.add_SourceChanged({

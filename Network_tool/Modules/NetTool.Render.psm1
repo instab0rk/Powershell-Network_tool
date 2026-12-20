@@ -10,7 +10,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Live.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
 
 if (-not ('NtGlyphV1' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+    Add-NtType -References @('System.Drawing') -Source @'
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -110,6 +110,17 @@ $script:Font = @{
 
 $script:Brush = @{}
 foreach ($k in @($script:Col.Keys)) { $script:Brush[$k] = New-Object System.Drawing.SolidBrush($script:Col[$k]) }
+
+# after a live theme switch: the colour copy and the brushes follow the new palette
+function Update-NtRenderPalette {
+    [CmdletBinding()]
+    param()
+    $script:Col = Get-NtPalette
+    $old = $script:Brush
+    $script:Brush = @{}
+    foreach ($k in @($script:Col.Keys)) { $script:Brush[$k] = New-Object System.Drawing.SolidBrush($script:Col[$k]) }
+    foreach ($b in @($old.Values)) { try { $b.Dispose() } catch { } }
+}
 
 $script:SfLeft = New-Object System.Drawing.StringFormat
 $script:SfLeft.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
@@ -506,7 +517,7 @@ function Invoke-NtDrawStats {
 # of the process; the speed-test web views are child processes and counted separately), CPU, RAM
 # and open TCP connections. Sampled once a second from the GUI timer.
 if (-not ('NtSelfStatsV4' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -996,5 +1007,5 @@ function New-NtAppUsagePanel {
 function Get-NtAppUsageBtn { $script:AppUseBtn }
 function Invoke-NtAppUsageToggle { if ($null -ne $script:AppUseToggle) { & $script:AppUseToggle } }
 
-Export-ModuleMember -Function Get-NtAppSockets, Get-NtAppIsAdminStats, Enter-NtLocalIo, Exit-NtLocalIo, Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+Export-ModuleMember -Function Update-NtRenderPalette, Get-NtAppSockets, Get-NtAppIsAdminStats, Enter-NtLocalIo, Exit-NtLocalIo, Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

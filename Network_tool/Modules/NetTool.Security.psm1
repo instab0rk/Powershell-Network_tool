@@ -11,7 +11,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.SecIntel.psm1') -DisableNameChec
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Checks.psm1') -DisableNameChecking
 
 if (-not ('NtWlanSecV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;

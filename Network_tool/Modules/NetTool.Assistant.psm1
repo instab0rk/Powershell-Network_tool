@@ -106,7 +106,7 @@ function Initialize-NtCrt {
     param()
     if ('NtCrtV2' -as [type]) { return $true }
     try {
-        Add-Type -TypeDefinition $script:CrtSource -ReferencedAssemblies 'System.Drawing' -Language CSharp -ErrorAction Stop
+        Add-NtType -Source $script:CrtSource -References @('System.Drawing')
         return $true
     } catch {
         Write-NtLog -Level Error -Message ('Could not compile the CRT filter: {0}' -f $_.Exception.Message)

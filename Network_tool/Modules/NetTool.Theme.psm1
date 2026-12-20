@@ -11,8 +11,8 @@ function ConvertFrom-NtThemeHex {
     [System.Drawing.ColorTranslator]::FromHtml($Hex)
 }
 
-# CRT phosphor themes. Picked once at start-up from Data\settings.json ("Theme"), because every
-# module caches its brushes when it loads; changing it in Settings restarts the tool.
+# CRT phosphor themes. Read at start-up from Data\settings.json ("Theme"); Set-NtThemeLive switches
+# while the tool runs (the palette table is updated in place, controls are recoloured).
 # Scan = darkness of the CRT scanlines (0 = none, for the flat / light themes).
 $script:Themes = @{
     amber     = @{ Back = '#0c0700'; Node = '#1a1000'; Text = '#ffb000'; Sub = '#c27f00'; Line = '#7a4f00'; Inet = '#ffe2a6'
@@ -63,6 +63,133 @@ $script:ScanAlpha = [int]$script:Themes[$script:ThemeName].Scan
 foreach ($k in @($script:Themes[$script:ThemeName].Keys)) { if ($k -ne 'Scan') { $script:Palette[$k] = ConvertFrom-NtThemeHex ([string]$script:Themes[$script:ThemeName][$k]) } }
 
 function Get-NtThemeName { $script:ThemeName }
+
+# Switches the palette in place (closures that hold the table see the new colours at once).
+# Returns old colour (ARGB) -> new colour, for recolouring controls with Update-NtThemeColors.
+function Set-NtThemeLive {
+    [CmdletBinding()]
+    param([string]$Name)
+    $Name = $Name.ToLower()
+    if (-not $script:Themes.ContainsKey($Name)) { return $null }
+    $map = @{}
+    foreach ($k in @($script:Themes[$Name].Keys)) {
+        if ($k -eq 'Scan') { continue }
+        $new = ConvertFrom-NtThemeHex ([string]$script:Themes[$Name][$k])
+        if ($script:Palette.ContainsKey($k)) {
+            $old = [int]$script:Palette[$k].ToArgb()
+            if (-not $map.ContainsKey($old)) { $map[$old] = $new }
+        }
+        $script:Palette[$k] = $new
+    }
+    $script:ThemeName = $Name
+    $script:ScanAlpha = [int]$script:Themes[$Name].Scan
+    foreach ($c in @($script:ComboFrames)) { try { $c.Line = $script:Palette['Line']; $c.Arrow = $script:Palette['Text'] } catch { } }
+    $map
+}
+
+# Recolours a control tree: every colour that was a palette colour becomes the new one.
+function Update-NtThemeColors {
+    [CmdletBinding()]
+    param([System.Windows.Forms.Control]$Root, [hashtable]$Map)
+    $swap = {
+        param($c)
+        if ($null -eq $c) { return $c }
+        $k = [int]$c.ToArgb()
+        if ($Map.ContainsKey($k)) { return $Map[$k] }
+        $c
+    }
+    $walk = {
+        param($ctl)
+        try {
+            $ctl.BackColor = & $swap $ctl.BackColor
+            $ctl.ForeColor = & $swap $ctl.ForeColor
+            if ($ctl -is [System.Windows.Forms.ButtonBase]) {
+                $fa = $ctl.FlatAppearance
+                if (-not $fa.BorderColor.IsEmpty) { $fa.BorderColor = & $swap $fa.BorderColor }
+                if (-not $fa.MouseOverBackColor.IsEmpty) { $fa.MouseOverBackColor = & $swap $fa.MouseOverBackColor }
+                if (-not $fa.MouseDownBackColor.IsEmpty) { $fa.MouseDownBackColor = & $swap $fa.MouseDownBackColor }
+                if (-not $fa.CheckedBackColor.IsEmpty) { $fa.CheckedBackColor = & $swap $fa.CheckedBackColor }
+            }
+        } catch { }
+        foreach ($x in $ctl.Controls) { & $walk $x }
+        $ctl.Invalidate()
+    }
+    & $walk $Root
+}
+
+# ---- combo boxes in the theme: the closed box (text, arrow, border) is drawn by the tool, and
+# the list items too, instead of Windows' white box with a blue selection
+if (-not ('NtComboPaintV1' -as [type])) {
+    Add-NtType -References @('System.Windows.Forms', 'System.Drawing') -Source @'
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+public class NtComboPaintV1 : NativeWindow {
+    ComboBox cb;
+    public Color Line, Arrow;
+    public NtComboPaintV1(ComboBox c, Color line, Color arrow) { cb = c; Line = line; Arrow = arrow; AssignHandle(c.Handle); }
+    protected override void WndProc(ref Message m) {
+        base.WndProc(ref m);
+        if (m.Msg == 0x000F || m.Msg == 0x0085) {                   // WM_PAINT, WM_NCPAINT
+            try {
+                using (Graphics g = Graphics.FromHwnd(Handle)) {
+                    Rectangle rc = new Rectangle(0, 0, cb.Width, cb.Height);
+                    int bw = Math.Max(14, (int)(rc.Height * 0.8));
+                    using (SolidBrush bg = new SolidBrush(cb.Enabled ? cb.BackColor : ControlPaint.Dark(cb.BackColor, 0.1f))) g.FillRectangle(bg, rc);
+                    Rectangle tr = new Rectangle(4, 0, Math.Max(1, rc.Width - bw - 6), rc.Height);
+                    TextRenderer.DrawText(g, cb.Text, cb.Font, tr, cb.Enabled ? cb.ForeColor : Line,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    using (Pen p = new Pen(cb.Focused ? Arrow : Line)) {
+                        g.DrawRectangle(p, 0, 0, rc.Width - 1, rc.Height - 1);
+                        g.DrawLine(p, rc.Width - bw, 3, rc.Width - bw, rc.Height - 4);
+                    }
+                    float cx = rc.Width - bw / 2f, cy = rc.Height / 2f, a = Math.Max(3f, bw / 5f);
+                    using (SolidBrush ab = new SolidBrush(Arrow))
+                        g.FillPolygon(ab, new PointF[] { new PointF(cx - a, cy - a / 2), new PointF(cx + a, cy - a / 2), new PointF(cx, cy + a / 2 + 1) });
+                }
+            } catch { }
+        }
+    }
+}
+'@
+}
+$script:ComboFrames = New-Object System.Collections.ArrayList
+$script:ComboDone = New-Object 'System.Collections.Generic.HashSet[object]'
+
+function Enable-NtThemeCombo {
+    [CmdletBinding()]
+    param([System.Windows.Forms.ComboBox]$Combo)
+    if ($null -eq $Combo -or $script:ComboDone.Contains($Combo)) { return }
+    if ($Combo.DropDownStyle -ne [System.Windows.Forms.ComboBoxStyle]::DropDownList) { return }
+    [void]$script:ComboDone.Add($Combo)
+    $Combo.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    if ($Combo.DrawMode -eq [System.Windows.Forms.DrawMode]::Normal) {
+        $Combo.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+        $Combo.Add_DrawItem({
+            param($sender, $e)
+            try {
+                if ($e.Index -lt 0) { return }
+                $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
+                $bg = $script:Palette['Node']; $fg = $script:Palette['Text']
+                if ($sel) { $bg = $script:Palette['Text']; $fg = $script:Palette['Back'] }
+                $b = New-Object System.Drawing.SolidBrush($bg)
+                try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
+                $txt = $sender.GetItemText($sender.Items[$e.Index])
+                $rc = [System.Drawing.Rectangle]::new(($e.Bounds.X + 4), $e.Bounds.Y, [Math]::Max(1, $e.Bounds.Width - 6), $e.Bounds.Height)
+                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $txt, $sender.Font, $rc, $fg,
+                    ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
+            } catch { }
+        })
+    }
+    $attach = {
+        param($sender, $e)
+        try { [void]$script:ComboFrames.Add((New-Object NtComboPaintV1($sender, $script:Palette['Line'], $script:Palette['Text']))) } catch { }
+    }
+    if ($Combo.IsHandleCreated) { & $attach $Combo $null } else { $Combo.Add_HandleCreated($attach) }
+    $Combo.Add_SelectedIndexChanged({ param($sender, $e) try { $sender.Invalidate() } catch { } })
+    $Combo.Add_GotFocus({ param($sender, $e) try { $sender.Invalidate() } catch { } })
+    $Combo.Add_LostFocus({ param($sender, $e) try { $sender.Invalidate() } catch { } })
+}
 function Get-NtThemeNames { $script:ThemeOrder }
 
 $script:FontName = 'Consolas'
@@ -374,7 +501,7 @@ function Invoke-NtDrawScanlines {
 # ---------------------------------------------------------------------------- text boxes that keep their scroll position
 # Live updates used to replace the whole text, which threw the reader back to the top (or bottom).
 if (-not ('NtScrollV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 public static class NtScrollV1 {
@@ -435,5 +562,5 @@ function Add-NtTextKeepScroll {
     } finally { [NtScrollV1]::Redraw($Box.Handle, $true); $Box.Invalidate() }
 }
 
-Export-ModuleMember -Function Test-NtTextAtBottom, Set-NtTextKeepScroll, Add-NtTextKeepScroll, Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip, Set-NtTabStripCompact,
+Export-ModuleMember -Function Test-NtTextAtBottom, Set-NtTextKeepScroll, Add-NtTextKeepScroll, Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip, Set-NtTabStripCompact, Set-NtThemeLive, Update-NtThemeColors, Enable-NtThemeCombo,
     Enable-NtThemeList, Invoke-NtDrawScanlines

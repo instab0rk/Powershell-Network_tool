@@ -152,8 +152,47 @@ function Complete-NtWorker {
     $result
 }
 
+# ---- compiled types cache
+# Add-Type compiles C# on every start (about 0.2-0.6 s each, ~25 of them). Add-NtType compiles once
+# into %LOCALAPPDATA%\NetworkTool\typecache\<hash of the source>.dll and loads that file on later
+# starts. A changed source gets a new file. When the tool runs as administrator it compiles in
+# memory instead (an elevated process should not load DLLs from a folder the user can write to).
+$script:TypeCacheDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'NetworkTool\typecache'
+$script:IsAdminProc = $null
+function Add-NtType {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Source, [string[]]$References = @())
+    $names = @([regex]::Matches($Source, '(?m)^\s*public\s+(?:static\s+|sealed\s+|abstract\s+)*(?:class|struct|enum)\s+(\w+)') | ForEach-Object { $_.Groups[1].Value })
+    if ($names.Count -gt 0 -and ($names[0] -as [type])) { return }
+    if ($null -eq $script:IsAdminProc) {
+        try { $script:IsAdminProc = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) } catch { $script:IsAdminProc = $true }
+    }
+    if (-not $script:IsAdminProc) {
+        try {
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            $key = $Source + '|' + ($References -join ',') + '|' + $PSVersionTable.PSVersion.ToString() + '|' + [Environment]::Version.ToString()
+            $hash = (-join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($key)) | Select-Object -First 12 | ForEach-Object { $_.ToString('x2') }))
+            $dll = Join-Path $script:TypeCacheDir ('nt-' + $hash + '.dll')
+            if (Test-Path -LiteralPath $dll) {
+                try { Add-Type -Path $dll -ErrorAction Stop; if ($names.Count -eq 0 -or ($names[0] -as [type])) { return } } catch { }
+            }
+            if (-not (Test-Path -LiteralPath $script:TypeCacheDir)) { [void](New-Item -ItemType Directory -Path $script:TypeCacheDir -Force) }
+            $tmp = Join-Path $script:TypeCacheDir ('nt-' + $hash + '.' + [Guid]::NewGuid().ToString('N').Substring(0, 8) + '.tmp.dll')
+            $p = @{ TypeDefinition = $Source; OutputAssembly = $tmp; OutputType = 'Library'; ErrorAction = 'Stop' }
+            if ($References.Count -gt 0) { $p.ReferencedAssemblies = $References }
+            Add-Type @p
+            try { Move-Item -LiteralPath $tmp -Destination $dll -Force -ErrorAction Stop } catch { $dll = $tmp }
+            Add-Type -Path $dll -ErrorAction Stop
+            if ($names.Count -eq 0 -or ($names[0] -as [type])) { return }
+        } catch { }
+    }
+    $p2 = @{ TypeDefinition = $Source; ErrorAction = 'Stop' }
+    if ($References.Count -gt 0) { $p2.ReferencedAssemblies = $References }
+    Add-Type @p2
+}
+
 if (-not ('NtHttpPoolV2' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -470,6 +509,8 @@ function Set-NtUiScale { param([double]$Scale) if ($Scale -gt 0.3 -and $Scale -l
 # most every 250 ms and shows the kept bitmap in between, so the window follows the mouse live.
 $script:UiBusy = $false
 $script:PaintCache = @{}
+# a new colour theme: drawn pages must not reuse their old pictures
+function Clear-NtPaintCache { foreach ($c in @($script:PaintCache.Values)) { try { $c.Bmp.Dispose() } catch { } }; $script:PaintCache.Clear() }
 $script:PaintClock = [System.Diagnostics.Stopwatch]::StartNew()
 function Set-NtUiBusy { param([bool]$Busy) $script:UiBusy = $Busy }
 function Test-NtUiBusy { [bool]$script:UiBusy }
@@ -489,8 +530,13 @@ function Invoke-NtCachedPaint {
     $key = $Control.GetHashCode()
     $c = $script:PaintCache[$key]
     $now = $script:PaintClock.ElapsedMilliseconds
-    if ($script:UiBusy -and $null -ne $c -and ($now - [long]$c.T) -lt 250) {
-        $Event.Graphics.DrawImageUnscaled($c.Bmp, [int]$c.X, [int]$c.Y)
+    if ($script:UiBusy -and $null -ne $c) {
+        # while a resize is dragged: the last picture, stretched to the new size (fast); the real
+        # drawing follows when the mouse rests
+        $gr = $Event.Graphics
+        $gr.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Low
+        $gr.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighSpeed
+        $gr.DrawImage($c.Bmp, (New-Object System.Drawing.Rectangle($vx, $vy, $vw, $vh)))
         return $false
     }
     $bmp = $null
@@ -526,7 +572,7 @@ function Resolve-NtViewState {
     $State
 }
 
-Export-ModuleMember -Function Resolve-NtViewState, Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
+Export-ModuleMember -Function Add-NtType, Clear-NtPaintCache, Resolve-NtViewState, Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
     Test-NtWebUrl, Open-NtWebUrl, ConvertTo-NtXml, New-NtSecretKey, Protect-NtSecret, Unprotect-NtSecret, ConvertTo-NtCsvSafe, Invoke-NtNative, Close-NtHttpPool, Reset-NtOwnTcp, Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

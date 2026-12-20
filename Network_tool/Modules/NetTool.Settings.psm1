@@ -89,6 +89,7 @@ function Get-NtDefaultSettings {
         WindowBounds     = ''
         WindowMode       = ''
         StartWindowMode  = 'Windowed'
+        NativeTitleBar   = $false
         NotifyAsked      = $false
         UiZoom           = 100
         UiDensity        = 'Auto'
@@ -184,10 +185,11 @@ $script:Spec = @(
     @{ Key = 'SecWatch'; Label = 'Watch network settings (new IPv6 router, changed DNS / DHCP / router) and unknown devices - local checks only'; Type = 'bool' },
     @{ Key = 'IntelAutoUpdate'; Label = 'Update the intel lists once a day (fixed public lists; nothing about the LAN is sent)'; Type = 'bool' },
     @{ Section = 'WINDOW' },
-    @{ Key = 'Theme'; Label = 'Colour theme (the tool restarts to apply it)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
+    @{ Key = 'Theme'; Label = 'Colour theme (switches at once)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
     @{ Key = 'UiZoom'; Label = 'UI size in % (also Ctrl+Plus / Ctrl+Minus; 100 = fitted to the screen and Windows scaling)'; Type = 'int'; Min = 70; Max = 160 },
     @{ Key = 'UiDensity'; Label = 'Layout: Auto (compact header on smaller screens), Comfortable or Compact'; Type = 'choice'; Items = @('Auto', 'Comfortable', 'Compact') },
     @{ Key = 'StartWindowMode'; Label = 'Start in (Windowed = the size and place it had; Alt+Enter switches any time)'; Type = 'choice'; Items = @('Windowed', 'Full screen') },
+    @{ Key = 'NativeTitleBar'; Label = 'Use the Windows title bar and border instead of the tool''s own (restart the tool to apply)'; Type = 'bool' },
     @{ Key = 'TrayOnMinimize'; Label = 'Minimize to the tray instead of the taskbar'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },
     @{ Key = 'StartWithWindows'; Label = 'Start with Windows (minimized to the tray)'; Type = 'bool' },

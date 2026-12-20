@@ -8,7 +8,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
 
 if (-not ('NtQrV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.Text;
@@ -225,7 +225,7 @@ public static class NtQrV1 {
 }
 
 if (-not ('NtSnmpV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.Net;
@@ -364,7 +364,7 @@ public static class NtSnmpV1 {
 }
 
 if (-not ('NtTcpStatsV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;

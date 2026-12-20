@@ -12,7 +12,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameCheck
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Checks.psm1') -DisableNameChecking
 
 if (-not ('NtPcapV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -244,7 +244,7 @@ public static class NtPcapV1 {
 }
 
 if (-not ('NtHttpProbeV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.IO;
 using System.Net;

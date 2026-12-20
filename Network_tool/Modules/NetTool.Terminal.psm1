@@ -21,7 +21,7 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Render.psm1') -DisableNameChecki
 # The cursor in the theme colour. Windows draws the caret by XOR-ing a bitmap onto the screen,
 # so the bitmap gets (wanted colour XOR background) to show exactly the wanted colour.
 if (-not ('NtCaretV1' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+    Add-NtType -References @('System.Drawing') -Source @'
 using System;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -188,6 +188,8 @@ function New-NtTerminalSession {
     $box.Tag = $s
     $panel.Controls.Add($box)
     $s.Panel = $panel; $s.Box = $box
+    # dark scroll bar on dark themes (NtDarkScrollV1 comes from the main script)
+    if ((Get-NtColor 'Back').GetBrightness() -lt 0.5 -and ('NtDarkScrollV1' -as [type])) { $box.Add_HandleCreated({ param($sender, $e) try { [NtDarkScrollV1]::Apply($sender.Handle, $true) } catch { } }) }
     $box.Add_PreviewKeyDown({
         param($sender, $e)
         $c = $e.KeyCode

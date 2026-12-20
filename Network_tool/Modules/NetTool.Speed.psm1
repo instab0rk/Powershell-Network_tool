@@ -213,7 +213,7 @@ function Initialize-NtSpeedEngine {
     param()
     if ('NtSpeedTestV2' -as [type]) { return $true }
     try {
-        Add-Type -TypeDefinition $script:SpeedEngineSource -Language CSharp -ErrorAction Stop
+        Add-NtType -Source $script:SpeedEngineSource
         return $true
     } catch {
         Write-NtLog -Level Error -Message ('Could not compile the speed engine: {0}' -f $_.Exception.Message)

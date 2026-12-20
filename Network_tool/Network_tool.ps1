@@ -42,12 +42,14 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.10'
+$script:AppVersion = '1.0.11'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
 $script:UpdateRepoDefault = 'instab0rk/Powershell-Network_tool'
 
+$script:StartClock = [System.Diagnostics.Stopwatch]::StartNew()
+$script:StartMarks = [ordered]@{}
 $appDir = $PSScriptRoot
 if (-not $appDir) { $appDir = (Get-Location).Path }
 $script:ExePath = [string]$env:NETTOOL_EXE
@@ -194,26 +196,31 @@ if (-not $StartMinimized -and $null -eq $script:SplashExe) {
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
 $modNo = 0
+$script:StartMarks['before modules'] = $script:StartClock.ElapsedMilliseconds
+$script:ModTimes = [ordered]@{}
 foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update', 'Terminal', 'Browser', 'SecIntel', 'Security', 'SecurityTab') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     $modNo++
     Set-SplashText ('loading {0} ({1} of 41)...' -f $m.ToLower(), $modNo)
+    $script:ModT0 = $script:StartClock.ElapsedMilliseconds
     if (-not (Test-Path -LiteralPath $p)) { Close-Splash; throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
+        $script:ModTimes[$m] = $script:StartClock.ElapsedMilliseconds - $script:ModT0
     } catch {
         Close-Splash
         throw ("Could not load {0}: {1}`nIf the files came from a download, run:  Get-ChildItem -Recurse '{2}' | Unblock-File" -f $p, $_.Exception.Message, $appDir)
     }
 }
 
+$script:StartMarks['after modules'] = $script:StartClock.ElapsedMilliseconds
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 # DPI aware: Windows no longer stretches (blurs) the window at 125/150 % display scaling; the tool
 # scales itself instead (see "UI scale" below). Must happen before the first window exists.
 try {
     if (-not ('NtDpiV1' -as [type])) {
-        Add-Type -TypeDefinition @'
+        Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 public static class NtDpiV1 {
@@ -346,11 +353,75 @@ try {
     $script:AppIconPath = New-NtAppIconFile -Path (Join-Path $dataDir ('icon-{0}.ico' -f (Get-NtThemeName))) -Back (Get-NtColor 'Back') -Line (Get-NtColor 'Line') -Text (Get-NtColor 'Text') -Hi (Get-NtColor 'Hi')
 } catch { Write-NtLog -Level Warn -Message ('App icon: {0}' -f $_.Exception.Message); $script:AppIconPath = '' }
 
+# ---- own window frame: Windows' title bar and border are replaced by the tool's top bar (drag it
+# to move, double-click to maximize, Win+arrows and snapping keep working) and a thin border that
+# resizes. Settings -> WINDOW -> "Windows title bar" switches back to the normal one.
+if (-not ('NtFrameV1' -as [type])) {
+    Add-NtType -References @('System.Windows.Forms') -Source @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class NtFrameV1 : NativeWindow {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    public int Edge = 5;
+    public NtFrameV1(IntPtr h) { AssignHandle(h); Refresh(); }
+    public void Refresh() { SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0027); }   // NOMOVE|NOSIZE|NOZORDER|FRAMECHANGED
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x0083 && m.WParam != IntPtr.Zero) {            // WM_NCCALCSIZE: no title bar / border
+            if (IsZoomed(m.HWnd)) {
+                // maximized windows hang over the screen edge by the frame size: keep the content on screen
+                RECT r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+                int fx = GetSystemMetrics(32) + GetSystemMetrics(92), fy = GetSystemMetrics(33) + GetSystemMetrics(92);
+                r.L += fx; r.T += fy; r.R -= fx; r.B -= fy;
+                Marshal.StructureToPtr(r, m.LParam, false);
+            }
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        if (m.Msg == 0x0086) { m.Result = (IntPtr)1; return; }      // WM_NCACTIVATE: nothing to repaint
+        if (m.Msg == 0x0084) {                                       // WM_NCHITTEST: the thin border resizes
+            base.WndProc(ref m);
+            if (Edge > 0 && !IsZoomed(m.HWnd)) {
+                long lp = m.LParam.ToInt64();
+                int x = (short)(lp & 0xFFFF), y = (short)((lp >> 16) & 0xFFFF);
+                RECT w; GetWindowRect(m.HWnd, out w);
+                int g = Edge * 2;
+                bool l = x < w.L + Edge, rr = x >= w.R - Edge, t = y < w.T + Edge, b = y >= w.B - Edge;
+                bool lc = x < w.L + g, rc = x >= w.R - g, tc = y < w.T + g, bc = y >= w.B - g;
+                if ((t && lc) || (l && tc)) m.Result = (IntPtr)13;
+                else if ((t && rc) || (rr && tc)) m.Result = (IntPtr)14;
+                else if ((b && lc) || (l && bc)) m.Result = (IntPtr)16;
+                else if ((b && rc) || (rr && bc)) m.Result = (IntPtr)17;
+                else if (l) m.Result = (IntPtr)10;
+                else if (rr) m.Result = (IntPtr)11;
+                else if (t) m.Result = (IntPtr)12;
+                else if (b) m.Result = (IntPtr)15;
+            }
+            return;
+        }
+        base.WndProc(ref m);
+    }
+    // move the window like dragging a title bar (also snaps to screen edges)
+    public static void Drag(IntPtr form) { ReleaseCapture(); SendMessage(form, 0x00A1, (IntPtr)2, IntPtr.Zero); }
+}
+'@
+}
+$script:OwnFrame = -not [bool]$State.Settings['NativeTitleBar']
+$script:Frame = $null
+$script:Edge = 0
+
 $form = New-Object System.Windows.Forms.Form
 $script:TitleBase = ('NETWORK_TOOL // root@lan // v{0}' -f $script:AppVersion)
 $form.Text = $script:TitleBase
 if ($script:AppIconPath -ne '') { try { $form.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
 $form.Add_HandleCreated({
+    if ($script:OwnFrame) { try { $script:Frame = New-Object NtFrameV1($form.Handle); $script:Frame.Edge = [int]$script:Edge } catch { $script:OwnFrame = $false } }
     try {
         $r = Set-NtWindowTaskbarInfo -Handle $form.Handle -Root $root -IconPath ([string]$script:AppIconPath) -ScriptPath ([string]$PSCommandPath) -ExePath $script:ExePath
         if ([string]$r -ne '') { Write-NtLog -Level Warn -Message ('Taskbar pin info: ' + $r) }
@@ -604,6 +675,48 @@ foreach ($c in @($State.PGUi.Inputs)) {
 
 # header: banner + toolbar + content-sized tab strip on the left, fixed assistant box on the right
 $strip = Enable-NtThemeTabs -Tabs $tabs
+# The page frame of the tab control is drawn by Windows in white: the pages now cover it, apart
+# from a 1-pixel frame that is drawn in the theme's line colour.
+if (-not ('NtTabFrameV1' -as [type])) {
+    Add-NtType -References @('System.Windows.Forms', 'System.Drawing') -Source @'
+using System;
+using System.Drawing;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class NtTabFrameV1 : NativeWindow {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    public Color Back, Line;
+    Control ctl;
+    public NtTabFrameV1(Control c, Color back, Color line) { ctl = c; Back = back; Line = line; AssignHandle(c.Handle); }
+    protected override void WndProc(ref Message m) {
+        if (m.Msg == 0x1328 && m.WParam == IntPtr.Zero) {           // TCM_ADJUSTRECT: page area = all but 1 px
+            RECT r = (RECT)Marshal.PtrToStructure(m.LParam, typeof(RECT));
+            base.WndProc(ref m);
+            r.L += 1; r.T += 1; r.R -= 1; r.B -= 1;
+            Marshal.StructureToPtr(r, m.LParam, false);
+            return;
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x000F) {                                      // WM_PAINT: our frame over Windows' one
+            try {
+                using (Graphics g = Graphics.FromHwnd(Handle)) {
+                    Rectangle rc = ctl.ClientRectangle;
+                    using (SolidBrush b = new SolidBrush(Back)) g.FillRectangle(b, rc);
+                    using (Pen p = new Pen(Line)) g.DrawRectangle(p, 0, 0, rc.Width - 1, rc.Height - 1);
+                }
+            } catch { }
+        }
+    }
+}
+// Dark scroll bars (Windows 10 1809 and newer) for text boxes, lists and scrolling panels.
+public static class NtDarkScrollV1 {
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] static extern int SetWindowTheme(IntPtr h, string app, string idList);
+    public static void Apply(IntPtr h, bool dark) { try { SetWindowTheme(h, dark ? "DarkMode_Explorer" : "Explorer", null); } catch { } }
+}
+'@
+}
+$tabs.Add_HandleCreated({ try { $script:TabFrame = New-Object NtTabFrameV1($tabs, (Get-NtColor 'Back'), (Get-NtColor 'Line')); $tabs.PerformLayout() } catch { } })
+if ($tabs.IsHandleCreated) { try { $script:TabFrame = New-Object NtTabFrameV1($tabs, (Get-NtColor 'Back'), (Get-NtColor 'Line')) } catch { } }
 $assistant = New-NtAssistantPanel -State $State
 $appUsage = New-NtAppUsagePanel
 
@@ -654,14 +767,78 @@ $winBox.AutoSize = $true
 $winBox.WrapContents = $false
 $winBox.Padding = New-Object System.Windows.Forms.Padding(0, 6, 8, 0)
 $winBox.BackColor = $cNode
-$winMin = New-ToolbarButton '-' 0
-$winClose = New-ToolbarButton 'X' 6
-foreach ($b in @($winMin, $winClose)) { $b.MinimumSize = New-Object System.Drawing.Size(34, 26) }
-$winBox.Controls.AddRange(@($winMin, $winClose))
-$topBar.Controls.AddRange(@($top, $winBox))
-foreach ($b in @($winMin, $winClose)) { Set-NtThemeControl -Control $b; $b.Font = $btnScan.Font; $b.TabStop = $false }
+# the title sits between the toolbar and the buttons; it gets what space is left (shortened with
+# "..." or hidden on narrow windows) - the buttons always stay
+$winTitle = New-Object System.Windows.Forms.Label
+$winTitle.AutoSize = $false
+$winTitle.AutoEllipsis = $true
+$winTitle.Dock = [System.Windows.Forms.DockStyle]::Right
+$winTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+$winTitle.ForeColor = $cSub
+$winTitle.BackColor = $cNode
+$winTitle.Padding = New-Object System.Windows.Forms.Padding(0, 0, 12, 0)
+$winTitle.Width = 0
+$winTitle.Text = $form.Text
+$winMin = New-ToolbarButton ' ' 0
+$winMax = New-ToolbarButton ' ' 6
+$winClose = New-ToolbarButton ' ' 6
+$winMin.Tag = 'min'; $winMax.Tag = 'max'; $winClose.Tag = 'close'
+foreach ($b in @($winMin, $winMax, $winClose)) {
+    $b.AutoSize = $false
+    $b.Size = New-Object System.Drawing.Size(40, 26)
+    # the symbol is drawn (thin lines in the text colour), like Windows' own buttons
+    $b.Add_Paint({
+        param($sender, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $pen = New-Object System.Drawing.Pen($sender.ForeColor, [single][Math]::Max(1.0, [Math]::Round($sender.Height / 22.0)))
+            try {
+                $cx = [single]($sender.Width / 2.0); $cy = [single]($sender.Height / 2.0)
+                $h = [single]([Math]::Round($sender.Height * 0.18))
+                switch ([string]$sender.Tag) {
+                    'min'     { $g.DrawLine($pen, $cx - $h, $cy, $cx + $h, $cy) }
+                    'max'     { $g.DrawRectangle($pen, [single]($cx - $h), [single]($cy - $h), [single](2 * $h), [single](2 * $h)) }
+                    'restore' {
+                        $o = [single][Math]::Max(2.0, $h / 2.5)
+                        $g.DrawRectangle($pen, [single]($cx - $h), [single]($cy - $h + $o), [single](2 * $h - $o), [single](2 * $h - $o))
+                        $g.DrawLine($pen, [single]($cx - $h + $o), [single]($cy - $h), [single]($cx + $h), [single]($cy - $h))
+                        $g.DrawLine($pen, [single]($cx + $h), [single]($cy - $h), [single]($cx + $h), [single]($cy + $h - $o))
+                    }
+                    'close'   { $g.DrawLine($pen, $cx - $h, $cy - $h, $cx + $h, $cy + $h); $g.DrawLine($pen, $cx - $h, $cy + $h, $cx + $h, $cy - $h) }
+                }
+            } finally { $pen.Dispose() }
+        } catch { }
+    })
+}
+$winBox.Controls.AddRange(@($winMin, $winMax, $winClose))
+$topBar.Controls.AddRange(@($top, $winTitle, $winBox))
+foreach ($b in @($winMin, $winMax, $winClose)) { Set-NtThemeControl -Control $b; $b.Font = $btnScan.Font; $b.TabStop = $false }
+$winTitle.Font = New-NtThemeFont 8.5
 $winMin.Add_Click({ try { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized } catch { } })
+$winMax.Add_Click({ try { Switch-Maximize } catch { } })
 $winClose.Add_Click({ try { $form.Close() } catch { } })
+# maximize / restore; from full screen it goes back to the window
+function Switch-Maximize {
+    if ($script:FullScreen) { Set-FullScreen $false; return }
+    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal }
+    else { $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized }
+}
+function Update-WinButtons {
+    $t = $(if ($script:FullScreen -or $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) { 'restore' } else { 'max' })
+    if ([string]$winMax.Tag -ne $t) { $winMax.Tag = $t; $winMax.Invalidate() }
+}
+# the top bar is the title bar: drag to move, double-click to maximize / restore
+$dragBar = {
+    param($sender, $e)
+    try {
+        if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+        if ($e.Clicks -ge 2) { Switch-Maximize; return }
+        if ($script:FullScreen) { return }
+        if ($script:OwnFrame) { [NtFrameV1]::Drag($form.Handle) }
+    } catch { }
+}
+foreach ($c in @($topBar, $top, $winBox, $winTitle)) { $c.Add_MouseDown($dragBar) }
 $stage.Controls.Add($topBar)
 Update-HeaderLayout
 $assistant.BringToFront()
@@ -748,6 +925,7 @@ $topoNets.TabStop = $false
 $tooltip.SetToolTip($topoNets, 'Network shown in Topology, LAN details, Device timeline, Health and Events (saved networks are read-only)')
 $tooltip.SetToolTip($navBack, 'Back (Alt+Left, Esc, mouse back button)')
 $tooltip.SetToolTip($winMin, 'Minimize (to the taskbar; Settings -> WINDOW can send it to the tray instead)')
+$tooltip.SetToolTip($winMax, 'Maximize / restore (or double-click the top bar)')
 $tooltip.SetToolTip($winClose, 'Close (like the window''s X: keeps running in the tray if that is switched on in Settings)')
 $tooltip.SetToolTip($navFwd, 'Forward (Alt+Right, mouse forward button)')
 $stage.Controls.Add($nav)
@@ -798,8 +976,18 @@ $script:FitKey = ''
 function Update-FormFit {
     $s = Get-NtUiScale
     $avail = [Math]::Max(200, [int]$headerLeft.ClientSize.Width - 4)
-    $availTop = [Math]::Max(200, [int]$topBar.ClientSize.Width - [int]$winBox.Width - 4)
-    $key = ('{0}|{1}|{2:F3}|{3}' -f $avail, $availTop, $s, $strip.Controls.Count)
+    # top bar: the window buttons first, then the title gets what the toolbar does not need
+    $room = [Math]::Max(0, [int]$topBar.ClientSize.Width - [int]$winBox.GetPreferredSize([System.Drawing.Size]::Empty).Width - 4)
+    $tw = 0
+    if ($room -gt 0) {
+        $pref = [System.Windows.Forms.TextRenderer]::MeasureText([string]$winTitle.Text, $winTitle.Font).Width + [int]$winTitle.Padding.Horizontal + 4
+        $minBar = [int](560 * $s)
+        $tw = [int][Math]::Min($pref, [Math]::Max(0, $room - $minBar))
+        if ($tw -lt [int](110 * $s)) { $tw = 0 }
+    }
+    if ([int]$winTitle.Width -ne $tw) { $winTitle.Width = $tw; $winTitle.Visible = ($tw -gt 0) }
+    $availTop = [Math]::Max(120, $room - $tw)
+    $key = ('{0}|{1}|{2:F3}|{3}|{4}' -f $avail, $availTop, $s, $strip.Controls.Count, $winTitle.Text.Length)
     foreach ($b in $strip.Controls) { $key += '|' + $b.Text }
     if ($key -eq $script:FitKey) { return }
     $script:FitKey = $key
@@ -895,11 +1083,13 @@ function Set-UiScaleOn {
 function Update-UiScale {
     param([switch]$Force)
     if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { return }
-    $cw = [int]$form.ClientSize.Width; $ch = [int]$form.ClientSize.Height
+    Update-FrameEdge
+    $ed = [int]$script:Edge
+    $cw = [int]$form.ClientSize.Width - 2 * $ed; $ch = [int]$form.ClientSize.Height - 2 * $ed
     if ($cw -lt 50 -or $ch -lt 50) { return }
     # ultrawide: no wider than about 16:9 (+ a little), centred
     $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
-    $stage.Bounds = New-Object System.Drawing.Rectangle([int](($cw - $sw) / 2), 0, $sw, $ch)
+    $stage.Bounds = New-Object System.Drawing.Rectangle([int]($ed + ($cw - $sw) / 2), $ed, $sw, $ch)
     $d = [double]$script:DpiScale
     $lw = $sw / $d; $lh = $ch / $d
     $f = [Math]::Min($lw / 1700.0, $lh / 950.0)
@@ -944,29 +1134,133 @@ function Update-UiScale {
     foreach ($c in @($canvas, $statsPanel, $assistant)) { try { $c.Invalidate() } catch { } }
     try { $tabs.SelectedTab.Invalidate($true) } catch { }
 }
-# Live resize: while the window edge is dragged the layout follows the mouse (stage re-centred at
-# most every 30 ms); drawn pages show their last picture and re-render at most every 250 ms
-# (Invoke-NtCachedPaint). Text size is re-scaled once the drag ends. Maximize / restore / snap
-# apply at once.
+# Live resize: while the window edge is dragged, a picture of the tool is stretched to the new
+# size on every step (one image, so it is fluid); whenever the mouse rests for a quarter of a
+# second, and when the drag ends, the real layout, text size and drawings take its place.
+# Maximize / restore / snap apply at once.
 $script:InSizeMove = $false
 $script:LiveTick = [System.Diagnostics.Stopwatch]::StartNew()
 $script:CanvasPending = $false
-function Set-StageBounds {
-    $cw = [int]$form.ClientSize.Width; $ch = [int]$form.ClientSize.Height
+$script:LiveFit = [System.Diagnostics.Stopwatch]::StartNew()
+$script:LiveSettled = $true
+# During a resize drag: when the mouse has rested for 120 ms, the text size, the header wrapping
+# and the drawn pages are brought up to date (one short step), then it waits for the next move.
+if (-not ('NtRedrawV1' -as [type])) {
+    Add-NtType -Source @'
+using System;
+using System.Runtime.InteropServices;
+public static class NtRedrawV1 {
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h, IntPtr r, IntPtr rgn, uint flags);
+    public static void Off(IntPtr h) { SendMessage(h, 0x000B, IntPtr.Zero, IntPtr.Zero); }
+    // back on, and repaint the whole area with its children in one go
+    public static void On(IntPtr h) { SendMessage(h, 0x000B, (IntPtr)1, IntPtr.Zero); RedrawWindow(h, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0004 | 0x0080 | 0x0100); }
+}
+'@
+}
+# Snapshot of the tool shown while a resize is dragged (Paint below stretches it to the new size).
+$script:SnapOn = $false
+$script:Snap = $null
+function Get-StageRect {
+    $ed = [int]$script:Edge
+    $cw = [int]$form.ClientSize.Width - 2 * $ed; $ch = [int]$form.ClientSize.Height - 2 * $ed
     $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
-    $r = New-Object System.Drawing.Rectangle([int](($cw - $sw) / 2), 0, $sw, $ch)
+    New-Object System.Drawing.Rectangle([int]($ed + ($cw - $sw) / 2), $ed, [Math]::Max(1, $sw), [Math]::Max(1, $ch))
+}
+function Start-LiveSnap {
+    try {
+        $stage.Update()
+        $r = $stage.RectangleToScreen($stage.ClientRectangle)
+        if ($r.Width -lt 10 -or $r.Height -lt 10) { return }
+        $bmp = New-Object System.Drawing.Bitmap($r.Width, $r.Height, [System.Drawing.Imaging.PixelFormat]::Format32bppPArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        try { $g.CopyFromScreen($r.Location, [System.Drawing.Point]::Empty, $r.Size) } finally { $g.Dispose() }
+        if ($null -ne $script:Snap) { $script:Snap.Dispose() }
+        $script:Snap = $bmp
+        $script:SnapOn = $true
+        $script:SnapFocus = $form.ActiveControl
+        $stage.Visible = $false
+    } catch { $script:SnapOn = $false }
+}
+function Stop-LiveSnap {
+    if (-not $script:SnapOn) { return }
+    $script:SnapOn = $false
+    Set-StageBounds
+    $stage.Visible = $true
+    try { if ($null -ne $script:SnapFocus -and $script:SnapFocus.CanFocus) { [void]$script:SnapFocus.Focus() } } catch { }
+    if ($null -ne $script:Snap) { $script:Snap.Dispose(); $script:Snap = $null }
+    $form.Invalidate()
+}
+$script:LiveTimer = New-Object System.Windows.Forms.Timer
+$script:LiveTimer.Interval = 40
+$script:LiveTimer.Add_Tick({
+    try {
+        if (-not $script:InSizeMove) { $script:LiveTimer.Stop(); return }
+        if ($script:LiveSettled -or $script:LiveFit.ElapsedMilliseconds -lt 250) { return }
+        $script:LiveSettled = $true
+        Set-NtUiBusy $false
+        try {
+            Stop-LiveSnap
+            Update-UiScale
+            Update-FormFit
+            if ($State.HasData -and $tabs.SelectedTab -eq $pageTopo) { $script:CanvasTick.Restart(); $script:CanvasPending = $false; Update-Canvas }
+            $tabs.SelectedTab.Invalidate($true); $statsPanel.Invalidate()
+            $form.Update()
+        } finally { Set-NtUiBusy $true }
+    } catch { }
+})
+function Set-StageBounds {
+    $ed = [int]$script:Edge
+    $cw = [int]$form.ClientSize.Width - 2 * $ed; $ch = [int]$form.ClientSize.Height - 2 * $ed
+    $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
+    $r = New-Object System.Drawing.Rectangle([int]($ed + ($cw - $sw) / 2), $ed, $sw, $ch)
     if ($stage.Bounds -ne $r) { $stage.Bounds = $r }
 }
+# Thin border (resizable) only for a normal window with the own frame; none when maximized or full screen.
+function Update-FrameEdge {
+    $e = 0
+    if ($script:OwnFrame -and -not $script:FullScreen -and $form.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) { $e = [int][Math]::Max(4, [Math]::Round(5 * $script:DpiScale)) }
+    if ($e -ne [int]$script:Edge) {
+        $script:Edge = $e
+        if ($null -ne $script:Frame) { $script:Frame.Edge = $e }
+        try { $form.Invalidate() } catch { }
+    }
+    try { Update-WinButtons } catch { }
+}
+$form.Add_Paint({
+    param($sender, $e)
+    try {
+        if ($script:SnapOn -and $null -ne $script:Snap) {
+            $g = $e.Graphics
+            $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Low
+            $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighSpeed
+            $g.DrawImage($script:Snap, (Get-StageRect))
+        }
+        if ([int]$script:Edge -le 0) { return }
+        $pen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+        try { $e.Graphics.DrawRectangle($pen, 0, 0, $form.ClientSize.Width - 1, $form.ClientSize.Height - 1) } finally { $pen.Dispose() }
+    } catch { }
+})
 $form.Add_Resize({
     try {
         if (-not $script:InSizeMove) { Update-UiScale; return }
-        if ($script:LiveTick.ElapsedMilliseconds -ge 30) { $script:LiveTick.Restart(); Set-StageBounds }
+        # while the border moves only cheap work: the layout follows at once, drawn pages stretch
+        # their last picture; text size and a fresh drawing follow as soon as the mouse rests
+        $script:LiveSettled = $false
+        $script:LiveFit.Restart()
+        # while the border moves, a picture of the tool follows the mouse (one image per step,
+        # so it stays fluid); the real layout comes back whenever the mouse rests
+        if (-not $script:SnapOn) { Start-LiveSnap }
+        $form.Invalidate()
+        if (-not $script:LiveTimer.Enabled) { $script:LiveTimer.Start() }
     } catch { Write-GuiError 'Scale' $_ }
 })
 $script:SizeAtBegin = [System.Drawing.Size]::Empty
 $form.Add_ResizeBegin({ $script:InSizeMove = $true; $script:SizeAtBegin = $form.ClientSize; Set-NtUiBusy $true })
 $form.Add_ResizeEnd({
     $script:InSizeMove = $false
+    try { $script:LiveTimer.Stop() } catch { }
+    try { Stop-LiveSnap } catch { }
     Set-NtUiBusy $false
     if ($form.ClientSize -eq $script:SizeAtBegin) { return }      # the window was only moved
     try {
@@ -1926,7 +2220,7 @@ function Get-TitleConnection {
 function Update-FormTitle {
     $t = $script:TitleBase
     try { $t = $script:TitleBase + ' // ' + (Get-TitleConnection) } catch { }
-    if ($form.Text -ne $t) { $form.Text = $t }
+    if ($form.Text -ne $t) { $form.Text = $t; try { $winTitle.Text = $t } catch { } }
 }
 
 # ---- Alt+Enter: full screen (no frame, covers the whole screen incl. the taskbar) <-> window
@@ -1942,6 +2236,7 @@ function Set-FullScreen {
         $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
         $form.Bounds = $scr.Bounds
         $form.ResumeLayout()
+        Update-FrameEdge; Set-StageBounds
         try { $navFull.Visible = $true } catch { }
         $State.Summary = 'Full screen - Alt+Enter goes back to the window'
     } else {
@@ -1954,6 +2249,8 @@ function Set-FullScreen {
             if ($script:PreFull.State -eq [System.Windows.Forms.FormWindowState]::Maximized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized }
         }
         $form.ResumeLayout()
+        try { if ($null -ne $script:Frame) { $script:Frame.Refresh() } } catch { }
+        Update-FrameEdge; Set-StageBounds
     }
 }
 # remembered for the next start: the normal (not maximized / full screen) bounds and the mode
@@ -2153,7 +2450,7 @@ $script:CanvasTick = [System.Diagnostics.Stopwatch]::StartNew()
 $scroll.Add_Resize({
     try {
         if (-not $State.HasData) { return }
-        if ((Test-NtUiBusy) -and $script:CanvasTick.ElapsedMilliseconds -lt 250) { $script:CanvasPending = $true; return }
+        if (Test-NtUiBusy) { $script:CanvasPending = $true; return }
         $script:CanvasTick.Restart()
         $script:CanvasPending = $false
         Update-Canvas
@@ -2393,12 +2690,9 @@ $State.Hooks.ApplySettings = {
     Set-NtPingTargets -State $State -Spec ([string]$set.PingTargets)
     try { Sync-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
     Write-NtLog 'Settings applied'
-    # a new colour theme needs a fresh start (every module caches its colours)
+    # a new colour theme switches at once
     $want = ([string]$set.Theme).ToLower()
-    if ($want -ne '' -and $want -ne (Get-NtThemeName)) {
-        $ans = [System.Windows.Forms.MessageBox]::Show(('Restart the network tool now to switch to the {0} theme?' -f $want), 'Colour theme', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
-        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) { & $State.Hooks.Restart }
-    }
+    if ($want -ne '' -and $want -ne (Get-NtThemeName)) { try { Set-LiveTheme $want } catch { Write-GuiError 'Colour theme' $_ } }
 }
 $State.Hooks.FlushData = {
     try { Save-NtAppSettings -State $State } catch { }
@@ -3272,7 +3566,7 @@ $form.Add_Resize({ try { if ($script:OmniEditing) { Set-OmniListBounds } } catch
 # Ctrl+L works from anywhere in the window, also inside text boxes that would otherwise take the
 # key for themselves: an application-wide message filter catches it before any control does.
 if (-not ('NtKeyFilterV4' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+    Add-NtType -References @('System.Windows.Forms') -Source @'
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -3633,7 +3927,7 @@ function Complete-TickTime {
     if ($ms -gt 150) { $tt.Slow++ }
 }
 if (-not ('NtGuiResV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 public static class NtGuiResV1 {
@@ -3651,6 +3945,10 @@ function Show-PerfReport {
     [void]$lines.Add(('Measured over {0:N0} min, {1:N0} timer ticks' -f $mins, $tt.N))
     [void]$lines.Add(('Tick: average {0:N1} ms, slowest {1:N0} ms, {2} tick(s) over 150 ms' -f ($tt.Sum / [Math]::Max(1, $tt.N)), $tt.Max, $tt.Slow))
     [void]$lines.Add(('Process: CPU {0:N0} s in total, memory {1:N0} MB (private {2:N0} MB), {3} threads, {4} handles, GDI objects {5}, USER objects {6}' -f $p.TotalProcessorTime.TotalSeconds, ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB), $p.Threads.Count, $p.HandleCount, [NtGuiResV1]::Gdi(), [NtGuiResV1]::User()))
+    try {
+        [void]$lines.Add(('Startup: modules {0:N1} s, window shown after {1:N1} s, ready after {2:N1} s' -f (([long]$script:StartMarks['after modules'] - [long]$script:StartMarks['before modules']) / 1000.0), ([long]$script:StartMarks['window shown'] / 1000.0), ([long]$script:StartMarks['startup steps done'] / 1000.0)))
+        [void]$lines.Add(('Slowest modules to load: ' + ((@($script:ModTimes.Keys | Sort-Object { - [long]$script:ModTimes[$_] } | Select-Object -First 8 | ForEach-Object { '{0} {1} ms' -f $_, $script:ModTimes[$_] })) -join ', ')))
+    } catch { }
     [void]$lines.Add('')
     [void]$lines.Add('Time per part of the tick (average / slowest, ms):')
     foreach ($k in @($script:TickStats.Keys | Sort-Object { - ($script:TickStats[$_].Sum) })) {
@@ -3664,6 +3962,38 @@ function Show-PerfReport {
 }
 # Double-buffered lists and panels: less flicker when they are redrawn. Text boxes and the web
 # view are left alone.
+$script:DarkTheme = ((Get-NtColor 'Back').GetBrightness() -lt 0.5)
+# Switches the colour theme while the tool runs: palette, every control, drawn pages, icon,
+# scroll bars and the tab frame.
+function Set-LiveTheme {
+    param([string]$Name)
+    $map = Set-NtThemeLive -Name $Name
+    if ($null -eq $map) { return }
+    Update-NtRenderPalette
+    Clear-NtPaintCache
+    $form.SuspendLayout()
+    try {
+        Update-NtThemeColors -Root $form -Map $map
+        $script:cBack = Get-NtColor 'Back'; $script:cNode = Get-NtColor 'Node'; $script:cText = Get-NtColor 'Text'; $script:cSub = Get-NtColor 'Sub'
+        $script:DarkTheme = ((Get-NtColor 'Back').GetBrightness() -lt 0.5)
+        if ($null -ne $script:TabFrame) { $script:TabFrame.Back = Get-NtColor 'Back'; $script:TabFrame.Line = Get-NtColor 'Line' }
+        Update-NtTabStrip -Strip $strip
+        try {
+            $ip = New-NtAppIconFile -Path (Join-Path $dataDir ('icon-{0}.ico' -f (Get-NtThemeName))) -Back (Get-NtColor 'Back') -Line (Get-NtColor 'Line') -Text (Get-NtColor 'Text') -Hi (Get-NtColor 'Hi')
+            if ([string]$ip -ne '') {
+                $script:AppIconPath = $ip
+                $form.Icon = New-Object System.Drawing.Icon($ip)
+                $notify.Icon = New-Object System.Drawing.Icon($ip, [System.Windows.Forms.SystemInformation]::SmallIconSize)
+            }
+        } catch { }
+        foreach ($mi in $miTheme.DropDownItems) { try { $mi.Checked = ([string]$mi.Tag -eq (Get-NtThemeName)) } catch { } }
+        Enable-SmoothDrawing $form
+    } finally { $form.ResumeLayout() }
+    try { if ($State.HasData) { Update-Canvas } } catch { }
+    $form.Invalidate($true)
+    $State.Summary = ('Colour theme: ' + (Get-NtThemeName))
+}
+
 function Enable-SmoothDrawing {
     param([System.Windows.Forms.Control]$Root)
     $pi = [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
@@ -3671,6 +4001,11 @@ function Enable-SmoothDrawing {
         param($c)
         if ($c -is [System.Windows.Forms.ListView] -or $c -is [System.Windows.Forms.TabPage] -or $c -is [System.Windows.Forms.FlowLayoutPanel] -or $c -is [System.Windows.Forms.TableLayoutPanel] -or $c -is [System.Windows.Forms.SplitterPanel] -or ($c.GetType() -eq [System.Windows.Forms.Panel])) {
             try { $pi.SetValue($c, $true, $null) } catch { }
+        }
+        if ($c -is [System.Windows.Forms.ComboBox]) { try { Enable-NtThemeCombo -Combo $c } catch { } }
+        # dark themes: dark scroll bars instead of white ones
+        if (($c -is [System.Windows.Forms.TextBoxBase] -or $c -is [System.Windows.Forms.ListView] -or $c -is [System.Windows.Forms.ListBox] -or $c -is [System.Windows.Forms.TreeView] -or ($c -is [System.Windows.Forms.ScrollableControl] -and $c.AutoScroll))) {
+            try { [NtDarkScrollV1]::Apply($c.Handle, [bool]$script:DarkTheme) } catch { }
         }
         foreach ($x in $c.Controls) { & $walk $x }
     }
@@ -3707,13 +4042,7 @@ $timer.Add_Tick({
         }
         $script:LastTickWall = $nowWall
         # live resize: catch up the layout and the drawn page even when the mouse pauses
-        if ($script:InSizeMove) {
-            try {
-                Set-StageBounds
-                if ($script:CanvasPending -and $State.HasData) { $script:CanvasTick.Restart(); $script:CanvasPending = $false; Update-Canvas }
-                $tabs.SelectedTab.Invalidate($true)
-            } catch { }
-        }
+        if ($script:InSizeMove) { try { Set-StageBounds } catch { } }
         Enter-NtLocalIo
         try {
             try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
@@ -4117,6 +4446,7 @@ $timer.Add_Tick({
 })
 
 $form.Add_Shown({
+    $script:StartMarks['window shown'] = $script:StartClock.ElapsedMilliseconds
     Close-Splash
     try { Update-FormTitle } catch { }
     # opens as a window (the size and place it had); full screen at start only when switched on
@@ -4139,6 +4469,11 @@ $form.Add_Shown({
     foreach ($step in $steps) {
         try { & $step.Run } catch { Write-GuiError ('Startup: ' + $step.Name) $_ }
     }
+    $script:StartMarks['startup steps done'] = $script:StartClock.ElapsedMilliseconds
+    try {
+        $slow = @($script:ModTimes.Keys | Sort-Object { - [long]$script:ModTimes[$_] } | Select-Object -First 6 | ForEach-Object { '{0} {1} ms' -f $_, $script:ModTimes[$_] })
+        Write-NtLog ('Startup: modules {0:N1} s (slowest: {1}), window shown after {2:N1} s, ready after {3:N1} s' -f (([long]$script:StartMarks['after modules'] - [long]$script:StartMarks['before modules']) / 1000.0), ($slow -join ', '), ([long]$script:StartMarks['window shown'] / 1000.0), ([long]$script:StartMarks['startup steps done'] / 1000.0))
+    } catch { }
 })
 
 $form.Add_FormClosing({

@@ -4,9 +4,10 @@
 # ASCII only.
 
 Add-Type -AssemblyName System.Drawing
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 
 if (-not ('NtIconV1' -as [type])) {
-    Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+    Add-NtType -References @('System.Drawing') -Source @'
 using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -85,7 +86,7 @@ public static class NtIconV1 {
 }
 
 if (-not ('NtWinPropsV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 // Taskbar identity of the process and of one window. The window's relaunch properties tell
@@ -146,7 +147,7 @@ public static class NtWinPropsV1 {
 }
 
 if (-not ('NtShortcutV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;

@@ -206,7 +206,7 @@ function Invoke-NtBtScan {
     if ($Classic -and -not ($null -ne $Sync -and $Sync.Cancel)) {
         & $say 'Looking for discoverable classic Bluetooth devices (about 8 s)...'
         try {
-            if (-not ('NtBtClassicV1' -as [type])) { Add-Type -TypeDefinition $script:BtClassicSrc -Language CSharp }
+            if (-not ('NtBtClassicV1' -as [type])) { Add-NtType -Source $script:BtClassicSrc }
             $cl = New-Object System.Collections.ArrayList
             foreach ($line in [NtBtClassicV1]::Inquiry(6)) {
                 $p = $line.Split('|')

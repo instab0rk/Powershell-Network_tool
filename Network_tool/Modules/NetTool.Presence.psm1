@@ -134,7 +134,7 @@ function Update-NtPresence {
 # ============================================================================ uptime leaderboard
 
 if (-not ('NtUptimeV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 public static class NtUptimeV1 {
     // '1' where any line has a value ('0' or '1'), '.' elsewhere: the minutes the tool was running.
     public static string RunMask(string[] lines) {

@@ -1508,7 +1508,7 @@ public static class NtHeatV2
 
 function Initialize-NtHeat {
     if ('NtHeatV2' -as [type]) { return $true }
-    try { Add-Type -TypeDefinition $script:HeatSource -ReferencedAssemblies 'System.Drawing' -Language CSharp -ErrorAction Stop; $true }
+    try { Add-NtType -Source $script:HeatSource -References @('System.Drawing'); $true }
     catch { Write-NtLog -Level Error -Message ('Heat map helper: {0}' -f $_.Exception.Message); $false }
 }
 

@@ -329,7 +329,7 @@ function Get-NtNetInfo {
 }
 
 if (-not ('NtWlanV1' -as [type])) {
-    Add-Type -TypeDefinition @'
+    Add-NtType -Source @'
 using System;
 using System.Runtime.InteropServices;
 // Wi-Fi signal and channel straight from the WLAN API. Since Windows 11 24H2, netsh and the

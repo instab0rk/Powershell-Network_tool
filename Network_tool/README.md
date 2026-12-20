@@ -42,7 +42,9 @@ Mostly built on standard Windows and PowerShell commands:
 - **Ctrl+Enter** opens the Terminal tab, and pressing it again goes back to where you were. See "Terminal" below.
 - **Alt+Enter** switches between full screen and a window. Settings → WINDOW → "Start in" chooses how the tool opens: Windowed (the default, with the size and position it had last time) or Full screen.
 - **Esc** goes back, like Alt+Left. On the first page it asks whether you want to open Settings, minimize or exit. In text boxes, the address bar and the terminal, Esc keeps its usual meaning.
-- **Minimize** (`_`) and **close** (`X`) buttons sit at the right end of the top toolbar, also in full screen. Minimize goes to the taskbar, like any Windows program; Settings → WINDOW can send it to the tray instead. Close works like the window's own X: with "Close button keeps it running in the tray" on, the tool keeps running in the tray.
+- **The tool draws its own window frame:** the top toolbar is the title bar. Drag it to move the window, double-click it to maximize or restore, and drag the thin border to resize; snapping and Win+arrow keys keep working. Settings → WINDOW → "Use the Windows title bar" switches back to the normal frame (restart to apply).
+- **Colour themes** (Settings → WINDOW, or the tray menu) switch at once, without a restart.
+- **Minimize**, **maximize / restore** and **close** buttons sit at the right end of the top toolbar, next to the window title, also in full screen (there, maximize returns to the window). Minimize goes to the taskbar, like any Windows program; Settings → WINDOW can send it to the tray instead. Close works like the window's own X: with "Close button keeps it running in the tray" on, the tool keeps running in the tray.
 - **Ctrl+L → "performance report"** shows how much time the tool's timer spends per part, its CPU and memory use, and its handle and GDI counts. The report is also copied to the clipboard.
 - **Ctrl+Plus** / **Ctrl+Minus** make the whole interface bigger or smaller. This is saved, and also available in Settings → WINDOW → UI size.
 - **F1** shows all keyboard shortcuts.
@@ -153,6 +155,8 @@ Depending on your execution policy, you may need to allow the script to run.
 ```
 
 This builds `NetworkTool.exe`, which you can pin to the taskbar. See the warning at the top about execution policy. The exe unpacks the code to `%LOCALAPPDATA%\NetworkTool\app` and checks those files every time it starts.
+
+The tool's built-in C# helpers are compiled once and kept in `%LOCALAPPDATA%\NetworkTool\typecache`, so later starts are faster. A changed helper gets a new file. When the tool runs as administrator it compiles them in memory instead, because an elevated process should not load DLLs from a folder the user can write to. The file can be deleted at any time.
 
 The exe is built on your own PC; no prebuilt exe is published.
 

@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.8'
+$script:AppVersion = '1.0.4'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -684,11 +684,25 @@ $navGap5 = New-Object System.Windows.Forms.Panel
 $navGap5.Dock = [System.Windows.Forms.DockStyle]::Left
 $navGap5.Width = 4
 $navGap5.BackColor = $cBack
-$nav.Controls.AddRange(@($omniHost, $navGap2, $navNets, $navGap5, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+# full-screen note on the right of the address bar (only shown in full screen; click = window)
+$navFull = New-Object System.Windows.Forms.Label
+$navFull.Dock = [System.Windows.Forms.DockStyle]::Right
+$navFull.AutoSize = $true
+$navFull.Text = 'FULL SCREEN  -  Alt+Enter for a window'
+$navFull.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+$navFull.Padding = New-Object System.Windows.Forms.Padding(10, 6, 2, 0)
+$navFull.BackColor = $cBack
+$navFull.Cursor = [System.Windows.Forms.Cursors]::Hand
+$navFull.Visible = $false
+$navFull.Add_Click({ try { Set-FullScreen $false } catch { } })
+$nav.Controls.AddRange(@($omniHost, $navFull, $navGap2, $navNets, $navGap5, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+$navFull.Font = New-NtThemeFont 9 $true
+$navFull.ForeColor = Get-NtColor 'Sub'
 foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
 Set-NtThemeControl -Control $navNets; $navNets.Font = New-NtThemeFont 9; $navNets.TabStop = $false
 $navNets.Add_Click({ try { Show-KnownNetworks } catch { Write-GuiError 'Known networks' $_ } })
 $tooltip.SetToolTip($topoLive, 'Back to connected network')
+$tooltip.SetToolTip($navFull, 'The tool starts in full screen (Settings -> WINDOW). Alt+Enter or a click here switches to a normal window; Alt+Enter again goes back to full screen.')
 $tooltip.SetToolTip($navNets, 'Known networks: which are monitored and which are paused; start or pause monitoring per network')
 $tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: download and upload (pings, scans, lookups, speed tests and the speed-test web views), ' + 'the last minute as graphs, total this session, CPU, memory and open TCP connections. The button top right pauses / resumes all monitoring. ' + 'Run as administrator for an exact download / upload split; without it (shown with ~) the split follows the PC''s current traffic.'))
 $topoNets.BackColor = (Get-NtPalette)['Input']
@@ -759,19 +773,35 @@ function Update-FormFit {
     if ($strip.Height -ne $hs) { $strip.Height = $hs }
     if ($top.Height -ne $ht) { $top.Height = $ht }
     # banner needs ~2 lines of its font; the header is at least as tall as the assistant box
-    $bannerH = [int]($banner.Font.GetHeight() * 2.4)
+    $bannerH = [int]($banner.Font.GetHeight() * $(if ($script:UiCompact) { 1.5 } else { 2.4 }))
     $hh = [Math]::Max([int]$assistant.Height, $ht + $hs + $bannerH)
     if ($header.Height -ne $hh) { $header.Height = $hh }
 }
 
 # ------------------------------------------------------------------ UI scale
-# Scale = screen DPI x a factor from the window size (designed for about 1700 x 950 logical px),
-# so text stays readable from small laptops to 4K screens. Standard controls get scaled fonts,
+# Scale = screen DPI x a factor from the window size (designed for about 1700 x 950 logical px)
+# x your UI size (Settings / Ctrl+Plus / Ctrl+Minus), so text stays readable from small laptops
+# to 4K and ultrawide screens. Below about 1700 x 1000 logical px (e.g. 1920 x 1200 at 125 %)
+# the layout turns compact: smaller assistant and usage boxes, a one-line banner and tab
+# buttons without brackets, so the pages keep their room. Settings -> WINDOW can force either. Standard controls get scaled fonts,
 # sizes, margins and column widths (from their design values, remembered on first use);
 # custom-drawn pages zoom with Graphics.ScaleTransform.
 $script:UiBase = New-Object 'System.Collections.Generic.Dictionary[object,object]'
 $script:UiFonts = @{}
 $script:UiApplied = 0.0
+$script:UiCompact = $false
+$script:UiKey = ('{0}|{1}' -f $State.Settings['UiZoom'], $State.Settings['UiDensity'])
+# Ctrl+Plus / Ctrl+Minus: UI size in steps of 10 % (saved)
+function Set-UiZoom {
+    param([int]$Step)
+    $z = 100
+    try { $z = [int]$State.Settings['UiZoom'] } catch { }
+    $z = [Math]::Max(70, [Math]::Min(160, $z + $Step))
+    $State.Settings['UiZoom'] = $z
+    try { Save-NtAppSettings -State $State } catch { }
+    Update-UiScale -Force
+    $State.Summary = ('UI size {0} %  (Ctrl+Plus / Ctrl+Minus; Settings -> WINDOW)' -f $z)
+}
 
 function Get-UiFont {
     param([System.Drawing.Font]$Base, [double]$Scale)
@@ -832,11 +862,18 @@ function Update-UiScale {
     $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
     $stage.Bounds = New-Object System.Drawing.Rectangle([int](($cw - $sw) / 2), 0, $sw, $ch)
     $d = [double]$script:DpiScale
-    $f = [Math]::Min(($sw / $d) / 1700.0, ($ch / $d) / 950.0)
-    $f = [Math]::Max(0.85, [Math]::Min(1.6, $f))
-    $s = [Math]::Round($d * $f, 2)
-    if (-not $Force -and [Math]::Abs($s - $script:UiApplied) -lt 0.04) { return }
+    $lw = $sw / $d; $lh = $ch / $d
+    $f = [Math]::Min($lw / 1700.0, $lh / 950.0)
+    # never much smaller than Windows' own scaling: small screens get a compact layout instead
+    $f = [Math]::Max(0.92, [Math]::Min(1.6, $f))
+    $zoom = 1.0
+    try { $zoom = [Math]::Max(0.7, [Math]::Min(1.6, [double]$State.Settings['UiZoom'] / 100.0)) } catch { }
+    $s = [Math]::Round($d * $f * $zoom, 2)
+    $dens = [string]$State.Settings['UiDensity']
+    $compact = $(if ($dens -eq 'Compact') { $true } elseif ($dens -eq 'Comfortable') { $false } else { ($lw / $zoom) -lt 1700 -or ($lh / $zoom) -lt 1000 })
+    if (-not $Force -and [Math]::Abs($s - $script:UiApplied) -lt 0.04 -and $compact -eq $script:UiCompact) { return }
     $script:UiApplied = $s
+    $script:UiCompact = $compact
     Set-NtUiScale $s
     # suspend layout on every container while fonts and sizes change, then lay out once
     $boxes = New-Object System.Collections.ArrayList
@@ -845,8 +882,17 @@ function Update-UiScale {
     foreach ($b in $boxes) { $b.SuspendLayout() }
     try {
         Set-UiScaleOn $stage $s
-        $assistant.Size = New-Object System.Drawing.Size([int](380 * $s), [int](158 * $s))
-        $appUsage.Size = New-Object System.Drawing.Size([int](190 * $s), [int](158 * $s))
+        $hdr = $(if ($compact) { 0.74 } else { 1.0 })
+        $assistant.Size = New-Object System.Drawing.Size([int](380 * $s * $hdr), [int](158 * $s * $hdr))
+        $appUsage.Size = New-Object System.Drawing.Size([int](190 * $s * $hdr), [int](158 * $s * $hdr))
+        Set-NtTabStripCompact $compact
+        Update-NtTabStrip -Strip $strip
+        if ($compact) {
+            $banner.Text = '> NETWORK_TOOL'
+            $banner.Font = Get-UiFont $script:UiBase[$banner].Font ($s * 0.8)
+        } else {
+            $banner.Text = "> NETWORK_TOOL`r`n" + '  LAN recon terminal :: all your packets are belong to us'
+        }
     } finally {
         for ($i = $boxes.Count - 1; $i -ge 0; $i--) { $boxes[$i].ResumeLayout($false) }
         $stage.PerformLayout()
@@ -1856,9 +1902,11 @@ function Set-FullScreen {
         $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
         $form.Bounds = $scr.Bounds
         $form.ResumeLayout()
+        try { $navFull.Visible = $true } catch { }
         $State.Summary = 'Full screen - Alt+Enter goes back to the window'
     } else {
         $script:FullScreen = $false
+        try { $navFull.Visible = $false } catch { }
         $form.SuspendLayout()
         $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
         if ($null -ne $script:PreFull) {
@@ -2288,6 +2336,8 @@ $form.Add_Resize({
 $State.Hooks.SaveSettings = { Save-NtAppSettings -State $State; Update-NtSettingsUi }
 $State.Hooks.ApplySettings = {
     $set = $State.Settings
+    $uiKey = ('{0}|{1}' -f $set['UiZoom'], $set['UiDensity'])
+    if ($uiKey -ne $script:UiKey) { $script:UiKey = $uiKey; try { Update-UiScale -Force } catch { } }
     $State.ProbeHost = [string]$set.ProbeHost
     $chkAuto.Text = ('Auto-scan ({0} s)' -f $set.ScanInterval)
     if ([double]$set.SpeedTestHours -ne [double]$State.Sched.AppliedHours) {
@@ -2795,7 +2845,8 @@ $script:HotkeyHelp = @(
     'Ctrl+Tab      next tab (Windows default)',
     'Ctrl+L        address bar: search tabs, tools, settings, quick commands, devices, actions',
     'Alt+Left / Right   back / forward (also the mouse side buttons and < > in the address bar)',
-    'Alt+Enter     full screen on / off (remembered for the next start)',
+    'Alt+Enter     full screen on / off',
+    'Ctrl+Plus / Ctrl+Minus   bigger / smaller UI (saved; Settings -> WINDOW)',
     'Ctrl+Enter    Terminal tab (PowerShell) and back to where you were',
     '   in the terminal: Ctrl+N new tab, Ctrl+W close tab, Ctrl+Tab / Ctrl+Shift+Tab next / previous,',
     '   Tab complete, Up/Down history, Ctrl+C stop, Esc clear the line, cls clear, exit close',
@@ -3194,6 +3245,10 @@ $form.Add_KeyDown({
                     ([System.Windows.Forms.Keys]::D) { $tabs.SelectedTab = $pageInfo }
                     ([System.Windows.Forms.Keys]::F) { $tabs.SelectedTab = $pageInfo; $State.Info.Find.Focus(); $State.Info.Find.SelectAll() }
                     ([System.Windows.Forms.Keys]::M) { Hide-ToTray }
+                    ([System.Windows.Forms.Keys]::Oemplus) { Set-UiZoom 10 }
+                    ([System.Windows.Forms.Keys]::Add) { Set-UiZoom 10 }
+                    ([System.Windows.Forms.Keys]::OemMinus) { Set-UiZoom -10 }
+                    ([System.Windows.Forms.Keys]::Subtract) { Set-UiZoom -10 }
                     ([System.Windows.Forms.Keys]::R) { if ($tabs.SelectedTab -eq $pageInfo) { Edit-DeviceLabel } else { $handled = $false } }
                     default { $handled = $false }
                 }

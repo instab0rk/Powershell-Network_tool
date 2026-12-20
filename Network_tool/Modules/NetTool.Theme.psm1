@@ -241,6 +241,14 @@ function Enable-NtThemeTabs {
     $strip
 }
 
+# Compact tab buttons (small screens): no brackets around the names.
+$script:TabFmt = '[ {0} ]'
+function Set-NtTabStripCompact {
+    [CmdletBinding()]
+    param([bool]$On)
+    $script:TabFmt = $(if ($On) { '{0}' } else { '[ {0} ]' })
+}
+
 function Update-NtTabStrip {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Windows.Forms.FlowLayoutPanel]$Strip)
@@ -287,7 +295,7 @@ function Update-NtTabStrip {
             $map[$key] = $btn
             $Strip.Controls.Add($btn)
         }
-        $label = ('[ {0} ]' -f $pg.Text)
+        $label = ($script:TabFmt -f $pg.Text)
         if ($btn.Text -ne $label) { $btn.Text = $label }
         $isSel = [object]::ReferenceEquals($pg, $selected)
         $bg = $p['Node']; $fg = $p['Sub']
@@ -425,5 +433,5 @@ function Add-NtTextKeepScroll {
     } finally { [NtScrollV1]::Redraw($Box.Handle, $true); $Box.Invalidate() }
 }
 
-Export-ModuleMember -Function Test-NtTextAtBottom, Set-NtTextKeepScroll, Add-NtTextKeepScroll, Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
+Export-ModuleMember -Function Test-NtTextAtBottom, Set-NtTextKeepScroll, Add-NtTextKeepScroll, Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip, Set-NtTabStripCompact,
     Enable-NtThemeList, Invoke-NtDrawScanlines

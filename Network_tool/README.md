@@ -41,6 +41,7 @@ Mostly built on standard Windows and PowerShell commands:
 - Browser-like back and forward navigation between views.
 - **Ctrl+Enter** opens the Terminal tab, and pressing it again goes back to where you were. See "Terminal" below.
 - **Alt+Enter** switches between full screen and a window. By default the tool starts in full screen; turn that off in Settings → WINDOW, and it opens the way it was closed instead (size, position, maximized or full screen).
+- **Ctrl+Plus** / **Ctrl+Minus** make the whole interface bigger or smaller. This is saved, and also available in Settings → WINDOW → UI size.
 - **F1** shows all keyboard shortcuts.
 
 <img width="2027" height="1070" alt="Spotlight search (Ctrl+L)" src="https://github.com/user-attachments/assets/78ccc6b3-8a9d-4301-a0df-8a37c4129ac0" />
@@ -76,6 +77,12 @@ The first time, the tool asks before downloading the WebView2 components: a few 
 - Only `http://` and `https://` addresses can be typed in.
 - The browser has its own profile (cookies, history, saved logins) in `%LOCALAPPDATA%\NetworkTool\Browser`, separate from your normal Edge.
 - Like the terminal, it is something you use yourself, so pausing the monitoring does not close it.
+
+### Screen sizes
+
+The layout adapts to the screen and the Windows scaling. It is designed for about 1700 × 950 logical pixels; on bigger screens everything grows, and very wide screens get a centred 16:9 area.
+
+On smaller screens, under about 1700 × 1000 logical pixels, the layout turns compact: smaller assistant and usage boxes, a one-line banner and shorter tab buttons. For example, 1920 × 1200 at 125 % scaling is 1536 × 960 logical pixels. Text is never made much smaller than your Windows scaling. Settings → WINDOW → Layout can force Comfortable or Compact.
 
 ## Requirements
 

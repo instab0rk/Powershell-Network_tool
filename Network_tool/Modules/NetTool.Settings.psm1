@@ -89,6 +89,8 @@ function Get-NtDefaultSettings {
         WindowBounds     = ''
         WindowMode       = ''
         StartFullScreen  = $true
+        UiZoom           = 100
+        UiDensity        = 'Auto'
         MonitoredNetworks = ''
         PausedNetworks   = ''
         DashboardEnabled = $false
@@ -176,6 +178,8 @@ $script:Spec = @(
     @{ Key = 'DhcpPoolEnd'; Label = 'DHCP pool ends at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Section = 'WINDOW' },
     @{ Key = 'Theme'; Label = 'Colour theme (the tool restarts to apply it)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
+    @{ Key = 'UiZoom'; Label = 'UI size in % (also Ctrl+Plus / Ctrl+Minus; 100 = fitted to the screen and Windows scaling)'; Type = 'int'; Min = 70; Max = 160 },
+    @{ Key = 'UiDensity'; Label = 'Layout: Auto (compact header on smaller screens), Comfortable or Compact'; Type = 'choice'; Items = @('Auto', 'Comfortable', 'Compact') },
     @{ Key = 'StartFullScreen'; Label = 'Start in full screen (Alt+Enter switches; off = open the way it was closed)'; Type = 'bool' },
     @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },

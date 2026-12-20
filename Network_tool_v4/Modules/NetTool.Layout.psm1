@@ -16,6 +16,23 @@ function New-NtRect {
     [System.Drawing.Rectangle]::new([int]$X, [int]$Y, [int]$W, [int]$H)
 }
 
+# Your own details for a device (Edit details): @{ Label; Group; Room; Note } - empty strings when not set.
+function Get-NtUserDetails {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device)
+    $r = @{ Label = ''; Group = ''; Room = ''; Note = '' }
+    if ($null -eq $Device) { return $r }
+    try { $r.Label = [string](Get-NtDeviceLabel -State $State -Device $Device) } catch { }
+    try {
+        $ik = Get-NtInventoryKey $Device
+        if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory -and $State.Mon.Inventory.ContainsKey($ik)) {
+            $ie = $State.Mon.Inventory[$ik]
+            $r.Group = [string]$ie['Group']; $r.Room = [string]$ie['Room']; $r.Note = [string]$ie['Note']
+        }
+    } catch { }
+    $r
+}
+
 # Node = hashtable: Kind, Key, Rect, Title, Dim, Sub1, Sub2, ColorName, Alive, IsNew, Device, Tip
 function New-NtHostNode {
     [CmdletBinding()]
@@ -64,6 +81,25 @@ function New-NtHostNode {
     elseif ($intel.Vendor -ne '') { $sub2 = [string]$intel.Vendor }
     if ($Device.Role -ne 'Host' -and $intel.Type -eq '') { $sub2 = ('{0} | {1}' -f $Device.Role, $Device.Mac).TrimEnd([char[]]' |') }
 
+    # hover text: name, IP, vendor / type, then your own label, group, room and note
+    $tip = New-Object System.Collections.ArrayList
+    [void]$tip.Add($title)
+    [void]$tip.Add(([string]$Device.IP + $(if ([string]$Device.Mac -ne '') { '   ' + [string]$Device.Mac } else { '' })))
+    $vt = ('{0} {1}' -f $intel.Vendor, $intel.Type).Trim()
+    if ($vt -ne '') { [void]$tip.Add($vt) }
+    $ud = Get-NtUserDetails -State $State -Device $Device
+    $mine = @()
+    if ($ud.Label -ne '' -and $ud.Label -ne $title) { $mine += ('Label: ' + $ud.Label) }
+    if ($ud.Group -ne '') { $mine += ('Group: ' + $ud.Group) }
+    if ($ud.Room -ne '') { $mine += ('Room:  ' + $ud.Room) }
+    if ($ud.Note -ne '') {
+        $nt = $ud.Note; if ($nt.Length -gt 200) { $nt = $nt.Substring(0, 199) + '...' }
+        $mine += ('Note:  ' + (($nt -replace "`r", '') -replace "`n", "`n       "))
+    }
+    if ($mine.Count -gt 0) { [void]$tip.Add(''); foreach ($m in $mine) { [void]$tip.Add($m) } }
+    [void]$tip.Add('')
+    [void]$tip.Add('Click for details, right-click for actions')
+
     @{
         Kind      = 'Host'
         Key       = [string]$Device.IP
@@ -77,7 +113,7 @@ function New-NtHostNode {
         IsNew     = [bool]$Device.IsNew
         Icon      = $(try { Get-NtDeviceIcon -State $State -Device $Device -Intel $intel } catch { '' })
         Device    = $Device
-        Tip       = ('{0}{1}{2}{3}{4}' -f $title, "`n", $Device.IP, "`n", ('{0} {1}' -f $intel.Vendor, $intel.Type).Trim())
+        Tip       = (@($tip) -join "`n")
     }
 }
 
@@ -123,20 +159,18 @@ function Get-NtNodeDetail {
     $intel = Get-NtHostIntel -State $State -Device $d
 
     $lines = New-Object System.Collections.ArrayList
+    # your own details first (right-click -> Edit details)
+    $ud = Get-NtUserDetails -State $State -Device $d
+    [void]$lines.Add('MY DETAILS (right-click the device -> Edit details)')
+    [void]$lines.Add(('Label:      {0}' -f $(if ($ud.Label -ne '') { $ud.Label } else { '-' })))
+    [void]$lines.Add(('Group:      {0}' -f $(if ($ud.Group -ne '') { $ud.Group } else { '-' })))
+    [void]$lines.Add(('Room:       {0}' -f $(if ($ud.Room -ne '') { $ud.Room } else { '-' })))
+    if ($ud.Note -ne '') {
+        $first = $true
+        foreach ($nl in ($ud.Note -split "`r?`n")) { [void]$lines.Add(('{0}{1}' -f $(if ($first) { 'Note:       ' } else { '            ' }), $nl)); $first = $false }
+    } else { [void]$lines.Add('Note:       -') }
+    [void]$lines.Add('')
     [void]$lines.Add(('Role:       {0}' -f $d.Role))
-    $userLabel = Get-NtDeviceLabel -State $State -Device $d
-    if ($userLabel -ne '') { [void]$lines.Add(('Label:      {0}' -f $userLabel)) }
-    try {
-        $ik = Get-NtInventoryKey $d
-        if ($null -ne $State.Mon -and $State.Mon.Inventory.ContainsKey($ik)) {
-            $ie = $State.Mon.Inventory[$ik]
-            $gr = @()
-            if ([string]$ie['Group'] -ne '') { $gr += ('group ' + [string]$ie['Group']) }
-            if ([string]$ie['Room'] -ne '') { $gr += ('room ' + [string]$ie['Room']) }
-            if ($gr.Count -gt 0) { [void]$lines.Add(('Group/room: {0}' -f ($gr -join ', '))) }
-            if ([string]$ie['Note'] -ne '') { [void]$lines.Add(('My note:    {0}' -f [string]$ie['Note'])) }
-        }
-    } catch { }
     [void]$lines.Add(('Name:       {0}' -f $name))
     if ([string]$disp.Note -ne '') { [void]$lines.Add(('Note:       {0}' -f $disp.Note)) }
     $others = [string](Get-NtProp $entry 'Others' '')
@@ -302,4 +336,4 @@ function Find-NtNode {
     $null
 }
 
-Export-ModuleMember -Function New-NtRect, New-NtHostNode, Get-NtNodeDetail, Update-NtLayout, Find-NtNode
+Export-ModuleMember -Function Get-NtUserDetails, New-NtRect, New-NtHostNode, Get-NtNodeDetail, Update-NtLayout, Find-NtNode

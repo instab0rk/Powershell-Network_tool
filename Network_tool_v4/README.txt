@@ -795,3 +795,10 @@ POE WATCH (Tools -> PoE power, Settings -> POE WATCH)
   settings) checks it every few minutes and alerts when a port stops delivering power (a camera
   or access point went dark), reports a fault, or the switch is near its power budget.
   Only scan and read switches you own.
+
+TOPOLOGY: HOVER AND RIGHT-CLICK
+  Hovering a device on the map shows its name, IP / MAC, vendor and type, and your own label,
+  group, room and note. Right-click a device for the same menu as in LAN details (rename, edit
+  details, pin, Wake-on-LAN, port scan, trace path, LAN speed test, capture, copy IP, Connect to,
+  online / offline alerts). The panel on the right starts with a MY DETAILS block (label, group,
+  room, note) for the clicked device.

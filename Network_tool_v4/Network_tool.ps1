@@ -499,6 +499,8 @@ $notify.Add_DoubleClick({ try { Show-FromTray } catch { } })
 $tooltip = New-Object System.Windows.Forms.ToolTip
 $tooltip.BackColor = $cNode
 $tooltip.ForeColor = $cText
+$tooltip.AutoPopDelay = 20000          # device hover text (with your notes) stays up long enough to read
+$tooltip.InitialDelay = 400
 
 # retro terminal look: restyle every control, owner-draw the tabs
 Set-NtThemeControl -Control $form
@@ -1234,6 +1236,31 @@ $canvas.Add_MouseMove({
     } catch { Write-GuiError 'MouseMove' $_ }
 })
 
+# right-click a device on the map: the same menu as in LAN details
+function Show-TopoDeviceMenu {
+    param($Node, [System.Drawing.Point]$At)
+    $script:MenuRow = $null
+    if ($null -eq $Node -or $null -eq $Node.Device -or [string]$Node.Key -eq '') { return }
+    $ip = [string]$Node.Key
+    $row = $null
+    foreach ($r in @(Get-NtInfoRows -State $State)) { if ([string]$r.IP -eq $ip) { $row = $r; break } }
+    if ($null -eq $row) { return }
+    $script:MenuRow = $row
+    $infoMenu.Show($canvas, $At)
+}
+$infoMenu.Add_Closed({
+    param($sender, $e)
+    # the click handler of a menu item runs after Closed: clear the map's device a moment later
+    try {
+        if ($null -ne $script:MenuRow) {
+            $t = New-Object System.Windows.Forms.Timer
+            $t.Interval = 300
+            $t.Add_Tick({ param($ts2, $te) try { $ts2.Stop(); $ts2.Dispose() } catch { }; if (-not $infoMenu.Visible) { $script:MenuRow = $null } })
+            $t.Start()
+        }
+    } catch { }
+})
+
 $canvas.Add_MouseClick({
     param($sender, $e)
     try {
@@ -1246,6 +1273,7 @@ $canvas.Add_MouseClick({
         $details.Text = $ts.LastDetail
         $canvas.Invalidate()
         $statsPanel.Invalidate()
+        if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right -and $null -ne $ts.Selected) { Show-TopoDeviceMenu $ts.Selected $e.Location }
     } catch { Write-GuiError 'MouseClick' $_ }
 })
 
@@ -1645,7 +1673,9 @@ $mon.Wifi.ScanNets.Add_Click({
 
 # ---- LAN details: double-click a row to give the device your own name
 Add-Type -AssemblyName Microsoft.VisualBasic
+$script:MenuRow = $null          # set while the device menu is opened from the topology map
 function Get-SelectedInfoRow {
+    if ($null -ne $script:MenuRow) { return $script:MenuRow }
     $item = $null
     if ($State.Info.List.SelectedItems.Count -gt 0) { $item = $State.Info.List.SelectedItems[0] }
     if ($null -eq $item) { return $null }
@@ -1704,6 +1734,7 @@ $miWatchOff = New-Object System.Windows.Forms.ToolStripMenuItem('Alert me when i
 $State.Info.List.ContextMenuStrip = $infoMenu
 $infoMenu.Add_Opening({
     try {
+        if ($infoMenu.SourceControl -eq $State.Info.List) { $script:MenuRow = $null }
         $r = Get-SelectedInfoRow
         $wst = Get-NtDeviceWatch -State $State -Device $(if ($null -ne $r) { $r.Device } else { $null })
         $miWatchOn.Checked = [bool]$wst.On
@@ -1717,6 +1748,7 @@ $miWatchOff.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWa
 $State.Info.List.Add_MouseDown({
     param($sender, $e)
     try {
+        $script:MenuRow = $null
         if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) {
             $hit = $sender.HitTest($e.Location)
             if ($null -ne $hit.Item) { $sender.SelectedItems.Clear(); $hit.Item.Selected = $true }

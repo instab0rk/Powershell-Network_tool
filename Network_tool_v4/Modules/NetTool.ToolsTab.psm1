@@ -48,7 +48,73 @@ $script:ToolList = @(
     @('vpn', 'VPN leak test'),
     @('ipplan', 'IP planner'),
     @('router', 'Router info'),
-    @('bt', 'Bluetooth scan')
+    @('bt', 'Bluetooth scan'),
+    @('cmds', 'Quick commands')
+)
+
+# Quick commands. M: cmd | ps. C: command with {T} (target) and {X} (extra). In: what Target takes
+# ('' none, host, host? optional, url, name = text with spaces, free = whole command). X: label of
+# the extra box ('' = not used), XR: allowed extra, XD: default extra. Ad: needs administrator.
+# Cf: ask first (text of the question).
+$script:QuickCmds = @(
+    @{ G = 'IP';   N = 'ipconfig /all - addresses, DNS, DHCP, MAC of every adapter'; M = 'cmd'; C = 'ipconfig /all'; In = '' },
+    @{ G = 'IP';   N = 'ipconfig /flushdns - clear the DNS cache'; M = 'cmd'; C = 'ipconfig /flushdns'; In = '' },
+    @{ G = 'IP';   N = 'ipconfig /displaydns - what is in the DNS cache'; M = 'cmd'; C = 'ipconfig /displaydns'; In = '' },
+    @{ G = 'IP';   N = 'ipconfig /release + /renew - new DHCP lease'; M = 'cmd'; C = 'ipconfig /release && ipconfig /renew'; In = ''; Cf = 'This drops the network connection for a few seconds while Windows asks the router for a new address. Continue?' },
+    @{ G = 'IP';   N = 'ipconfig /registerdns - re-register this PC in DNS (domain)'; M = 'cmd'; C = 'ipconfig /registerdns'; In = ''; Ad = $true },
+    @{ G = 'IP';   N = 'Get-NetIPConfiguration - short IP overview'; M = 'ps'; C = 'Get-NetIPConfiguration -Detailed'; In = '' },
+    @{ G = 'IP';   N = 'Get-NetAdapter - adapters, status, link speed'; M = 'ps'; C = 'Get-NetAdapter | Sort-Object Status, Name | Format-Table -AutoSize Name, InterfaceDescription, Status, LinkSpeed, MacAddress, MediaType'; In = '' },
+    @{ G = 'IP';   N = 'netsh interface ipv4 show config'; M = 'cmd'; C = 'netsh interface ipv4 show config'; In = '' },
+    @{ G = 'IP';   N = 'getmac /v - MAC addresses'; M = 'cmd'; C = 'getmac /v /fo list'; In = '' },
+    @{ G = 'IP';   N = 'arp -a - neighbours (IP -> MAC)'; M = 'cmd'; C = 'arp -a'; In = '' },
+    @{ G = 'IP';   N = 'route print - routing table'; M = 'cmd'; C = 'route print'; In = '' },
+    @{ G = 'DNS';  N = 'nslookup - look up a name (optional: DNS server)'; M = 'cmd'; C = 'nslookup {T} {X}'; In = 'host'; X = 'DNS server'; XR = '^[A-Za-z0-9\.\-:]*$' },
+    @{ G = 'DNS';  N = 'Resolve-DnsName - any record type (A, AAAA, MX, TXT, CNAME, NS, SRV, PTR)'; M = 'ps'; C = "Resolve-DnsName -Name '{T}' -Type {X} -ErrorAction Continue | Format-Table -AutoSize -Wrap"; In = 'host'; X = 'Type'; XR = '^[A-Za-z]{1,6}$'; XD = 'A' },
+    @{ G = 'DNS';  N = 'Get-DnsClientServerAddress - DNS servers per adapter'; M = 'ps'; C = 'Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddresses } | Format-Table -AutoSize InterfaceAlias, ServerAddresses'; In = '' },
+    @{ G = 'Test'; N = 'ping - 4 pings (optional: count)'; M = 'cmd'; C = 'ping -n {X} {T}'; In = 'host'; X = 'Count'; XR = '^\d{1,4}$'; XD = '4' },
+    @{ G = 'Test'; N = 'ping -t - ping until Stop'; M = 'cmd'; C = 'ping -t {T}'; In = 'host' },
+    @{ G = 'Test'; N = 'tracert -d - route to a host'; M = 'cmd'; C = 'tracert -d -w 1000 {T}'; In = 'host' },
+    @{ G = 'Test'; N = 'pathping - route with loss per hop (takes 1-2 min)'; M = 'cmd'; C = 'pathping -n -q 25 {T}'; In = 'host' },
+    @{ G = 'Test'; N = 'Test-NetConnection - is a TCP port open? (e.g. 443, 3389, 445)'; M = 'ps'; C = "Test-NetConnection -ComputerName '{T}' -Port {X} -InformationLevel Detailed -WarningAction Continue"; In = 'host'; X = 'Port'; XR = '^\d{1,5}$'; XD = '443' },
+    @{ G = 'Test'; N = 'curl -I - HTTP headers of a web address'; M = 'cmd'; C = 'curl.exe -sS -I -L --max-time 15 "{T}"'; In = 'url' },
+    @{ G = 'Test'; N = 'nbtstat -A - NetBIOS name of an IP'; M = 'cmd'; C = 'nbtstat -A {T}'; In = 'host' },
+    @{ G = 'Test'; N = 'w32tm - time difference to a time server'; M = 'cmd'; C = 'w32tm /stripchart /computer:{T} /samples:5 /dataonly'; In = 'host?'; TD = 'time.windows.com' },
+    @{ G = 'Conn'; N = 'netstat -ano - all connections with process ID'; M = 'cmd'; C = 'netstat -ano'; In = '' },
+    @{ G = 'Conn'; N = 'netstat -e -s - traffic and error counters'; M = 'cmd'; C = 'netstat -e -s'; In = '' },
+    @{ G = 'Conn'; N = 'netsh winhttp show proxy - system proxy'; M = 'cmd'; C = 'netsh winhttp show proxy'; In = '' },
+    @{ G = 'WiFi'; N = 'netsh wlan show interfaces - current Wi-Fi'; M = 'cmd'; C = 'netsh wlan show interfaces'; In = '' },
+    @{ G = 'WiFi'; N = 'netsh wlan show profiles - saved Wi-Fi networks'; M = 'cmd'; C = 'netsh wlan show profiles'; In = '' },
+    @{ G = 'WiFi'; N = 'Saved Wi-Fi password - your own saved profile (Target = Wi-Fi name)'; M = 'cmd'; C = 'netsh wlan show profile name="{T}" key=clear'; In = 'name'; Ad = $true },
+    @{ G = 'WiFi'; N = 'netsh wlan show drivers - what the Wi-Fi card supports'; M = 'cmd'; C = 'netsh wlan show drivers'; In = '' },
+    @{ G = 'WiFi'; N = 'netsh wlan show wlanreport - Wi-Fi report (HTML, last 3 days)'; M = 'cmd'; C = 'netsh wlan show wlanreport && start "" "%ProgramData%\Microsoft\Windows\WlanReport\wlan-report-latest.html"'; In = ''; Ad = $true },
+    @{ G = 'PC';   N = 'hostname + whoami /all - user, groups, privileges'; M = 'cmd'; C = 'hostname && whoami /all'; In = '' },
+    @{ G = 'PC';   N = 'systeminfo - Windows version, uptime, hotfixes'; M = 'cmd'; C = 'systeminfo'; In = '' },
+    @{ G = 'PC';   N = 'query user - who is logged on'; M = 'cmd'; C = 'query user'; In = '' },
+    @{ G = 'PC';   N = 'tasklist /svc - processes and their services'; M = 'cmd'; C = 'tasklist /svc'; In = '' },
+    @{ G = 'PC';   N = 'net use - mapped network drives'; M = 'cmd'; C = 'net use'; In = '' },
+    @{ G = 'PC';   N = 'net share - folders this PC shares'; M = 'cmd'; C = 'net share'; In = '' },
+    @{ G = 'PC';   N = 'w32tm /query /status - time sync status'; M = 'cmd'; C = 'w32tm /query /status'; In = '' },
+    @{ G = 'Dom';  N = 'gpresult /r - applied group policies'; M = 'cmd'; C = 'gpresult /r'; In = '' },
+    @{ G = 'Dom';  N = 'dsregcmd /status - Entra ID (Azure AD) / domain join'; M = 'cmd'; C = 'dsregcmd /status'; In = '' },
+    @{ G = 'Dom';  N = 'klist - Kerberos tickets'; M = 'cmd'; C = 'klist'; In = '' },
+    @{ G = 'Dom';  N = 'nltest /dsgetdc - domain controller in use (optional: domain)'; M = 'cmd'; C = 'nltest /dsgetdc:{T}'; In = 'host?' },
+    @{ G = 'Dom';  N = 'net user /domain - account: locked, password expiry (Target = user)'; M = 'cmd'; C = 'net user {T} /domain'; In = 'name?'; TD = '%USERNAME%' },
+    @{ G = 'Own';  N = 'Custom command (cmd.exe)'; M = 'cmd'; C = '{T}'; In = 'free' },
+    @{ G = 'Own';  N = 'Custom command (PowerShell)'; M = 'ps'; C = '{T}'; In = 'free' }
+)
+
+# Windows consoles for the "Open" row (all built into Windows).
+$script:QuickApps = @(
+    @('Network connections', 'ncpa.cpl'),
+    @('Network settings', 'ms-settings:network'),
+    @('Device Manager', 'devmgmt.msc'),
+    @('Services', 'services.msc'),
+    @('Event Viewer', 'eventvwr.msc'),
+    @('Firewall', 'wf.msc'),
+    @('Proxy / Internet options', 'inetcpl.cpl'),
+    @('Computer management', 'compmgmt.msc'),
+    @('Resource Monitor', 'resmon.exe'),
+    @('Remote desktop', 'mstsc.exe')
 )
 
 # ============================================================================ small control helpers
@@ -276,6 +342,72 @@ function Stop-NtToolJob {
 
 function Test-NtToolJob { param([string]$JobKey) $script:Jobs.ContainsKey($JobKey) }
 
+# ============================================================================ quick commands (GUI side)
+
+function Get-NtQuickCmd {
+    param($Ui)
+    $i = [int]$Ui.Cmd.SelectedIndex
+    if ($i -lt 0 -or $i -ge $script:QuickCmds.Count) { return $null }
+    $script:QuickCmds[$i]
+}
+
+# Builds the command line from the chosen command and the boxes; $null (with a message) when the
+# input is missing or contains characters that could start another command.
+function Get-NtQuickCommandLine {
+    param($Ui)
+    $q = Get-NtQuickCmd $Ui
+    if ($null -eq $q) { return $null }
+    $t = ([string]$Ui.Target.Text).Trim()
+    $x = ([string]$Ui.Extra.Text).Trim()
+    $in = [string]$q.In
+    if ($t -eq '' -and [string]$q.TD -ne '') { $t = [string]$q.TD }
+    $bad = ''
+    switch ($in) {
+        'host'  { if ($t -eq '') { $bad = 'Type a host name or IP address in Target.' } elseif ($t -notmatch '^[A-Za-z0-9\.\-:_%\[\]]+$') { $bad = 'Target should be a host name or IP address.' } }
+        'host?' { if ($t -ne '' -and $t -notmatch '^[A-Za-z0-9\.\-:_%\[\]]+$') { $bad = 'Target should be a host name or IP address (or empty).' } }
+        'url'   {
+            if ($t -eq '') { $bad = 'Type a web address in Target.' }
+            else {
+                if ($t -notmatch '^https?://') { $t = 'https://' + $t }
+                if ($t -match '[\s"&|<>^]') { $bad = 'The web address contains characters that are not allowed here.' }
+            }
+        }
+        'name'  { if ($t -eq '') { $bad = 'Type the name in Target.' } elseif ($t -match '["&|<>^%]') { $bad = 'Target contains characters that are not allowed here.' } }
+        'name?' { if ($t -match '["&|<>^]') { $bad = 'Target contains characters that are not allowed here.' } }
+        'free'  { if ($t -eq '') { $bad = 'Type the command in Target.' } }
+    }
+    if ($bad -eq '' -and [string]$q.X -ne '') {
+        if ($x -eq '' -and [string]$q.XD -ne '') { $x = [string]$q.XD }
+        if ($x -ne '' -and [string]$q.XR -ne '' -and $x -notmatch [string]$q.XR) { $bad = ('{0} is not valid.' -f $q.X) }
+    }
+    if ($bad -ne '') { Add-NtToolOutput 'cmds' $bad; return $null }
+    $cmd = ([string]$q.C).Replace('{T}', $t).Replace('{X}', $x).Trim()
+    @{ Mode = [string]$q.M; Command = $cmd; Admin = [bool]$q.Ad; Confirm = [string]$q.Cf }
+}
+
+# Shows what the chosen command needs in Target / Extra.
+function Update-NtQuickHint {
+    param($Ui)
+    $q = Get-NtQuickCmd $Ui
+    if ($null -eq $q) { return }
+    $need = switch ([string]$q.In) {
+        'host'  { 'Target: host name or IP' }
+        'host?' { 'Target: optional' + $(if ([string]$q.TD -ne '') { ' (empty = ' + $q.TD + ')' } else { '' }) }
+        'url'   { 'Target: web address' }
+        'name'  { 'Target: name' }
+        'name?' { 'Target: optional' + $(if ([string]$q.TD -ne '') { ' (empty = ' + $q.TD + ')' } else { '' }) }
+        'free'  { 'Target: the whole command' }
+        default { 'No input needed' }
+    }
+    if ([string]$q.X -ne '') { $need += ('   {0}: {1}' -f $q.X, $(if ([string]$q.XD -ne '') { 'optional, default ' + $q.XD } else { 'optional' })) }
+    if ($q.Ad) { $need += '   (needs administrator)' }
+    $shown = ([string]$q.C).Replace('{T}', '<target>').Replace('{X}', '<extra>')
+    $Ui.Hint.Text = ('{0}      runs: {1}' -f $need, $shown)
+    $Ui.Target.Enabled = ([string]$q.In -ne '')
+    $Ui.Extra.Enabled = ([string]$q.X -ne '')
+    $Ui.ExtraLabel.Text = $(if ([string]$q.X -ne '') { [string]$q.X } else { 'Extra' })
+}
+
 # ============================================================================ actions
 
 function Invoke-NtToolAction {
@@ -424,6 +556,27 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'cmds' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'cmds'; return }
+            if ($Action -like 'open:*') {
+                $what = $Action.Substring(5)
+                try { Start-Process $what } catch { Add-NtToolOutput 'cmds' ('ERROR: could not open {0}: {1}' -f $what, $_.Exception.Message) }
+                return
+            }
+            $line = Get-NtQuickCommandLine $ui
+            if ($null -eq $line) { return }
+            if ([string]$line.Confirm -ne '') {
+                $ans = [System.Windows.Forms.MessageBox]::Show([string]$line.Confirm, 'Quick commands', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+            if (Test-NtToolJob 'cmds') { Add-NtToolOutput 'cmds' 'A command is still running - press Stop first.'; return }
+            if ($ui.Out.TextLength -gt 0) { Add-NtToolOutput 'cmds' '' }
+            $prompt = '>'
+            if ($line.Mode -eq 'ps') { $prompt = 'PS>' }
+            Add-NtToolOutput 'cmds' ('{0} {1}   [{2}]' -f $prompt, $line.Command, (Get-Date).ToString('HH:mm:ss'))
+            if ($line.Admin -and -not (Test-NtIsAdmin)) { Add-NtToolOutput 'cmds' '(this one needs administrator rights - use "Restart as administrator" in the tray menu if it fails)' }
+            Start-NtToolJob 'cmds' $Key 'Invoke-NtToolCommand' @{ Mode = $line.Mode; Command = $line.Command }
         }
         'bt' {
             if ($Action -eq 'stop') { Stop-NtToolJob 'bt'; return }
@@ -1059,6 +1212,33 @@ function New-NtToolsTab {
     $u = New-NtToolPanel 'vpn' 'VPN leak test' 'With your VPN connected: checks that web traffic, IPv6 and DNS lookups really leave through the VPN and not through your own ISP (identified via the router).'
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'vpn' 'run')))
     $script:UI['vpn'] = $u
+
+    # ---- Quick commands
+    $u = New-NtToolPanel 'cmds' 'Quick commands' 'Everyday Windows network and IT commands (ipconfig, nslookup, ping, tracert, netstat, netsh, gpresult, dsregcmd ...) with the output here. Pick a command, fill in Target if it asks for one, press Run or Enter.' 3
+    $u.Cmd = New-NtTCombo -Items @($script:QuickCmds | ForEach-Object { [string]$_.N }) -Width 470
+    $u.Cmd.MaxDropDownItems = 25
+    $u.Target = New-NtTBox '' 230
+    $u.ExtraLabel = New-NtTLabel 'Extra'
+    $u.Extra = New-NtTBox '' 110
+    $u.Bars[0].Controls.AddRange(@($u.Cmd, (New-NtTLabel 'Target'), $u.Target, $u.ExtraLabel, $u.Extra, (New-NtTButton 'Run' 'cmds' 'run'), (New-NtTButton 'Stop' 'cmds' 'stop')))
+    $u.Hint = New-NtTLabel ''
+    $u.Bars[1].Controls.Add($u.Hint)
+    $u.Bars[2].WrapContents = $true
+    $u.Bars[2].Height = 66
+    $u.Bars[2].Controls.Add((New-NtTLabel 'Open'))
+    foreach ($a in $script:QuickApps) { $u.Bars[2].Controls.Add((New-NtTButton ([string]$a[0]) 'cmds' ('open:' + [string]$a[1]))) }
+    $u.Cmd.Add_SelectedIndexChanged({ try { Update-NtQuickHint $script:UI['cmds'] } catch { } })
+    $enter = {
+        param($sender, $e)
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+            $e.SuppressKeyPress = $true
+            try { Invoke-NtToolAction -Key 'cmds' -Action 'run' } catch { Add-NtToolOutput 'cmds' ('ERROR: ' + $_.Exception.Message) }
+        }
+    }
+    $u.Target.Add_KeyDown($enter)
+    $u.Extra.Add_KeyDown($enter)
+    $script:UI['cmds'] = $u
+    Update-NtQuickHint $u
 
     # ---- Bluetooth scan
     $u = New-NtToolPanel 'bt' 'Bluetooth scan' 'Listens for Bluetooth devices around this PC and flags suspicious ones: pop-up spam attacks (Flipper Zero and similar), hacking gadgets, trackers that follow you (AirTag, Tile, SmartTag) and look-alikes of devices paired with this PC. Read-only: it never connects or pairs.'

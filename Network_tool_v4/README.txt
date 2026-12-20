@@ -526,3 +526,27 @@ DATA PER NETWORK (Data\Networks)
   folder" (Health tab) opens the current network's folder.
   Upgrading: the first time, the existing files in Data are moved into the
   folder of the network the PC is on at that moment.
+
+QUICK COMMANDS (Tools)
+  Everyday Windows network / IT commands with their output in the tool. Pick one,
+  fill in Target (host, IP, web address or name) when asked, press Run or Enter.
+  Stop ends long ones (ping -t, pathping, tracert). The line under the boxes shows
+  what the command needs and the exact command that runs.
+  IP:     ipconfig /all, /flushdns, /displaydns, /release + /renew (asks first),
+          /registerdns, Get-NetIPConfiguration, Get-NetAdapter, netsh ipv4 config,
+          getmac, arp -a, route print
+  DNS:    nslookup (optional server), Resolve-DnsName (A/AAAA/MX/TXT/SRV/...),
+          DNS servers per adapter
+  Test:   ping, ping -t, tracert, pathping, Test-NetConnection (TCP port), curl -I
+          (HTTP headers), nbtstat -A, w32tm time offset
+  Conn:   netstat -ano, netstat -e -s, WinHTTP proxy
+  Wi-Fi:  current Wi-Fi, saved profiles, saved password of a profile (admin),
+          driver capabilities, wlanreport (admin, opens the HTML report)
+  PC:     whoami /all, systeminfo, query user, tasklist /svc, net use, net share,
+          time sync status
+  Domain: gpresult /r, dsregcmd /status, klist, nltest /dsgetdc, net user /domain
+  Custom: any cmd.exe or PowerShell command line.
+  "Open" row: Network connections, Network settings, Device Manager, Services,
+  Event Viewer, Firewall, Internet options, Computer management, Resource
+  Monitor, Remote desktop.
+  Commands marked "needs administrator" only work when the tool runs as admin.

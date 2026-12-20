@@ -637,6 +637,55 @@ function Invoke-NtToolWalk {
 
 # ============================================================================ packet capture (pktmon)
 
+# ============================================================================ quick commands
+# Runs one command line (cmd.exe) or PowerShell snippet and streams its output. cmd output is read
+# in the console code page so letters like ae/oe/aa come out right. Stop kills the whole process tree.
+function Invoke-NtToolCommand {
+    [CmdletBinding()]
+    param($Sync, [string]$Mode = 'cmd', [string]$Command = '')
+    $t0 = Get-Date
+    if ($Mode -eq 'ps') {
+        try {
+            $sb = [scriptblock]::Create($Command)
+            & $sb 2>&1 | Out-String -Stream -Width 240 | ForEach-Object { Write-NtToolLine $Sync ([string]$_) }
+        } catch { Write-NtToolLine $Sync ('ERROR: ' + $_.Exception.Message) }
+        Write-NtToolLine $Sync ('(done in {0:0.0} s)' -f ((Get-Date) - $t0).TotalSeconds)
+        return
+    }
+    $p = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $psi.Arguments = '/d /s /c "(' + $Command + ') 2>&1"'
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.CreateNoWindow = $true
+        try { $psi.StandardOutputEncoding = [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) } catch { }
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $task = $p.StandardOutput.ReadLineAsync()
+        $stopped = $false
+        while ($true) {
+            if ($Sync.Cancel) {
+                $stopped = $true
+                try { & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $p.Id 2>&1 | Out-Null } catch { }
+                break
+            }
+            if ($task.Wait(200)) {
+                $line = $task.Result
+                if ($null -eq $line) { break }
+                Write-NtToolLine $Sync $line
+                $task = $p.StandardOutput.ReadLineAsync()
+            }
+        }
+        $code = ''
+        try { if ($p.WaitForExit(3000)) { $code = [string]$p.ExitCode } } catch { }
+        $sec = ((Get-Date) - $t0).TotalSeconds
+        if ($stopped) { Write-NtToolLine $Sync ('(stopped after {0:0.0} s)' -f $sec) }
+        else { Write-NtToolLine $Sync ('(exit code {0}, {1:0.0} s)' -f $code, $sec) }
+    } catch { Write-NtToolLine $Sync ('ERROR: ' + $_.Exception.Message) }
+    finally { if ($null -ne $p) { try { $p.Dispose() } catch { } } }
+}
+
 function Test-NtIsAdmin {
     try {
         $p = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
@@ -1439,6 +1488,6 @@ function Invoke-NtToolRouterInfo {
     Write-NtToolLine $Sync 'Tips: keep the firmware updated (check the maker''s site for your model), change the default admin password, and turn off remote administration and WPS if you do not use them.'
 }
 
-Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
+Export-ModuleMember -Function Invoke-NtToolCommand, Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
     Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
     Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing, Get-NtHttpText, Invoke-NtToolVpnLeak, Invoke-NtToolRouterInfo

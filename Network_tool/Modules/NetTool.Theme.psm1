@@ -333,6 +333,8 @@ function Enable-NtThemeList {
             $sel = $e.Item.Selected
             $bg = $p['Node']; $fg = $p['Text']
             if ($sel) { $bg = $p['Text']; $fg = $p['Back'] }
+            # a colour in the item's Tag colours its first column (severity, status)
+            elseif ($e.ColumnIndex -eq 0 -and $e.Item.Tag -is [System.Drawing.Color]) { $fg = $e.Item.Tag }
             $b = New-Object System.Drawing.SolidBrush($bg)
             try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
             $rect = [System.Drawing.Rectangle]::new(($e.Bounds.X + 4), $e.Bounds.Y, ($e.Bounds.Width - 6), $e.Bounds.Height)

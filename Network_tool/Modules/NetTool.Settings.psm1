@@ -19,7 +19,7 @@ function Get-NtDefaultSettings {
         SubscribedDown   = 0
         SubscribedUp     = 0
         PingTargets      = 'router, 1.1.1.1, 8.8.8.8, google.com'
-        MinimizeToTray   = $true
+        TrayOnMinimize   = $false
         CloseToTray      = $true
         StartWithWindows = $false
         DesktopNotify    = $true
@@ -88,9 +88,13 @@ function Get-NtDefaultSettings {
         LastUpdateCheck  = ''
         WindowBounds     = ''
         WindowMode       = ''
-        StartFullScreen  = $true
+        StartWindowMode  = 'Windowed'
+        NotifyAsked      = $false
         UiZoom           = 100
         UiDensity        = 'Auto'
+        SecWatch         = $true
+        IntelAutoUpdate  = $false
+        IntelLastUpdate  = ''
         MonitoredNetworks = ''
         PausedNetworks   = ''
         DashboardEnabled = $false
@@ -176,29 +180,40 @@ $script:Spec = @(
     @{ Section = 'IP PLANNER (your router''s DHCP range, last number of the address; 0 = estimate)' },
     @{ Key = 'DhcpPoolStart'; Label = 'DHCP pool starts at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Key = 'DhcpPoolEnd'; Label = 'DHCP pool ends at .'; Type = 'int'; Min = 0; Max = 254 },
+    @{ Section = 'SECURITY AUDIT' },
+    @{ Key = 'SecWatch'; Label = 'Watch network settings (new IPv6 router, changed DNS / DHCP / router) and unknown devices - local checks only'; Type = 'bool' },
+    @{ Key = 'IntelAutoUpdate'; Label = 'Update the intel lists once a day (fixed public lists; nothing about the LAN is sent)'; Type = 'bool' },
     @{ Section = 'WINDOW' },
     @{ Key = 'Theme'; Label = 'Colour theme (the tool restarts to apply it)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
     @{ Key = 'UiZoom'; Label = 'UI size in % (also Ctrl+Plus / Ctrl+Minus; 100 = fitted to the screen and Windows scaling)'; Type = 'int'; Min = 70; Max = 160 },
     @{ Key = 'UiDensity'; Label = 'Layout: Auto (compact header on smaller screens), Comfortable or Compact'; Type = 'choice'; Items = @('Auto', 'Comfortable', 'Compact') },
-    @{ Key = 'StartFullScreen'; Label = 'Start in full screen (Alt+Enter switches; off = open the way it was closed)'; Type = 'bool' },
-    @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
+    @{ Key = 'StartWindowMode'; Label = 'Start in (Windowed = the size and place it had; Alt+Enter switches any time)'; Type = 'choice'; Items = @('Windowed', 'Full screen') },
+    @{ Key = 'TrayOnMinimize'; Label = 'Minimize to the tray instead of the taskbar'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },
     @{ Key = 'StartWithWindows'; Label = 'Start with Windows (minimized to the tray)'; Type = 'bool' },
-    @{ Section = 'DESKTOP NOTIFICATIONS' },
-    @{ Key = 'DesktopNotify'; Label = 'Show Windows notifications for alerts'; Type = 'bool' },
-    @{ Key = 'DesktopMinLevel'; Label = 'Minimum level for notifications'; Type = 'choice'; Items = @('info', 'warn', 'bad') },
+    @{ Section = 'NOTIFICATIONS' },
+    @{ Key = 'DesktopNotify'; Label = 'Show Windows notifications (pop-ups) for alerts'; Type = 'bool' },
+    @{ Key = 'DesktopMinLevel'; Label = 'Minimum level for pop-ups'; Type = 'choice'; Items = @('info', 'warn', 'bad') },
     @{ Key = 'QuietEnabled'; Label = 'Quiet hours (no pop-ups or phone alerts, except critical)'; Type = 'bool' },
     @{ Key = 'QuietFrom'; Label = 'Quiet from (HH:mm)'; Type = 'time' },
     @{ Key = 'QuietTo'; Label = 'Quiet until (HH:mm)'; Type = 'time' },
-    @{ Section = 'ALERT TYPES (desktop and phone)' },
-    @{ Key = 'Cat_Outages'; Label = 'Outages (router / internet / DNS)'; Type = 'bool' },
-    @{ Key = 'Cat_Devices'; Label = 'Devices joining, leaving, moving'; Type = 'bool' },
-    @{ Key = 'Cat_Security'; Label = 'Security and network checks'; Type = 'bool' },
-    @{ Key = 'Cat_Services'; Label = 'Service checks'; Type = 'bool' },
-    @{ Key = 'Cat_Wifi'; Label = 'Wi-Fi (signal, roaming, evil twin)'; Type = 'bool' },
-    @{ Key = 'Cat_Adapters'; Label = 'Network adapters (link speed, errors)'; Type = 'bool' },
-    @{ Key = 'Cat_Changes'; Label = 'Configuration changes (public IP, gateway, DNS...)'; Type = 'bool' },
-    @{ Section = 'PHONE / REMOTE ALERTS' },
+    @{ Key = 'Cat_Outages'; Label = 'Alerts about: outages (router / internet / DNS)'; Type = 'bool' },
+    @{ Key = 'Cat_Devices'; Label = 'Alerts about: devices joining, leaving, moving'; Type = 'bool' },
+    @{ Key = 'Cat_Security'; Label = 'Alerts about: security and network checks'; Type = 'bool' },
+    @{ Key = 'Cat_Services'; Label = 'Alerts about: service checks'; Type = 'bool' },
+    @{ Key = 'Cat_Wifi'; Label = 'Alerts about: Wi-Fi (signal, roaming, evil twin)'; Type = 'bool' },
+    @{ Key = 'Cat_Adapters'; Label = 'Alerts about: network adapters (link speed, errors)'; Type = 'bool' },
+    @{ Key = 'Cat_Changes'; Label = 'Alerts about: configuration changes (public IP, gateway, DNS...)'; Type = 'bool' },
+    @{ Key = 'PortWatchAlerts'; Label = 'Alert when a known device opens a new port (e.g. a camera suddenly offers Telnet)'; Type = 'bool' },
+    @{ Key = 'SpikeAlerts'; Label = 'Alert when there are 5+ lag spikes within 10 minutes'; Type = 'bool' },
+    @{ Key = 'MutedGroups'; Label = 'No join / leave alerts for these groups (comma separated, e.g. Guests, IoT)'; Type = 'text'; Width = 300 },
+    @{ Key = 'VpnWatch'; Label = 'Show VPN status and country in the status bar, alert when the VPN connects / drops'; Type = 'bool' },
+    @{ Key = 'WeeklyReport'; Label = 'Weekly report: summary of the last 7 days to Discord / ntfy (also Data\Networks\<network>\weekly-reports.log)'; Type = 'bool' },
+    @{ Key = 'WeeklyDay'; Label = 'Weekly report day'; Type = 'choice'; Items = @('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') },
+    @{ Key = 'WeeklyTime'; Label = 'Weekly report at (HH:mm)'; Type = 'time' },
+    @{ Key = 'DailySummary'; Label = 'Daily summary of yesterday to Discord / ntfy'; Type = 'bool' },
+    @{ Key = 'DailySummaryTime'; Label = 'Daily summary at (HH:mm)'; Type = 'time' },
+    @{ Section = 'NOTIFICATIONS: PHONE (Discord / ntfy)' },
     @{ Key = 'DiscordWebhook'; Label = 'Discord webhook URL'; Type = 'text'; Width = 520 },
     @{ Key = 'NtfyUrl'; Label = 'ntfy topic URL (e.g. https://ntfy.sh/your-secret-topic)'; Type = 'text'; Width = 420 },
     @{ Key = 'NtfyToken'; Label = 'ntfy access token (optional)'; Type = 'secret'; Width = 300 },
@@ -219,9 +234,6 @@ $script:Spec = @(
     @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
     @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
     @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
-    @{ Section = 'SECURITY WATCH' },
-    @{ Key = 'PortWatchAlerts'; Label = 'Alert when a known device opens a new port (e.g. a camera suddenly offers Telnet)'; Type = 'bool' },
-    @{ Key = 'VpnWatch'; Label = 'Show VPN status and country in the status bar, alert when the VPN connects / drops'; Type = 'bool' },
     @{ Section = 'NEW NETWORKS' },
     @{ Key = 'AskOnNewNetwork'; Label = 'Start paused on networks the tool has not monitored before (press start once to remember a network; a pause is remembered per network too)'; Type = 'bool' },
     @{ Section = 'UPDATES (GitHub)' },
@@ -243,21 +255,11 @@ $script:Spec = @(
     @{ Key = 'SyslogPort'; Label = 'UDP port (514 is the standard)'; Type = 'int'; Min = 1; Max = 65535 },
     @{ Key = 'SyslogAlertLevel'; Label = 'Alert from level (0 emergency ... 3 error, 4 warning, 7 debug)'; Type = 'int'; Min = 0; Max = 7 },
     @{ Key = 'SyslogAllowFrom'; Label = 'Accept logs from the router and also from (IP addresses, comma separated; others are ignored)'; Type = 'text'; Width = 260 },
-    @{ Section = 'DEVICE GROUPS / LAG SPIKES' },
-    @{ Key = 'MutedGroups'; Label = 'No join / leave alerts for these groups (comma separated, e.g. Guests, IoT)'; Type = 'text'; Width = 300 },
-    @{ Key = 'SpikeAlerts'; Label = 'Alert when there are 5+ lag spikes within 10 minutes'; Type = 'bool' },
     @{ Section = 'AIKO (assistant)' },
     @{ Key = 'AikoQuiet'; Label = 'Quiet AIKO: only speaks up about warnings, problems and speed tests'; Type = 'bool' },
     @{ Key = 'AikoGreeting'; Label = 'Morning greeting with how the night went'; Type = 'bool' },
     @{ Section = 'OTHER SUBNETS / VLANS (scanned by ping through the router; no MAC addresses)' },
-    @{ Key = 'ExtraSubnets'; Label = 'Extra ranges, comma separated (e.g. 192.168.20.0/24, 10.0.30.0/24; /22 - /30)'; Type = 'text'; Width = 380 },
-    @{ Section = 'WEEKLY REPORT (to Discord / ntfy above, and Data\Networks\<network>\weekly-reports.log)' },
-    @{ Key = 'WeeklyReport'; Label = 'Send a summary of the last 7 days once a week'; Type = 'bool' },
-    @{ Key = 'WeeklyDay'; Label = 'Day'; Type = 'choice'; Items = @('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') },
-    @{ Key = 'WeeklyTime'; Label = 'Send at (HH:mm)'; Type = 'time' },
-    @{ Section = 'DAILY SUMMARY' },
-    @{ Key = 'DailySummary'; Label = 'Send a summary of yesterday every day'; Type = 'bool' },
-    @{ Key = 'DailySummaryTime'; Label = 'Send at (HH:mm)'; Type = 'time' }
+    @{ Key = 'ExtraSubnets'; Label = 'Extra ranges, comma separated (e.g. 192.168.20.0/24, 10.0.30.0/24; /22 - /30)'; Type = 'text'; Width = 380 }
 )
 
 function New-NtSetRow {
@@ -381,21 +383,18 @@ function New-NtSettingsTab {
 
 # Extra words people might type for a setting (matched against "section key label").
 $script:SetWords = @{
-    'DESKTOP NOTIFICATIONS' = 'notifications notification popup pop-up toast balloon alerts windows'
-    'ALERT TYPES'           = 'alerts notifications categories types what to alert'
-    'PHONE / REMOTE ALERTS' = 'phone push notifications alerts mobile remote'
+    'NOTIFICATIONS'         = 'notifications notification popup pop-up toast balloon alerts windows categories types what to alert quiet report summary weekly daily spikes groups mute port watch vpn'
+    'NOTIFICATIONS: PHONE'  = 'phone push notifications alerts mobile remote discord ntfy'
     'PHONE DASHBOARD'       = 'phone mobile web page dashboard browser'
     'HOME ASSISTANT / MQTT' = 'home assistant mqtt smart home prometheus grafana'
     'BLUETOOTH WATCH'       = 'bluetooth ble tracker airtag flipper'
     'OTHER SUBNETS / VLANS' = 'vlan subnet range network extra iot guest'
-    'WEEKLY REPORT'         = 'report summary weekly week'
-    'DAILY SUMMARY'         = 'report summary daily day'
     'IP PLANNER'            = 'dhcp pool range addresses'
     'WINDOW'                = 'window appearance look tray startup'
     'GENERAL'               = 'general basic'
     'Theme'                 = 'colour color theme dark light night amber green blue cyan red white synthwave solarized nord dracula paper look appearance'
     'StartWithWindows'      = 'autostart startup boot login launch'
-    'MinimizeToTray'        = 'tray background hide minimise'
+    'TrayOnMinimize'        = 'tray background hide minimise'
     'CloseToTray'           = 'tray background exit quit close'
     'QuietEnabled'          = 'quiet hours do not disturb night silent mute'
     'SubscribedDown'        = 'plan subscription isp contract internet speed'
@@ -407,7 +406,6 @@ $script:SetWords = @{
     'NtfyUrl'               = 'ntfy push'
     'CertWarnDays'          = 'certificate ssl tls https domain expiry expire'
     'ROUTER LOGS'           = 'syslog router log logs remote logging'
-    'DEVICE GROUPS / LAG SPIKES' = 'group groups mute muted spikes lag latency jitter'
     'AIKO'                  = 'aiko assistant character mascot quiet greeting talk chatty'
     'PingTargets'           = 'ping graph targets latency'
 }

@@ -40,11 +40,48 @@ Mostly built on standard Windows and PowerShell commands:
 - **Ctrl+L** opens a Spotlight-style search for tabs, tools, settings and actions.
 - Browser-like back and forward navigation between views.
 - **Ctrl+Enter** opens the Terminal tab, and pressing it again goes back to where you were. See "Terminal" below.
-- **Alt+Enter** switches between full screen and a window. By default the tool starts in full screen; turn that off in Settings → WINDOW, and it opens the way it was closed instead (size, position, maximized or full screen).
+- **Alt+Enter** switches between full screen and a window. Settings → WINDOW → "Start in" chooses how the tool opens: Windowed (the default, with the size and position it had last time) or Full screen.
+- **Esc** goes back, like Alt+Left. On the first page it asks whether you want to open Settings, minimize or exit. In text boxes, the address bar and the terminal, Esc keeps its usual meaning.
+- **Minimize** (`_`) and **close** (`X`) buttons sit at the right end of the top toolbar, also in full screen. Minimize goes to the taskbar, like any Windows program; Settings → WINDOW can send it to the tray instead. Close works like the window's own X: with "Close button keeps it running in the tray" on, the tool keeps running in the tray.
+- **Ctrl+L → "performance report"** shows how much time the tool's timer spends per part, its CPU and memory use, and its handle and GDI counts. The report is also copied to the clipboard.
 - **Ctrl+Plus** / **Ctrl+Minus** make the whole interface bigger or smaller. This is saved, and also available in Settings → WINDOW → UI size.
 - **F1** shows all keyboard shortcuts.
 
 <img width="2027" height="1070" alt="Spotlight search (Ctrl+L)" src="https://github.com/user-attachments/assets/78ccc6b3-8a9d-4301-a0df-8a37c4129ac0" />
+
+### Security tab
+
+**Run security audit** runs every check in one go and gives a score out of 100. The findings are sorted worst first, each with why it matters and what to do. Changes since the last audit on the same network are listed at the top as NEW or FIXED. The last 30 audits per network are kept in `Data\security\audits`, and **Export report...** saves an HTML report.
+
+What it checks (read-only; nothing logs in, guesses passwords or changes settings):
+
+- **This PC:** firewall, network profile, SMBv1, Remote Desktop and Network Level Authentication, sharing on public networks, antivirus, LLMNR and NetBIOS name answers, WPAD, Remote Registry and similar services, shared folders, and firewall rules that let anything in.
+- **Wi-Fi:** the security of your network (Open, WEP, WPA/TKIP, WPA2, WPA3), WPS switched on, protected management frames, and a network with your name but weaker security nearby (evil twin). Needs Location permission on Windows 11.
+- **Devices:** risky services such as Telnet, ADB, the Docker API, FTP, VNC and open databases; login pages over plain HTTP; expired or weak certificates and old TLS on web admin pages; UPnP port forwards on the router.
+- **Known vulnerabilities:** device makers and models (from UPnP, mDNS and web banners) compared with CISA's list of actively exploited vulnerabilities, endoflife.date and, optionally, the full CVE list.
+- **DNS:** genuine answers, typo redirects, DNSSEC validation, DNS-rebinding protection.
+- **Approved devices:** approve the devices you know (right-click in LAN details, or "Approve all current devices"), and unknown ones show up in the audit and as an alert after a scan. Devices with random (private) MAC addresses are pointed out.
+- **Network settings watch:** every 2 minutes the tool compares what the network hands out with the settings you accepted: a new or second IPv6 router (rogue router advertisement), changed DNS servers, another DHCP server, a different router MAC. Changes raise an alert. Use **Accept network settings** when a change is expected.
+- **Reputation:** your public IP address and this PC's internet connections compared with block lists.
+
+#### Intel lists: nothing about your LAN leaves the PC
+
+The vulnerability and block lists are downloaded into `Data\intel` and compared on this PC. Nothing about your devices, models, firmware or addresses is sent anywhere.
+
+- Downloads happen only when you press **Update intel lists**, or once a day if you turn that on (Settings → SECURITY AUDIT).
+- Each download is a plain HTTPS GET of a fixed address with no search terms, only from the hosts below, and only if the list changed since last time. Each file is checked for the expected format before it is used.
+- The only online lookups during an audit are fixed test names: `dnssec-failed.org` for DNSSEC, and a `nip.io` name with a fixed private address for rebinding. Neither contains anything about your network.
+
+| List | Source | Used for |
+|---|---|---|
+| Known exploited vulnerabilities | CISA (cisa.gov) | devices with vulnerabilities attackers use |
+| End-of-life dates | endoflife.date | products and versions without updates |
+| DROP (IPv4 and IPv6) | Spamhaus (spamhaus.org) | hijacked and criminal networks |
+| Botnet C2 servers | abuse.ch Feodo Tracker | connections to botnet servers |
+| Level 1 | FireHOL (GitHub) | well-known attackers |
+| Full CVE list (optional) | CVEProject cvelistV5 (GitHub) | published vulnerabilities naming your models |
+
+The full CVE list is a large download (several hundred MB) and takes a while to read. Only a small index is kept, and the download itself is deleted. Each list has its own terms of use; see the providers' sites.
 
 ### Terminal
 
@@ -83,6 +120,10 @@ The first time, the tool asks before downloading the WebView2 components: a few 
 The layout adapts to the screen and the Windows scaling. It is designed for about 1700 × 950 logical pixels; on bigger screens everything grows, and very wide screens get a centred 16:9 area.
 
 On smaller screens, under about 1700 × 1000 logical pixels, the layout turns compact: smaller assistant and usage boxes, a one-line banner and shorter tab buttons. For example, 1920 × 1200 at 125 % scaling is 1536 × 960 logical pixels. Text is never made much smaller than your Windows scaling. Settings → WINDOW → Layout can force Comfortable or Compact.
+
+### Notifications
+
+On the first start the tool asks once whether to show Windows notifications (pop-ups) for alerts, and remembers the answer. Everything about notifications is in Settings → NOTIFICATIONS: pop-ups and their minimum level, quiet hours, which kinds of alerts you get, port-watch, lag-spike and VPN alerts, and the weekly and daily summaries. Phone notifications (Discord, ntfy) are under NOTIFICATIONS: PHONE.
 
 ## Requirements
 

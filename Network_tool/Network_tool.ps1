@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.9'
+$script:AppVersion = '1.0.10'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -194,10 +194,10 @@ if (-not $StartMinimized -and $null -eq $script:SplashExe) {
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
 $modNo = 0
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update', 'Terminal', 'Browser') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update', 'Terminal', 'Browser', 'SecIntel', 'Security', 'SecurityTab') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     $modNo++
-    Set-SplashText ('loading {0} ({1} of 38)...' -f $m.ToLower(), $modNo)
+    Set-SplashText ('loading {0} ({1} of 41)...' -f $m.ToLower(), $modNo)
     if (-not (Test-Path -LiteralPath $p)) { Close-Splash; throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
@@ -242,6 +242,9 @@ $State.Runspaces = @{
     Wifi    = (New-NtRunspace)
     History = (New-NtRunspace)
     Checks  = (New-NtRunspace)
+    Security = (New-NtRunspace)
+    SecIntel = (New-NtRunspace)
+    SecWatch = (New-NtRunspace)
     Mdns    = (New-NtRunspace)
     Route   = (New-NtRunspace)
     Bt      = (New-NtRunspace)
@@ -387,9 +390,24 @@ $form.BackColor = $cBack
 $top = New-Object System.Windows.Forms.FlowLayoutPanel
 $top.Dock = [System.Windows.Forms.DockStyle]::Top
 $top.Height = 38
-$top.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 0)
+$top.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 0)
 $top.BackColor = $cNode
 
+# One look for the whole top bar: buttons of the same height and padding (width follows the
+# text), check boxes centred on the buttons, the same gaps everywhere.
+function New-ToolbarButton {
+    param([string]$Text, [int]$Gap = 8)
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text = $Text
+    $b.AutoSize = $true
+    $b.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $b.MinimumSize = New-Object System.Drawing.Size(0, 26)
+    $b.Padding = New-Object System.Windows.Forms.Padding(8, 0, 8, 0)
+    $b.Margin = New-Object System.Windows.Forms.Padding($Gap, 0, 0, 0)
+    $b.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+    $b.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+    $b
+}
 function New-ToolbarCheck {
     param([string]$Text, [bool]$Checked)
     $c = New-Object System.Windows.Forms.CheckBox
@@ -397,28 +415,17 @@ function New-ToolbarCheck {
     $c.AutoSize = $true
     $c.Checked = $Checked
     $c.ForeColor = $cText
-    $c.Margin = New-Object System.Windows.Forms.Padding(12, 5, 0, 0)
+    $c.Margin = New-Object System.Windows.Forms.Padding(14, 4, 0, 0)
     $c
 }
 
-$btnScan = New-Object System.Windows.Forms.Button
-$btnScan.Text = 'Scan now'
-$btnScan.Width = 80
-$btnScan.FlatStyle = [System.Windows.Forms.FlatStyle]::System
+$btnScan = New-ToolbarButton 'Scan now' 0
 $chkAuto  = New-ToolbarCheck ('Auto-scan ({0} s)' -f $State.Settings.ScanInterval) $true
 $chkSweep = New-ToolbarCheck 'Ping sweep' (-not $NoSweep)
 $chkPub   = New-ToolbarCheck 'Public IP' (-not $NoPublicIP)
 $chkPause = New-ToolbarCheck 'Pause scans during web tests' $true
-$btnExport = New-Object System.Windows.Forms.Button
-$btnExport.Text = 'Export PNG'
-$btnExport.Width = 90
-$btnExport.FlatStyle = [System.Windows.Forms.FlatStyle]::System
-$btnExport.Margin = New-Object System.Windows.Forms.Padding(12, 3, 0, 0)
-$btnKeys = New-Object System.Windows.Forms.Button
-$btnKeys.Text = 'Shortcuts (F1)'
-$btnKeys.AutoSize = $true
-$btnKeys.FlatStyle = [System.Windows.Forms.FlatStyle]::System
-$btnKeys.Margin = New-Object System.Windows.Forms.Padding(8, 3, 0, 0)
+$btnExport = New-ToolbarButton 'Export PNG' 18
+$btnKeys = New-ToolbarButton 'Shortcuts (F1)' 8
 $btnKeys.Add_Click({ try { Show-Hotkeys } catch { } })
 $top.Controls.AddRange(@($btnScan, $chkAuto, $chkSweep, $chkPub, $chkPause, $btnExport, $btnKeys))
 
@@ -530,6 +537,7 @@ $pageCmds = New-NtQuickCmdsTab -State $State
 $pageConns = New-NtConnsTab -State $State
 $pageTerm = New-NtTerminalTab -State $State
 $pageBrowser = New-NtBrowserTab -State $State
+$pageSec = New-NtSecurityTab -State $State -DataDir $dataDir
 
 # web tabs (Edge / WebView2)
 
@@ -550,7 +558,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageTools, $pageCmds, $pageConns, $pageTerm, $pageBrowser, $pageSettings, $pageLog))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSec, $pageTools, $pageCmds, $pageConns, $pageTerm, $pageBrowser, $pageSettings, $pageLog))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)
@@ -610,7 +618,7 @@ $banner.Text = "> NETWORK_TOOL`r`n" + '  LAN recon terminal :: all your packets 
 
 $headerLeft = New-Object System.Windows.Forms.Panel
 $headerLeft.BackColor = $cBack
-$headerLeft.Controls.AddRange(@($banner, $strip, $top))   # Fill control first
+$headerLeft.Controls.AddRange(@($banner, $strip))   # Fill control first
 
 $header = New-Object System.Windows.Forms.Panel
 $header.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -633,6 +641,28 @@ $header.Add_Resize({
     try { Update-HeaderLayout } catch { Write-GuiError 'Header layout' $_ }
 })
 $stage.Controls.Add($header)
+# full-width top bar: the toolbar, and minimize / close at the right end (above the assistant;
+# also in full screen, where Windows' own buttons are hidden)
+$topBar = New-Object System.Windows.Forms.Panel
+$topBar.Dock = [System.Windows.Forms.DockStyle]::Top
+$topBar.Height = 38
+$topBar.BackColor = $cNode
+$top.Dock = [System.Windows.Forms.DockStyle]::Fill
+$winBox = New-Object System.Windows.Forms.FlowLayoutPanel
+$winBox.Dock = [System.Windows.Forms.DockStyle]::Right
+$winBox.AutoSize = $true
+$winBox.WrapContents = $false
+$winBox.Padding = New-Object System.Windows.Forms.Padding(0, 6, 8, 0)
+$winBox.BackColor = $cNode
+$winMin = New-ToolbarButton '-' 0
+$winClose = New-ToolbarButton 'X' 6
+foreach ($b in @($winMin, $winClose)) { $b.MinimumSize = New-Object System.Drawing.Size(34, 26) }
+$winBox.Controls.AddRange(@($winMin, $winClose))
+$topBar.Controls.AddRange(@($top, $winBox))
+foreach ($b in @($winMin, $winClose)) { Set-NtThemeControl -Control $b; $b.Font = $btnScan.Font; $b.TabStop = $false }
+$winMin.Add_Click({ try { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized } catch { } })
+$winClose.Add_Click({ try { $form.Close() } catch { } })
+$stage.Controls.Add($topBar)
 Update-HeaderLayout
 $assistant.BringToFront()
 
@@ -695,14 +725,19 @@ $navFull.BackColor = $cBack
 $navFull.Cursor = [System.Windows.Forms.Cursors]::Hand
 $navFull.Visible = $false
 $navFull.Add_Click({ try { Set-FullScreen $false } catch { } })
-$nav.Controls.AddRange(@($omniHost, $navFull, $navGap2, $navNets, $navGap5, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+$navGap7 = New-Object System.Windows.Forms.Panel
+$navGap7.Dock = [System.Windows.Forms.DockStyle]::Right
+$navGap7.Width = 6
+$navGap7.BackColor = $cBack
+$nav.Controls.AddRange(@($omniHost, $navGap7, $navFull, $navGap2, $navNets, $navGap5, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+
 $navFull.Font = New-NtThemeFont 9 $true
 $navFull.ForeColor = Get-NtColor 'Sub'
 foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
 Set-NtThemeControl -Control $navNets; $navNets.Font = New-NtThemeFont 9; $navNets.TabStop = $false
 $navNets.Add_Click({ try { Show-KnownNetworks } catch { Write-GuiError 'Known networks' $_ } })
 $tooltip.SetToolTip($topoLive, 'Back to connected network')
-$tooltip.SetToolTip($navFull, 'The tool starts in full screen (Settings -> WINDOW). Alt+Enter or a click here switches to a normal window; Alt+Enter again goes back to full screen.')
+$tooltip.SetToolTip($navFull, 'Full screen. Alt+Enter or a click here switches to a normal window; Alt+Enter again goes back to full screen. Settings -> WINDOW: start in full screen.')
 $tooltip.SetToolTip($navNets, 'Known networks: which are monitored and which are paused; start or pause monitoring per network')
 $tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: download and upload (pings, scans, lookups, speed tests and the speed-test web views), ' + 'the last minute as graphs, total this session, CPU, memory and open TCP connections. The button top right pauses / resumes all monitoring. ' + 'Run as administrator for an exact download / upload split; without it (shown with ~) the split follows the PC''s current traffic.'))
 $topoNets.BackColor = (Get-NtPalette)['Input']
@@ -711,10 +746,13 @@ $topoNets.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
 $topoNets.Font = New-NtThemeFont 10.5
 $topoNets.TabStop = $false
 $tooltip.SetToolTip($topoNets, 'Network shown in Topology, LAN details, Device timeline, Health and Events (saved networks are read-only)')
-$tooltip.SetToolTip($navBack, 'Back (Alt+Left, mouse back button)')
+$tooltip.SetToolTip($navBack, 'Back (Alt+Left, Esc, mouse back button)')
+$tooltip.SetToolTip($winMin, 'Minimize (to the taskbar; Settings -> WINDOW can send it to the tray instead)')
+$tooltip.SetToolTip($winClose, 'Close (like the window''s X: keeps running in the tray if that is switched on in Settings)')
 $tooltip.SetToolTip($navFwd, 'Forward (Alt+Right, mouse forward button)')
 $stage.Controls.Add($nav)
 $stage.Controls.SetChildIndex($nav, $stage.Controls.GetChildIndex($header))   # docked under the header
+$stage.Controls.SetChildIndex($topBar, $stage.Controls.Count - 1)                # and the top bar above everything
 
 $omniList = New-Object System.Windows.Forms.ListBox
 $omniList.Visible = $false
@@ -760,21 +798,22 @@ $script:FitKey = ''
 function Update-FormFit {
     $s = Get-NtUiScale
     $avail = [Math]::Max(200, [int]$headerLeft.ClientSize.Width - 4)
-    $key = ('{0}|{1:F3}|{2}' -f $avail, $s, $strip.Controls.Count)
+    $availTop = [Math]::Max(200, [int]$topBar.ClientSize.Width - [int]$winBox.Width - 4)
+    $key = ('{0}|{1}|{2:F3}|{3}' -f $avail, $availTop, $s, $strip.Controls.Count)
     foreach ($b in $strip.Controls) { $key += '|' + $b.Text }
     if ($key -eq $script:FitKey) { return }
     $script:FitKey = $key
     $strip.WrapContents = $true
     $top.WrapContents = $true
     $hs = [int]$strip.GetPreferredSize((New-Object System.Drawing.Size($avail, 0))).Height
-    $ht = [int]$top.GetPreferredSize((New-Object System.Drawing.Size($avail, 0))).Height
+    $ht = [int]$top.GetPreferredSize((New-Object System.Drawing.Size($availTop, 0))).Height
     $hs = [Math]::Max([int](30 * $s), $hs + [int](3 * $s))
     $ht = [Math]::Max([int](38 * $s), $ht + [int](2 * $s))
     if ($strip.Height -ne $hs) { $strip.Height = $hs }
-    if ($top.Height -ne $ht) { $top.Height = $ht }
+    if ($topBar.Height -ne $ht) { $topBar.Height = $ht }
     # banner needs ~2 lines of its font; the header is at least as tall as the assistant box
     $bannerH = [int]($banner.Font.GetHeight() * $(if ($script:UiCompact) { 1.5 } else { 2.4 }))
-    $hh = [Math]::Max([int]$assistant.Height, $ht + $hs + $bannerH)
+    $hh = [Math]::Max([int]$assistant.Height, $hs + $bannerH)
     if ($header.Height -ne $hh) { $header.Height = $hh }
 }
 
@@ -1454,6 +1493,7 @@ function Invoke-PauseSweep {
     # does a command you run in the Terminal tab (it runs inside this process)
     if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
     try { if (Test-NtTerminalBusy) { return } } catch { }
+    try { if (Test-NtSecBusy) { return } } catch { }
     $script:PauseSweepAt = (Get-Date).AddSeconds(10)
     [void](Close-NtHttpPool -Paused $true)
     try { [GC]::Collect(); [GC]::WaitForPendingFinalizers() } catch { }
@@ -2263,7 +2303,7 @@ if ($miStartup.Checked) { try { Set-StartWithWindows $true } catch { } }
 [void]$trayMenu.Items.Add($miStartup)
 $miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
 $miMinTray.CheckOnClick = $true
-$miMinTray.Checked = [bool]$State.Settings.MinimizeToTray
+$miMinTray.Checked = [bool]$State.Settings.TrayOnMinimize
 [void]$trayMenu.Items.Add($miMinTray)
 $miCloseTray = New-Object System.Windows.Forms.ToolStripMenuItem('Close button keeps it running in the tray')
 $miCloseTray.CheckOnClick = $true
@@ -2323,7 +2363,7 @@ $miStartup.Add_CheckedChanged({
         Save-NtAppSettings -State $State; Update-NtSettingsUi
     } catch { Write-GuiError 'Start with Windows' $_ }
 })
-$miMinTray.Add_CheckedChanged({ try { $State.Settings.MinimizeToTray = [bool]$miMinTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
+$miMinTray.Add_CheckedChanged({ try { $State.Settings.TrayOnMinimize = [bool]$miMinTray.Checked; Save-NtAppSettings -State $State; Update-NtSettingsUi } catch { } })
 $miExit.Add_Click({ try { $script:ReallyExit = $true; $form.Close() } catch { } })
 
 $form.Add_Resize({
@@ -2344,7 +2384,7 @@ $State.Hooks.ApplySettings = {
         $State.Sched.AppliedHours = [double]$set.SpeedTestHours
         $State.Sched.NextAutoSpeed = (Get-Date).AddHours([double]$set.SpeedTestHours)
     }
-    $miMinTray.Checked = [bool]$set.MinimizeToTray
+    $miMinTray.Checked = [bool]$set.TrayOnMinimize
     $miCloseTray.Checked = [bool]$set.CloseToTray
     if ($miStartup.Checked -ne [bool]$set.StartWithWindows) { $miStartup.Checked = [bool]$set.StartWithWindows }
     $State.Mon.NotifyOn = [bool]$set.DesktopNotify
@@ -2558,6 +2598,7 @@ $miTrace = $infoMenu.Items.Add('Trace path (Path tab)')
 $miPerf = $infoMenu.Items.Add('LAN speed test against this device')
 $miCap = $infoMenu.Items.Add('Capture this device''s traffic')
 $miCopyIp = $infoMenu.Items.Add('Copy IP address')
+$miApprove = $infoMenu.Items.Add('Approve device (Security: known on this network)')
 # "Connect to" submenu: the usual ways into a device, and quick checks with the IP filled in
 $miConnect = New-Object System.Windows.Forms.ToolStripMenuItem('Connect to')
 $script:ConnectItems = @(
@@ -2588,6 +2629,8 @@ $infoMenu.Add_Opening({
         $miWatchOff.Checked = [bool]$wst.Off
         $miWatchOn.Enabled = ($null -ne $r); $miWatchOff.Enabled = ($null -ne $r)
         $miPinDev.Checked = ($null -ne $r -and (Test-Pinned ('dev:' + (Get-NtInventoryKey $r.Device))))
+        $miApprove.Checked = ($null -ne $r -and [string]$r.Mac -ne '' -and @(Get-NtApprovedMacs) -contains ([string]$r.Mac).ToUpperInvariant())
+        $miApprove.Enabled = ($null -ne $r -and [string]$r.Mac -ne '' -and $null -eq $script:TopoView)
     } catch { }
 })
 $miWatchOn.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State (Get-TopoState) -Device $r.Device -Which 'On' -Enabled (-not $miWatchOn.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
@@ -2650,6 +2693,7 @@ $miPorts.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'por
 $miPerf.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'perf' ([string]$r.IP) $false } } catch { Write-GuiError 'LAN speed test' $_ } })
 $miCap.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Open-ToolFor 'capture' ([string]$r.IP) $false } } catch { Write-GuiError 'Capture' $_ } })
 $miCopyIp.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { [System.Windows.Forms.Clipboard]::SetText([string]$r.IP) } } catch { } })
+$miApprove.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Approve-NtSecDevice -Mac ([string]$r.Mac) -Label ([string]$r.IP) } } catch { Write-GuiError 'Approve device' $_ } })
 $miTrace.Add_Click({
     try {
         $r = Get-SelectedInfoRow
@@ -2845,6 +2889,7 @@ $script:HotkeyHelp = @(
     'Ctrl+Tab      next tab (Windows default)',
     'Ctrl+L        address bar: search tabs, tools, settings, quick commands, devices, actions',
     'Alt+Left / Right   back / forward (also the mouse side buttons and < > in the address bar)',
+    'Esc           back; on the first page: settings, minimize or exit',
     'Alt+Enter     full screen on / off',
     'Ctrl+Plus / Ctrl+Minus   bigger / smaller UI (saved; Settings -> WINDOW)',
     'Ctrl+Enter    Terminal tab (PowerShell) and back to where you were',
@@ -2869,7 +2914,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'), @('update', ('Check for updates now (version {0})' -f $script:AppVersion)), @('terminal', 'PowerShell terminal (Ctrl+Enter)'), @('browser', 'Web browser tab'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'), @('update', ('Check for updates now (version {0})' -f $script:AppVersion)), @('terminal', 'PowerShell terminal (Ctrl+Enter)'), @('browser', 'Web browser tab'), @('secaudit', 'Run security audit (Security tab)'), @('perf', 'Performance report (timer, CPU, memory)'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2925,6 +2970,8 @@ function Invoke-PaletteEntry {
                 'update' { Start-UpdateCheck $true }
                 'terminal' { $tabs.SelectedTab = $pageTerm }
                 'browser' { $tabs.SelectedTab = $pageBrowser }
+                'secaudit' { $tabs.SelectedTab = $pageSec; Start-NtSecAudit }
+                'perf' { Show-PerfReport }
             }
         }
     }
@@ -3080,6 +3127,107 @@ function Update-NavBar {
     $navFwd.Enabled = ($script:NavPos -lt $script:NavHist.Count - 1)
 }
 
+# Esc goes back like the browser's back button - unless you are typing (a text box, the address
+# bar, the terminal) or a list is open; there Esc keeps its own meaning.
+function Test-EscForNav {
+    if ($script:OmniEditing) { return $false }
+    $c = $form.ActiveControl
+    while ($c -is [System.Windows.Forms.ContainerControl] -and $null -ne $c.ActiveControl) { $c = $c.ActiveControl }
+    if ($c -is [System.Windows.Forms.TextBoxBase]) { return $false }
+    if ($c -is [System.Windows.Forms.ComboBox] -and $c.DroppedDown) { return $false }
+    if ($tabs.SelectedTab -eq $pageTerm) { return $false }
+    $true
+}
+
+# A small dialog in the theme colours: text and buttons; returns the index of the button pressed
+# (-1 = closed / Esc).
+function Show-ThemedChoice {
+    param([string]$Title, [string]$Text, [string[]]$Buttons, [int]$Default = 0)
+    $d = New-Object System.Windows.Forms.Form
+    $d.Text = $Title
+    $d.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $d.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $d.MinimizeBox = $false; $d.MaximizeBox = $false; $d.ShowInTaskbar = $false
+    $d.BackColor = Get-NtColor 'Back'
+    $d.ForeColor = Get-NtColor 'Text'
+    $d.KeyPreview = $true
+    $d.AutoSize = $true
+    $d.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $d.Padding = New-Object System.Windows.Forms.Padding(18)
+    if ($null -ne $script:AppIconPath) { try { $d.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
+    $lay = New-Object System.Windows.Forms.FlowLayoutPanel
+    $lay.FlowDirection = [System.Windows.Forms.FlowDirection]::TopDown
+    $lay.AutoSize = $true
+    $lay.WrapContents = $false
+    $lay.BackColor = Get-NtColor 'Back'
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $Text
+    $lbl.AutoSize = $true
+    $lbl.MaximumSize = New-Object System.Drawing.Size([int](460 * (Get-NtUiScale)), 0)
+    $lbl.Font = New-NtThemeFont ([single](10 * (Get-NtUiScale) / [Math]::Max(0.5, $script:DpiScale)))
+    $lbl.ForeColor = Get-NtColor 'Text'
+    $lbl.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 16)
+    $row = New-Object System.Windows.Forms.FlowLayoutPanel
+    $row.AutoSize = $true
+    $row.WrapContents = $false
+    $row.BackColor = Get-NtColor 'Back'
+    $d.Tag = -1
+    for ($i = 0; $i -lt $Buttons.Count; $i++) {
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $Buttons[$i]
+        $b.AutoSize = $true
+        $b.Tag = $i
+        $b.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
+        $b.Padding = New-Object System.Windows.Forms.Padding(8, 2, 8, 2)
+        Set-NtThemeControl -Control $b
+        $b.Font = New-NtThemeFont ([single](9.5 * (Get-NtUiScale) / [Math]::Max(0.5, $script:DpiScale))) $true
+        $b.Add_Click({ param($s2, $e2) $f = $s2.FindForm(); $f.Tag = [int]$s2.Tag; $f.Close() })
+        [void]$row.Controls.Add($b)
+        if ($i -eq $Default) { $d.AcceptButton = $b }
+    }
+    $d.Add_KeyDown({ param($s2, $e2) if ($e2.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $s2.Tag = -1; $s2.Close() } })
+    [void]$lay.Controls.Add($lbl)
+    [void]$lay.Controls.Add($row)
+    [void]$d.Controls.Add($lay)
+    try { [void]$d.ShowDialog($form) } finally { $d.Dispose() }
+    [int]$d.Tag
+}
+
+# Esc on the first page: what now?
+# With a tray setting on (minimize or close to the tray), "Exit" keeps the tool running in the
+# tray like the window's X would; "Exit completely" is then offered as well.
+function Show-RootMenu {
+    $tray = ([bool]$State.Settings['CloseToTray'] -or [bool]$State.Settings['TrayOnMinimize'])
+    if ($tray) {
+        $r = Show-ThemedChoice -Title 'Network tool' -Text ('You are at the start. What do you want to do?' + "`r`n`r`n" + '"Close to tray" keeps monitoring in the background (your tray setting); "Exit completely" stops the tool.') -Buttons @('Settings', 'Minimize', 'Close to tray', 'Exit completely', 'Cancel') -Default 4
+        switch ($r) {
+            0 { $tabs.SelectedTab = $pageSettings }
+            1 { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized }
+            2 { Hide-ToTray }
+            3 { $script:ReallyExit = $true; $form.Close() }
+        }
+        return
+    }
+    $r = Show-ThemedChoice -Title 'Network tool' -Text 'You are at the start. What do you want to do?' -Buttons @('Settings', 'Minimize', 'Exit', 'Cancel') -Default 3
+    switch ($r) {
+        0 { $tabs.SelectedTab = $pageSettings }
+        1 { $form.WindowState = [System.Windows.Forms.FormWindowState]::Minimized }
+        2 { $script:ReallyExit = $true; $form.Close() }
+    }
+}
+
+# First start: Windows notifications for alerts, yes or no (remembered; Settings -> NOTIFICATIONS).
+function Show-FirstRunNotify {
+    if ([bool]$State.Settings['NotifyAsked']) { return }
+    $r = Show-ThemedChoice -Title 'Network tool - notifications' -Text ('Show Windows notifications (pop-ups) when something needs attention - an outage, an unknown device, a security finding?' + "`r`n`r`n" + 'You can change this any time, and choose which alerts you get, the quiet hours and phone notifications (ntfy / Discord), in Settings -> NOTIFICATIONS.') -Buttons @('Yes, notify me', 'No thanks') -Default 0
+    if ($r -lt 0) { return }   # closed without an answer: ask again next start
+    $State.Settings['DesktopNotify'] = ($r -eq 0)
+    $State.Settings['NotifyAsked'] = $true
+    try { Save-NtAppSettings -State $State } catch { }
+    try { & $State.Hooks.ApplySettings } catch { }
+    $State.Summary = $(if ($r -eq 0) { 'Notifications on - adjust them in Settings -> NOTIFICATIONS' } else { 'Notifications off - you can turn them on in Settings -> NOTIFICATIONS' })
+}
+
 function Invoke-NavStep {
     param([int]$Step)
     $to = $script:NavPos + $Step
@@ -3185,6 +3333,7 @@ $script:KeyFilter.add_TermClose({ try { if ($tabs.SelectedTab -eq $pageBrowser) 
 $script:KeyFilter.add_TermNext({ try { if ($tabs.SelectedTab -eq $pageBrowser) { Switch-NtBrowserSession 1 } else { Switch-NtTerminalSession 1 } } catch { } })
 $script:KeyFilter.add_TermPrev({ try { if ($tabs.SelectedTab -eq $pageBrowser) { Switch-NtBrowserSession -1 } else { Switch-NtTerminalSession -1 } } catch { } })
 $State.Hooks.Terminal = { try { Switch-TerminalTab } catch { } }
+$State.Hooks.NetKey = { Get-CurrentNetKey }
 $State.Hooks.FullScreen = { try { Set-FullScreen (-not $script:FullScreen) } catch { } }
 $script:KeyFilter.add_Forward({ try { Invoke-NavStep 1 } catch { } })
 [System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
@@ -3207,6 +3356,8 @@ $form.Add_KeyDown({
             Set-NtBrowserFocus 'addr'
         } elseif ($tabs.SelectedTab -eq $pageBrowser -and $e.KeyCode -eq [System.Windows.Forms.Keys]::F5 -and -not $e.Alt -and -not $e.Control) {
             Set-NtBrowserFocus 'reload'
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape -and -not $e.Alt -and -not $e.Control -and -not $e.Shift -and (Test-EscForNav)) {
+            if ($script:NavPos -gt 0) { Invoke-NavStep -1 } else { Show-RootMenu }
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
             Show-Hotkeys
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
@@ -3456,11 +3607,88 @@ $btnExport.Add_Click({
 })
 
 # One timer drives everything: scan job, resolver job, auto-scan, live pings, redraws, web tabs, log view.
+# ---- performance: time spent per part of the timer tick (Ctrl+L -> "performance report")
+$script:TickSw = [System.Diagnostics.Stopwatch]::new()
+$script:TickLast = 0.0
+$script:TickNo = 0
+$script:UiOn = $true
+$script:AikoHealth = $null
+$script:TickStats = [ordered]@{}
+$script:TickTotal = @{ Sum = 0.0; N = 0; Max = 0.0; Slow = 0; Since = (Get-Date) }
+function Add-TickTime {
+    param([string]$Name)
+    $now = $script:TickSw.Elapsed.TotalMilliseconds
+    $d = $now - $script:TickLast
+    $script:TickLast = $now
+    $t = $script:TickStats[$Name]
+    if ($null -eq $t) { $t = @{ Sum = 0.0; N = 0; Max = 0.0 }; $script:TickStats[$Name] = $t }
+    $t.Sum += $d; $t.N++
+    if ($d -gt $t.Max) { $t.Max = $d }
+}
+function Complete-TickTime {
+    $ms = $script:TickSw.Elapsed.TotalMilliseconds
+    $tt = $script:TickTotal
+    $tt.Sum += $ms; $tt.N++
+    if ($ms -gt $tt.Max) { $tt.Max = $ms }
+    if ($ms -gt 150) { $tt.Slow++ }
+}
+if (-not ('NtGuiResV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NtGuiResV1 {
+    [DllImport("user32.dll")] static extern uint GetGuiResources(IntPtr hProcess, uint flags);
+    public static uint Gdi() { return GetGuiResources(System.Diagnostics.Process.GetCurrentProcess().Handle, 0); }
+    public static uint User() { return GetGuiResources(System.Diagnostics.Process.GetCurrentProcess().Handle, 1); }
+}
+'@
+}
+function Show-PerfReport {
+    $tt = $script:TickTotal
+    $p = [System.Diagnostics.Process]::GetCurrentProcess()
+    $mins = [Math]::Max(0.1, ((Get-Date) - $tt.Since).TotalMinutes)
+    $lines = New-Object System.Collections.ArrayList
+    [void]$lines.Add(('Measured over {0:N0} min, {1:N0} timer ticks' -f $mins, $tt.N))
+    [void]$lines.Add(('Tick: average {0:N1} ms, slowest {1:N0} ms, {2} tick(s) over 150 ms' -f ($tt.Sum / [Math]::Max(1, $tt.N)), $tt.Max, $tt.Slow))
+    [void]$lines.Add(('Process: CPU {0:N0} s in total, memory {1:N0} MB (private {2:N0} MB), {3} threads, {4} handles, GDI objects {5}, USER objects {6}' -f $p.TotalProcessorTime.TotalSeconds, ($p.WorkingSet64 / 1MB), ($p.PrivateMemorySize64 / 1MB), $p.Threads.Count, $p.HandleCount, [NtGuiResV1]::Gdi(), [NtGuiResV1]::User()))
+    [void]$lines.Add('')
+    [void]$lines.Add('Time per part of the tick (average / slowest, ms):')
+    foreach ($k in @($script:TickStats.Keys | Sort-Object { - ($script:TickStats[$_].Sum) })) {
+        $t = $script:TickStats[$k]
+        [void]$lines.Add(('  {0,-26} {1,7:N2} / {2,6:N0}' -f $k, ($t.Sum / [Math]::Max(1, $t.N)), $t.Max))
+    }
+    $txt = ($lines -join "`r`n")
+    Write-NtLog ('Performance report:' + "`r`n" + $txt)
+    try { [System.Windows.Forms.Clipboard]::SetText($txt) } catch { }
+    [void][System.Windows.Forms.MessageBox]::Show(($txt + "`r`n`r`n(Copied to the clipboard and written to the Log tab.)"), 'Network tool - performance', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
+}
+# Double-buffered lists and panels: less flicker when they are redrawn. Text boxes and the web
+# view are left alone.
+function Enable-SmoothDrawing {
+    param([System.Windows.Forms.Control]$Root)
+    $pi = [System.Windows.Forms.Control].GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic')
+    $walk = {
+        param($c)
+        if ($c -is [System.Windows.Forms.ListView] -or $c -is [System.Windows.Forms.TabPage] -or $c -is [System.Windows.Forms.FlowLayoutPanel] -or $c -is [System.Windows.Forms.TableLayoutPanel] -or $c -is [System.Windows.Forms.SplitterPanel] -or ($c.GetType() -eq [System.Windows.Forms.Panel])) {
+            try { $pi.SetValue($c, $true, $null) } catch { }
+        }
+        foreach ($x in $c.Controls) { & $walk $x }
+    }
+    & $walk $Root
+}
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 250
 $script:LastTickWall = [DateTime]::MinValue
 $script:AppUseTick = [System.Diagnostics.Stopwatch]::StartNew()
 $timer.Add_Tick({
+    $script:TickSw.Restart(); $script:TickLast = 0.0
+    # hidden in the tray / minimized: everything that only draws is skipped, and the timer slows
+    # down to once a second (monitoring keeps its own clock)
+    $script:UiOn = ($form.Visible -and $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Minimized)
+    $want = $(if ($script:UiOn) { 250 } else { 1000 })
+    if ($timer.Interval -ne $want) { $timer.Interval = $want }
+    $script:TickNo++
     try {
         # another start of the tool asked for this window
         if ($null -ne $script:ShowEvent -and $script:ShowEvent.WaitOne(0)) {
@@ -3539,6 +3767,7 @@ $timer.Add_Tick({
         else { $status.Text = ([string]$status.Text).TrimEnd('_', ' ') }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'resolver') $_ }
+    Add-TickTime 'scan + status'
     try {
         # name resolver job (also picks up retries and devices found by later scans)
         if ($null -ne $script:ResJob) {
@@ -3553,6 +3782,7 @@ $timer.Add_Tick({
         }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'intel') $_ }
+    Add-TickTime 'name resolver'
     try {
         # port / UPnP probe worker (starts after scans, at most every 150 s)
         if ($null -ne $script:IntelJob) {
@@ -3613,6 +3843,7 @@ $timer.Add_Tick({
         }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'live') $_ }
+    Add-TickTime 'ports, vendors, mDNS'
     try {
         # live pings and throughput
         $changed = $false
@@ -3626,19 +3857,23 @@ $timer.Add_Tick({
             }
         }
 
-        Update-NtTabStrip -Strip $strip
-        Update-FormFit
-        try {
+        # header fit and tab buttons: four times a second is plenty, and not at all when hidden
+        if ($script:UiOn -and ($script:TickNo % 2) -eq 0) { Update-NtTabStrip -Strip $strip; Update-FormFit }
+        if ($script:UiOn) { try {
             $greet = ''
             if ([bool]$State.Settings['AikoGreeting'] -and (Get-Date).Hour -ge 6 -and [string]$State.Settings['LastGreet'] -ne (Get-Date).ToString('yyyy-MM-dd') -and $State.HasData -and [bool]$State.Mon.HistoryLoaded) {
                 $State.Settings['LastGreet'] = (Get-Date).ToString('yyyy-MM-dd')
                 try { Save-NtAppSettings -State $State } catch { }
                 try { $ng = Get-NtNightSummary -State $State; $greet = ('{0}|{1}' -f $ng.Mood, $ng.Text) } catch { }
             }
-            $health = 'good'
-            if ($State.Mon.Open.Count -gt 0) { $health = 'bad' }
-            elseif (@($State.Mon.Checks.Values | Where-Object { [string]$_.Status -eq 'bad' }).Count -gt 0) { $health = 'warn' }
-            elseif ($null -ne $State.Spikes -and @($State.Spikes.Recent | Select-Object -First 3 | Where-Object { ((Get-Date) - [DateTime]::ParseExact([string]$_.Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalMinutes -le 15 }).Count -ge 3) { $health = 'warn' }
+            if (($script:TickNo % 8) -eq 0 -or $null -eq $script:AikoHealth) {
+                $health = 'good'
+                if ($State.Mon.Open.Count -gt 0) { $health = 'bad' }
+                elseif (@($State.Mon.Checks.Values | Where-Object { [string]$_.Status -eq 'bad' }).Count -gt 0) { $health = 'warn' }
+                elseif ($null -ne $State.Spikes -and @($State.Spikes.Recent | Select-Object -First 3 | Where-Object { ((Get-Date) - [DateTime]::ParseExact([string]$_.Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalMinutes -le 15 }).Count -ge 3) { $health = 'warn' }
+                $script:AikoHealth = $health
+            }
+            $health = $script:AikoHealth
             Update-NtAssistant -State $State -Context @{
                 Scanning = ($null -ne $script:ScanJob)
                 Testing  = (Test-NtSpeedRunning $State)
@@ -3647,12 +3882,13 @@ $timer.Add_Tick({
                 Health   = $health
                 Greeting = $greet
             }
-        } catch { Write-GuiError 'Assistant' $_ }
+        } catch { Write-GuiError 'Assistant' $_ } }
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
         try { Update-NtConnsTab -State $State -Visible ($tabs.SelectedTab -eq $pageConns) } catch { Write-GuiError 'App connections' $_ }
+        try { Update-NtSecurity -Visible ($tabs.SelectedTab -eq $pageSec) } catch { Write-GuiError 'Security' $_ }
         Update-NtToolsTab -State $State
-        try { Update-NavBar } catch { }
+        if ($script:UiOn) { try { Update-NavBar } catch { } }
         try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
         try { Invoke-PauseSweep } catch { }
@@ -3666,7 +3902,7 @@ $timer.Add_Tick({
                 }
             } catch { }
         }
-        try { Update-FormTitle } catch { }
+        if ($script:UiOn) { try { Update-FormTitle } catch { } }
         try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
         try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
         try { Test-RebuildNeeded } catch { }
@@ -3679,6 +3915,7 @@ $timer.Add_Tick({
         if (((Get-Date) - $script:LastBookmark).TotalSeconds -ge 60) { $script:LastBookmark = Get-Date; try { Update-NtRouterBookmark -State $State } catch { } }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'graph/alerts') $_ }
+    Add-TickTime 'live pings + UI'
     try {
         # ---- ping graph, change log, phone alerts, daily summary
         $pgChanged = $false
@@ -3709,6 +3946,7 @@ $timer.Add_Tick({
         }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'history') $_ }
+    Add-TickTime 'ping graph, alerts'
     try {
         # ---- saved 30-day history (loaded once in the background at startup)
         if ($null -ne $script:HistJob -and (Test-NtWorkerDone $script:HistJob)) {
@@ -3723,6 +3961,7 @@ $timer.Add_Tick({
         }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'monitoring') $_ }
+    Add-TickTime 'history load'
     try {
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
         if (-not $script:UserPaused) {
@@ -3817,6 +4056,7 @@ $timer.Add_Tick({
         if ($sel -eq $pageWifi -and $everySecond) { $mon.Wifi.Canvas.Invalidate() }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'schedule') $_ }
+    Add-TickTime 'monitoring'
     try {
         # ---- scheduled speed + loss test (first run SpeedTestHours after launch, then every SpeedTestHours)
         $State.Mon.NextSpeed = $State.Sched.NextAutoSpeed
@@ -3835,6 +4075,7 @@ $timer.Add_Tick({
         $lblNextSpeed.Text = ('Next automatic test: {0} (every {1} h)' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm'), $State.Settings.SpeedTestHours)
 
     } catch { Write-GuiError ('Timer ({0})' -f 'speed tab') $_ }
+    Add-TickTime 'schedules'
     try {
         # speed + loss test tab, then re-evaluate whether scanning must stay paused
         Update-NtSpeedTab -State $State
@@ -3850,12 +4091,14 @@ $timer.Add_Tick({
         Sync-Paused
 
     } catch { Write-GuiError ('Timer ({0})' -f 'web tabs') $_ }
+    Add-TickTime 'speed tab'
     try {
         # Edge tabs: finish the component download
         Update-NtWebTabs -State $State
         try { Update-NtBrowser } catch { }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'log tab') $_ }
+    Add-TickTime 'web, browser'
     try {
         # log tab
         if ($tabs.SelectedTab -eq $pageLog) {
@@ -3869,18 +4112,23 @@ $timer.Add_Tick({
     } catch {
         Write-GuiError 'Timer' $_
     }
+    Add-TickTime 'log tab'
+    Complete-TickTime
 })
 
 $form.Add_Shown({
     Close-Splash
     try { Update-FormTitle } catch { }
-    try { if (($script:StartMode -eq 'Full' -or [bool]$State.Settings['StartFullScreen']) -and -not $StartMinimized) { Set-FullScreen $true } } catch { }
+    # opens as a window (the size and place it had); full screen at start only when switched on
+    try { if ([string]$State.Settings['StartWindowMode'] -eq 'Full screen' -and -not $StartMinimized) { Set-FullScreen $true } } catch { }
+    try { Enable-SmoothDrawing $form } catch { }
     try { $form.Activate() } catch { }
     # The timer drives everything (it also collects the scan result), so it starts first and every
     # other startup step runs on its own: one failing step can no longer freeze the tool.
     try { $timer.Start() } catch { Write-GuiError 'Startup: timer' $_ }
     $steps = @(
         @{ Name = 'network check';   Run = { Initialize-MonitorGate } },
+        @{ Name = 'first run';       Run = { if (-not $StartMinimized) { [void]$form.BeginInvoke([Action]{ try { Show-FirstRunNotify } catch { Write-GuiError 'First run' $_ } }) } } },
         @{ Name = 'first scan';      Run = { if (-not $script:UserPaused) { Start-Scan $true } } },
         @{ Name = 'export button';   Run = { Update-ExportButton } },
         @{ Name = 'schedule';        Run = { Write-NtLog ('Automatic speed + loss test scheduled for {0}' -f $State.Sched.NextAutoSpeed.ToString('yyyy-MM-dd HH:mm')) } },
@@ -3918,6 +4166,7 @@ $form.Add_FormClosing({
         try { Stop-NtPingGraph -State $State } catch { }
         try { Stop-NtTerminals } catch { }
         try { Stop-NtBrowser } catch { }
+        try { Stop-NtSecurity } catch { }
         if (-not $State.SkipSave) {
             if ($form.Visible) { Save-WindowPlacement }
             try { Save-NtPresence -State $State } catch { }

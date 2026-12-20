@@ -178,7 +178,9 @@ function Update-NtLive {
     # 3. this PC's throughput, once per second
     if ($null -ne $State.LiveNic -and ($now - [long]$State.LastThru) -ge 1000) {
         try {
-            $s = $State.LiveNic.GetIPv4Statistics()
+            $mute = ('NtSelfStatsV3' -as [type])
+            if ($null -ne $mute) { [NtSelfStatsV3]::MuteBegin() }
+            try { $s = $State.LiveNic.GetIPv4Statistics() } finally { if ($null -ne $mute) { [NtSelfStatsV3]::MuteEnd() } }
             $rx = [long]$s.BytesReceived
             $tx = [long]$s.BytesSent
             if ([long]$State.LastRx -ge 0) {

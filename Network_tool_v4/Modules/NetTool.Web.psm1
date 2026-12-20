@@ -371,7 +371,7 @@ function Enable-NtWebTab {
     if (-not (Test-NtWebTabPage $Page)) { return }
     $info = $Page.Tag
     $w = $State.Web
-    if ($info.Stage -eq 'ready' -or $info.Stage -eq 'installing') { return }
+    if ($info.Stage -eq 'ready' -or $info.Stage -eq 'installing' -or $info.Stage -eq 'paused') { return }
 
     $url = [string]$info.Url
     $openEdge = @{ Text = 'Open in Edge instead'; Action = { Open-NtExternalEdge -Url $url }.GetNewClosure() }
@@ -461,35 +461,47 @@ function Update-NtWebTabs {
     }
 }
 
-# Pause: every loaded web tab goes to a blank page (stops its traffic); the address is kept.
+# Pause: every loaded web tab is closed (its Edge processes exit, so no traffic at all); the
+# address is kept and the page comes back on resume.
 function Suspend-NtWebTabs {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, $Keep = $null)
     foreach ($p in @($State.Web.Pages)) {
         if ($null -ne $Keep -and [object]::ReferenceEquals($p, $Keep)) { continue }
         $info = $p.Tag
-        if ($null -eq $info -or $null -eq $info.View) { continue }
+        if ($null -eq $info -or $null -eq $info.View -or [string]$info.Stage -ne 'ready') { continue }
         try {
-            $cur = [string]$info.View.Source
-            if ($cur -ne '' -and $cur -notlike 'about:*') { $info.PausedUrl = $cur }
-            elseif ([string]$info.PausedUrl -eq '') { $info.PausedUrl = [string]$info.Url }
-            $info.View.Source = [Uri]'about:blank'
-        } catch { }
+            $cur = ''
+            try { $cur = [string]$info.View.Source } catch { }
+            if ($cur -eq '' -or $cur -like 'about:*') { $cur = [string]$info.Url }
+            $info.PausedUrl = $cur
+            $v = $info.View
+            $info.View = $null
+            $info.Body.Controls.Remove($v)
+            $v.Dispose()
+            $info.Stage = 'paused'
+            Set-NtWebPlaceholder -Page $p -Message 'Monitoring is paused, so this page was closed to stop its traffic. It comes back when you resume (button in APP USAGE, top right) - or open it now:' -Buttons @(
+                @{ Text = 'Open the page now'; Action = { Resume-NtWebTabs -State $State -Only $p }.GetNewClosure() }
+            )
+        } catch { Write-NtLog -Level Warn -Message ('Pause web tab: {0}' -f $_.Exception.Message) }
     }
 }
 
-# Resume (all, or just one tab that was opened while paused): back to the address it had.
+# Resume (all, or just one tab): rebuild the browser and go back to the address it had.
 function Resume-NtWebTabs {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, $Only = $null)
     foreach ($p in @($State.Web.Pages)) {
         if ($null -ne $Only -and -not [object]::ReferenceEquals($p, $Only)) { continue }
         $info = $p.Tag
-        if ($null -eq $info -or $null -eq $info.View) { continue }
+        if ($null -eq $info -or [string]$info.Stage -ne 'paused') { continue }
         $u = [string]$info.PausedUrl
-        if ($u -eq '') { continue }
         $info.PausedUrl = ''
-        try { $info.View.Source = [Uri]$u } catch { }
+        $info.Stage = 'idle'
+        try {
+            Enable-NtWebTab -State $State -Page $p
+            if ($u -ne '' -and $u -ne [string]$info.Url -and $null -ne $info.View) { $info.View.Source = [Uri]$u }
+        } catch { Write-NtLog -Level Warn -Message ('Resume web tab: {0}' -f $_.Exception.Message) }
     }
 }
 

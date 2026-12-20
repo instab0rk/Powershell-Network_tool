@@ -25,7 +25,7 @@ function Update-NtSyslog {
     param([Parameter(Mandatory)]$State)
     if ($null -eq $State.Syslog) { $State.Syslog = @{ Worker = $null; Rs = $null; Sync = $null; Port = 0; Lines = (New-Object System.Collections.ArrayList); Told = @{}; Count = 0; Ver = 0 } }
     $sl = $State.Syslog
-    $want = [bool]$State.Settings['SyslogEnabled']
+    $want = ([bool]$State.Settings['SyslogEnabled'] -and -not [bool]$State.MonPaused)     # off while all monitoring is paused
     $port = 514
     try { $port = [int]$State.Settings['SyslogPort'] } catch { }
     if ($null -ne $sl.Worker -and (-not $want -or $port -ne [int]$sl.Port)) { Stop-NtSyslog -State $State }

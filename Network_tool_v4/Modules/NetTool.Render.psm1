@@ -505,14 +505,14 @@ function Invoke-NtDrawStats {
 # What this tool itself uses: network traffic (socket traffic, which Windows counts as "other" I/O
 # of the process; the speed-test web views are child processes and counted separately), CPU, RAM
 # and open TCP connections. Sampled once a second from the GUI timer.
-if (-not ('NtSelfStatsV2' -as [type])) {
+if (-not ('NtSelfStatsV3' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-public class NtSelfStatsV2 {
+public class NtSelfStatsV3 {
     [StructLayout(LayoutKind.Sequential)]
     struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
     [StructLayout(LayoutKind.Sequential)]
@@ -522,6 +522,7 @@ public class NtSelfStatsV2 {
 
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
     [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long create, out long exit, out long kernel, out long user);
     [DllImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")] static extern bool GetProcessMemoryInfo(IntPtr h, out PMC c, uint cb);
@@ -558,7 +559,34 @@ public class NtSelfStatsV2 {
     public int TcpOpen;
     public string Error = "";
 
-    public NtSelfStatsV2() { self = Process.GetCurrentProcess().Id; }
+    public NtSelfStatsV3() { self = Process.GetCurrentProcess().Id; Current = this; }
+
+    // Windows counts every device query of the process (network adapter lists, the TCP table, ...)
+    // as "other" I/O too. Local queries are fenced with MuteBegin / MuteEnd and taken off again,
+    // so only real traffic is left. Safe to call from any thread; nesting is counted.
+    public static NtSelfStatsV3 Current;
+    [ThreadStatic] static int depth;
+    [ThreadStatic] static ulong startIo;
+    static readonly object muteLock = new object();
+    double muted;
+    ulong SelfOther() {
+        IO_COUNTERS c;
+        if (GetProcessIoCounters(GetCurrentProcess(), out c)) return c.OtherBytes;
+        return 0;
+    }
+    public static void MuteBegin() {
+        NtSelfStatsV3 s = Current;
+        if (s == null) return;
+        if (depth++ == 0) startIo = s.SelfOther();
+    }
+    public static void MuteEnd() {
+        NtSelfStatsV3 s = Current;
+        if (s == null || depth <= 0) return;
+        if (--depth == 0) {
+            ulong now = s.SelfOther();
+            if (now >= startIo) { lock (muteLock) { s.muted += (double)(now - startIo); } }
+        }
+    }
 
     void RefreshKids() {
         var parent = new Dictionary<int, int>();
@@ -680,7 +708,7 @@ public class NtSelfStatsV2 {
     public void Sample(double pcDown, double pcUp) {
         try {
             DateTime now = DateTime.UtcNow;
-            if (tick % 5 == 0) RefreshKids();
+            if (tick % 5 == 0) { MuteBegin(); try { RefreshKids(); } finally { MuteEnd(); } }
             tick++;
             double dt = (last == DateTime.MinValue) ? 1.0 : Math.Max(0.05, (now - last).TotalSeconds);
             last = now;
@@ -703,6 +731,7 @@ public class NtSelfStatsV2 {
                 seen[pid] = new Prev { Io = io, Cpu = cpu };
             }
             prev = seen;
+            lock (muteLock) { dSelf = Math.Max(0, dSelf - muted); muted = 0; }
             if (first) { first = false; dSelf = 0; dKids = 0; dCpu = 0; }
             NetSelf = dSelf / dt;
             NetKids = dKids / dt;
@@ -711,7 +740,8 @@ public class NtSelfStatsV2 {
             RamMB = ram / 1048576.0;
             Children = alive;
             var set = new HashSet<int>(all);
-            TcpOpen = CountTcp(set);
+            MuteBegin();
+            try { TcpOpen = CountTcp(set); } finally { MuteEnd(); }
             double total = (dSelf + dKids) / dt;
             if (!denied) {
                 // exact TCP; the rest (pings, DNS, discovery) goes both ways about equally
@@ -746,7 +776,7 @@ function Set-NtAppUsageToggle {
 function Update-NtAppUsage {
     [CmdletBinding()]
     param([double]$PcDown = 0, [double]$PcUp = 0)
-    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV2); Down = (New-Object System.Collections.ArrayList); Up = (New-Object System.Collections.ArrayList) } }
+    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV3); Down = (New-Object System.Collections.ArrayList); Up = (New-Object System.Collections.ArrayList) } }
     $u = $script:AppUse
     $u.S.Sample($PcDown, $PcUp)
     [void]$u.Down.Add([double]$u.S.Down)
@@ -755,6 +785,10 @@ function Update-NtAppUsage {
     while ($u.Up.Count -gt 60) { $u.Up.RemoveAt(0) }
     $u
 }
+
+# Fence for local device queries (adapter lists, statistics) so they are not counted as traffic.
+function Enter-NtLocalIo { try { [NtSelfStatsV3]::MuteBegin() } catch { } }
+function Exit-NtLocalIo { try { [NtSelfStatsV3]::MuteEnd() } catch { } }
 
 function Format-NtUseBytes {
     param([double]$B)
@@ -871,5 +905,5 @@ function New-NtAppUsagePanel {
 function Get-NtAppUsageBtn { $script:AppUseBtn }
 function Invoke-NtAppUsageToggle { if ($null -ne $script:AppUseToggle) { & $script:AppUseToggle } }
 
-Export-ModuleMember -Function Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+Export-ModuleMember -Function Enter-NtLocalIo, Exit-NtLocalIo, Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

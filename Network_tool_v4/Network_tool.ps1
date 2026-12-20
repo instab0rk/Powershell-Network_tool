@@ -1002,6 +1002,7 @@ function Set-MonitoringPaused {
     param([bool]$Paused)
     if ($Paused -eq $script:UserPaused) { return }
     $script:UserPaused = $Paused
+    $State.MonPaused = $Paused
     if ($Paused) {
         $script:UserPausedAt = Get-Date
         Add-NtAlert -State $State -Level 'info' -Text 'Monitoring paused (press the button in APP USAGE to resume)'
@@ -2614,10 +2615,15 @@ $timer.Add_Tick({
                 $tabs.SelectedTab.Invalidate($true)
             } catch { }
         }
-        try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
-        try { Update-DataNetwork } catch { Write-GuiError 'Data folder per network' $_ }
+        Enter-NtLocalIo
         try {
-            if (Update-NtLinks -State $State) { $canvas.Invalidate() }
+            try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
+            try { Update-DataNetwork } catch { Write-GuiError 'Data folder per network' $_ }
+        } finally { Exit-NtLocalIo }
+        try {
+            Enter-NtLocalIo
+            try { $lk = Update-NtLinks -State $State } finally { Exit-NtLocalIo }
+            if ($lk) { $canvas.Invalidate() }
         } catch {
             if (-not $script:LinkErrShown) { $script:LinkErrShown = $true; Write-GuiError 'Link status' $_ }
         }
@@ -2836,7 +2842,8 @@ $timer.Add_Tick({
         try { Update-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
         if (-not $script:UserPaused) { try { Update-NtMqtt -State $State } catch { Write-GuiError 'MQTT' $_ } }
         if (-not $script:UserPaused) { Update-NtOutages -State $State }
-        Update-NtNicStats -State $State
+        Enter-NtLocalIo
+        try { Update-NtNicStats -State $State } finally { Exit-NtLocalIo }
         if ($null -ne $script:HealthJob) {
             if (Test-NtWorkerDone $script:HealthJob) {
                 $w = $script:HealthJob

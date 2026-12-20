@@ -812,8 +812,11 @@ APP USAGE BOX (top right, left of AIKO)
   marked with ~.
   The button in the top right corner of the box pauses / resumes ALL monitoring: no pings
   (live map, Ping graph), path traces, scans, name lookups, port probes, health / Wi-Fi checks,
-  watches (PoE, Bluetooth, route), MQTT publishing, scheduled speed tests or scheduled tasks,
-  and the web test tabs are parked on a blank page (they come back on resume, or when you open
-  one). Tools and tests you start yourself still work. The
+  watches (PoE, Bluetooth, route), MQTT publishing, router log receiver, scheduled speed tests
+  or scheduled tasks, and the web test tabs are closed (they come back on resume, or when you
+  open one). Still running: the phone dashboard (answers only when your phone asks) and alerts
+  to Discord / ntfy.
+  Windows also counts the tool's local adapter / connection-table queries as "other I/O"; those
+  are fenced off, so the box shows real traffic only. Tools and tests you start yourself still work. The
   paused time is treated like sleep: not counted as an outage or as devices being offline.
   Also in the tray menu and the Ctrl+L search ("pause").

@@ -1372,6 +1372,14 @@ $State.Tools.OnRestartAdmin = {
     } catch { Write-GuiError 'Restart as administrator' $_ }
 }
 
+# a dragged tool list keeps its width when the UI scale changes
+$State.Tools.Split.Add_SplitterMoved({
+    try {
+        $l = $State.Tools.List
+        if ($script:UiBase.ContainsKey($l)) { $script:UiBase[$l].W = [int]($l.Width / [Math]::Max(0.1, (Get-NtUiScale))) }
+    } catch { }
+})
+
 $State.Info.List.Add_DoubleClick({
     try { Edit-DeviceLabel } catch { Write-GuiError 'Label device' $_ }
 })

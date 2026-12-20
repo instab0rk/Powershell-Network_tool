@@ -1206,14 +1206,31 @@ function New-NtToolsTab {
             try { $e.Graphics.FillRectangle($b, $e.Bounds) } finally { $b.Dispose() }
             $txt = ('  ' + [string]$sender.Items[$e.Index])
             [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, $txt, $sender.Font, $e.Bounds, $fg,
-                ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left))
+                ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
         } catch { }
     })
+
+    # wide enough for the longest tool name; the bar next to it can be dragged to resize
+    $wMax = 150
+    foreach ($t in $script:ToolList) {
+        $tw = [System.Windows.Forms.TextRenderer]::MeasureText(('  ' + [string]$t[1]), $list.Font).Width + 28
+        if ($tw -gt $wMax) { $wMax = $tw }
+    }
+    $list.Width = $wMax
+
+    $split = New-Object System.Windows.Forms.Splitter
+    $split.Dock = [System.Windows.Forms.DockStyle]::Left
+    $split.Width = 5
+    $split.MinSize = 120
+    $split.MinExtra = 300
+    $split.BackColor = Get-NtColor 'Line'
+    $split.Cursor = [System.Windows.Forms.Cursors]::VSplit
 
     $host2 = New-Object System.Windows.Forms.Panel
     $host2.Dock = [System.Windows.Forms.DockStyle]::Fill
     $host2.BackColor = Get-NtColor 'Back'
     $page.Controls.Add($host2)
+    $page.Controls.Add($split)
     $page.Controls.Add($list)
 
     # ---- Wake-on-LAN
@@ -1474,6 +1491,7 @@ function New-NtToolsTab {
         try { Show-NtToolPanel -Index $sender.SelectedIndex } catch { }
     })
     $State.Tools.List = $list
+    $State.Tools.Split = $split
     $State.Tools.Page = $page
     $list.SelectedIndex = 0
     $page

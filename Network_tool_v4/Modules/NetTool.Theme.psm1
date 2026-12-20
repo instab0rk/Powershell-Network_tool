@@ -123,6 +123,10 @@ function Set-NtThemeControl {
             $Control.Font = New-NtThemeFont 9
             if ([string]$Control.AccessibleDescription -ne 'nt-check') {
                 $Control.AccessibleDescription = 'nt-check'
+                # extra room on the right: our box is bigger than the native one, and the label moves with it
+                if ([string]$Control.Text -ne '') { $Control.Padding = New-Object System.Windows.Forms.Padding(0, 0, 10, 0) }
+                $Control.Add_CheckedChanged({ param($sender, $e) try { $sender.Invalidate() } catch { } })
+                $Control.Add_EnabledChanged({ param($sender, $e) try { $sender.Invalidate() } catch { } })
                 $Control.Add_Paint({
                     param($sender, $e)
                     try { Invoke-NtDrawCheckGlyph -Box $sender -Graphics $e.Graphics } catch { }
@@ -157,46 +161,56 @@ function Set-NtThemeControl {
     foreach ($child in @($Control.Controls)) { Set-NtThemeControl -Control $child }
 }
 
-# Paints a dark-green box with a bright check over the standard check box glyph.
+# Draws the whole check box (box + label) over the native one, so the box can follow the font
+# size without ever covering the label. The label starts after our own box; Padding.Right (set
+# when themed) gives AutoSize the extra room for the bigger box.
 $script:CheckFill = $script:Palette['Input']
 function Invoke-NtDrawCheckGlyph {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Windows.Forms.CheckBox]$Box, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
     $p = $script:Palette
-    # same size as the native glyph, so the label text (placed by Windows) is never covered
-    # the room Windows left before the label: box width minus the text width
-    $size = 13
-    try {
-        $tw = [System.Windows.Forms.TextRenderer]::MeasureText([string]$Box.Text, $Box.Font).Width
-        $room = [int]$Box.ClientSize.Width - $tw - $Box.Padding.Horizontal
-        if ($room -ge 12) { $size = [Math]::Min($room - 3, [int]($Box.Font.GetHeight() * 0.95)) }
-    } catch { }
-    if ($size -lt 9) { $size = 9 }
+    $size = [int][Math]::Round($Box.Font.GetHeight() * 0.9)
+    if ($size -lt 11) { $size = 11 }
     $k = $size / 13.0
-    $y = [int](($Box.ClientSize.Height - $size) / 2)
+    $h = [int]$Box.ClientSize.Height
+    $y = [int](($h - $size) / 2)
     $bg = $p['Node']
-    if ($null -ne $Box.Parent) { $bg = $Box.Parent.BackColor }
+    if ($Box.BackColor.A -eq 255) { $bg = $Box.BackColor } elseif ($null -ne $Box.Parent) { $bg = $Box.Parent.BackColor }
     $g = $Graphics
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $bBg = New-Object System.Drawing.SolidBrush($bg)
     $bFill = New-Object System.Drawing.SolidBrush($script:CheckFill)
     $border = New-Object System.Drawing.Pen($p['Text'], 1)
-    $tick = New-Object System.Drawing.Pen($p['Text'], 2.2)
+    $tick = New-Object System.Drawing.Pen($p['Text'], [single](2.2 * $k))
     $tick.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
     $tick.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
     $tick.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
     try {
-        $g.FillRectangle($bBg, 0, ($y - 2), ($size + 2), ($size + 4))
+        $g.FillRectangle($bBg, $Box.ClientRectangle)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::None
         $g.FillRectangle($bFill, 1, $y, ($size - 1), ($size - 1))
         $g.DrawRectangle($border, 1, $y, ($size - 1), ($size - 1))
         if ($Box.Checked) {
-            $tick.Width = [single](2.2 * $k)
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
             $pts = [System.Drawing.PointF[]]@(
-                [System.Drawing.PointF]::new([single](3.5 * $k), [single]($y + 6.5 * $k)),
-                [System.Drawing.PointF]::new([single](6.0 * $k), [single]($y + 9.5 * $k)),
-                [System.Drawing.PointF]::new([single](11.0 * $k), [single]($y + 3.0 * $k))
+                [System.Drawing.PointF]::new([single](1 + 2.8 * $k), [single]($y + 6.5 * $k)),
+                [System.Drawing.PointF]::new([single](1 + 5.4 * $k), [single]($y + 9.4 * $k)),
+                [System.Drawing.PointF]::new([single](1 + 10.2 * $k), [single]($y + 3.2 * $k))
             )
             $g.DrawLines($tick, $pts)
+        }
+        $txt = [string]$Box.Text
+        if ($txt -ne '') {
+            $fg = $Box.ForeColor
+            if (-not $Box.Enabled) { $fg = $p['Sub'] }
+            $x = 1 + $size + [int][Math]::Max(4, $size * 0.45)
+            $rect = [System.Drawing.Rectangle]::new($x, 0, [Math]::Max(1, $Box.ClientSize.Width - $x), $h)
+            [System.Windows.Forms.TextRenderer]::DrawText($g, $txt, $Box.Font, $rect, $fg,
+                ([System.Windows.Forms.TextFormatFlags]::VerticalCenter -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::NoPrefix -bor [System.Windows.Forms.TextFormatFlags]::NoPadding))
+            if ($Box.Focused -and $Box.ShowFocusCues) {
+                $fp = New-Object System.Drawing.Pen($p['Sub'], 1)
+                $fp.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dot
+                try { $tw = [System.Windows.Forms.TextRenderer]::MeasureText($txt, $Box.Font).Width; $g.DrawRectangle($fp, ($x - 2), 1, [Math]::Min($tw + 2, $Box.ClientSize.Width - $x + 1), ($h - 3)) } finally { $fp.Dispose() }
+            }
         }
     } finally { $bBg.Dispose(); $bFill.Dispose(); $border.Dispose(); $tick.Dispose() }
 }

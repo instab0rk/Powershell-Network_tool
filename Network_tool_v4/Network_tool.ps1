@@ -18,7 +18,10 @@
     .\Network_tool.ps1 -Interval 15 -ProbeHost 8.8.8.8
     .\Network_tool.ps1 -SpeedTestHours 12      # automatic speed + loss test every 12 h (default 24)
     .\Network_tool.ps1 -StartMinimized         # start in the system tray (used by "Start with Windows")
-    powershell -WindowStyle Hidden -File .\Network_tool.ps1     # no console window
+    .\Network_tool.ps1 -Attached               # stay in this console (shows errors there; for debugging)
+
+    By default the tool relaunches itself as its own hidden process and returns the prompt at
+    once: closing the PowerShell window does not close the tool.
 #>
 [CmdletBinding()]
 param(
@@ -28,25 +31,35 @@ param(
     [switch]$NoPublicIP,
     [switch]$NoSweep,
     [double]$SpeedTestHours = 24,
-    [switch]$StartMinimized
+    [switch]$StartMinimized,
+    [switch]$Attached,          # run inside the current console instead of detaching
+    [switch]$Detached           # set by the relaunch itself
 )
 
 $root = $PSScriptRoot
 if (-not $root) { $root = (Get-Location).Path }
 
-# WinForms and WebView2 need a single-threaded apartment. Relaunch in one if necessary.
-if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA' -and $PSCommandPath) {
-    $argList = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath))
+# Run detached: relaunch as a separate, hidden PowerShell process (single-threaded apartment, which
+# WinForms and WebView2 need) and give the console back at once. Closing the console no longer
+# closes the tool. -Attached keeps it in the current console, if that is already STA.
+$needSta = ([System.Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA')
+if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
+    $argList = @('-STA', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"{0}"' -f $PSCommandPath), '-Detached')
     foreach ($k in $PSBoundParameters.Keys) {
+        if ($k -eq 'Attached' -or $k -eq 'Detached') { continue }
         $v = $PSBoundParameters[$k]
         if ($v -is [System.Management.Automation.SwitchParameter]) {
             if ($v.IsPresent) { $argList += ('-{0}' -f $k) }
         } else {
             $argList += ('-{0}' -f $k)
-            $argList += ('"{0}"' -f $v)
+            $argList += ('"{0}"' -f ([string]$v).Replace('"', '\"'))
         }
     }
-    Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $argList
+    # always Windows PowerShell 5.1 (the tool is built for it), even when started from pwsh 7
+    $exe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $exe)) { $exe = (Get-Process -Id $PID).Path }
+    Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden
+    Write-Host 'Network tool started in its own window. You can close this console.'
     return
 }
 
@@ -173,8 +186,13 @@ $cSub  = Get-NtColor 'Sub'
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NETWORK TOOL // root@lan'
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+# start centred on the screen the mouse is on, at 85 % of its usable height (no wider than about
+# 16:9 on ultrawide screens, never wider than 85 % of the screen)
 $startScreen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
-$form.Bounds = $startScreen.WorkingArea                 # windowed, but as big as the screen (taskbar stays visible)
+$wa = $startScreen.WorkingArea
+$startH = [int]($wa.Height * 0.85)
+$startW = [int][Math]::Min($wa.Width * 0.85, $startH * 1.9)
+$form.Bounds = New-Object System.Drawing.Rectangle(([int]($wa.X + ($wa.Width - $startW) / 2)), ([int]($wa.Y + ($wa.Height - $startH) / 2)), $startW, $startH)
 $form.MinimumSize = New-Object System.Drawing.Size([int](900 * $script:DpiScale), [int](600 * $script:DpiScale))
 $form.BackColor = $cBack
 
@@ -867,7 +885,7 @@ function Set-StartWithWindows {
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut($startupLink)
     $lnk.TargetPath = (Join-Path $PSHOME 'powershell.exe')
-    $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -StartMinimized' -f $scriptPath)
+    $lnk.Arguments = ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached -StartMinimized' -f $scriptPath)
     $lnk.WorkingDirectory = $root
     $lnk.Description = 'Network tool (starts minimized in the system tray)'
     $lnk.Save()
@@ -1013,7 +1031,7 @@ $State.Hooks.Restart = {
             try { Save-NtApStats -State $State } catch { }
         }
         # hidden: no console window for the new copy (the GUI is the only window)
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $scriptPath)
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached' -f $scriptPath)
         # ReallyExit makes FormClosing skip the hide-to-tray step; the "close to tray" setting itself
         # must stay untouched, or the new copy would start with it switched off
         $script:ReallyExit = $true
@@ -1232,7 +1250,7 @@ $State.Tools.OnRestartAdmin = {
     try {
         $scriptPath = $PSCommandPath
         if (-not $scriptPath) { $scriptPath = Join-Path $root 'Network_tool.ps1' }
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $scriptPath)
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -Verb RunAs -WindowStyle Hidden -ArgumentList ('-STA -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Detached' -f $scriptPath)
         $script:ReallyExit = $true           # this copy really exits (FormClosing skips hide-to-tray); the setting stays as it is
         $form.Close()
     } catch { Write-GuiError 'Restart as administrator' $_ }

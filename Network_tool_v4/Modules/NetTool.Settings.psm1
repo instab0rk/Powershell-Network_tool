@@ -50,6 +50,8 @@ function Get-NtDefaultSettings {
         MqttBaseTopic    = 'nettool'
         MqttDiscovery    = $true
         MqttInterval     = 30
+        BtWatch          = $false
+        BtWatchMinutes   = 10
         DhcpPoolStart    = 0
         DhcpPoolEnd      = 0
         DashboardEnabled = $false
@@ -60,7 +62,7 @@ function Get-NtDefaultSettings {
 
 function Get-NtSettingsPath {
     param($State)
-    $dir = [string]$State.Mon.DataDir
+    $dir = [string]$State.Mon.RootDir
     if ($dir -eq '') { return '' }
     Join-Path $dir 'settings.json'
 }
@@ -158,6 +160,9 @@ $script:Spec = @(
     @{ Key = 'MqttBaseTopic'; Label = 'Base topic'; Type = 'text'; Width = 160 },
     @{ Key = 'MqttDiscovery'; Label = 'Home Assistant auto-discovery (sensors appear by themselves)'; Type = 'bool' },
     @{ Key = 'MqttInterval'; Label = 'Publish every (seconds)'; Type = 'int'; Min = 10; Max = 3600 },
+    @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
+    @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
+    @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
     @{ Section = 'DAILY SUMMARY' },
     @{ Key = 'DailySummary'; Label = 'Send a summary of yesterday every day'; Type = 'bool' },
     @{ Key = 'DailySummaryTime'; Label = 'Send at (HH:mm)'; Type = 'time' }
@@ -342,7 +347,7 @@ function Export-NtBackup {
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $dir = [string]$State.Mon.DataDir
+    $dir = [string]$State.Mon.RootDir
     if ($null -ne $State.Hooks -and $null -ne $State.Hooks.FlushData) { try { & $State.Hooks.FlushData } catch { } }
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
     $zip = [System.IO.Compression.ZipFile]::Open($Path, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -378,7 +383,7 @@ function Import-NtBackup {
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $dir = [string]$State.Mon.DataDir
+    $dir = [string]$State.Mon.RootDir
     $zip = $null
     try { $zip = [System.IO.Compression.ZipFile]::OpenRead($Path) } catch { return ('cannot open the file: ' + $_.Exception.Message) }
     try {

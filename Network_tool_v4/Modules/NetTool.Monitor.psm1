@@ -29,7 +29,10 @@ function New-NtMonitorState {
     [CmdletBinding()]
     param([string]$DataDir = '')
     @{
-        DataDir      = $DataDir
+        DataDir      = $DataDir       # folder of the network in use (Data\Networks\<name>)
+        RootDir      = $DataDir       # Data: settings and other files shared by all networks
+        NetKey       = ''
+        Network      = $null
         Ver          = 0
         # outage timeline
         Buckets      = @{ Gateway = (New-Object System.Collections.ArrayList); Internet = (New-Object System.Collections.ArrayList); Dns = (New-Object System.Collections.ArrayList) }
@@ -85,10 +88,15 @@ function New-NtMonitorState {
     }
 }
 
+# Files shared by all networks stay in Data; everything else goes to the folder of the network in
+# use (Data\Networks\<Wi-Fi name or wired router>).
+$script:GlobalData = @('settings.json', 'sleep.csv', 'services.json', 'oui.tsv', 'daily-summaries.log', 'backups', 'captures', 'Networks', 'current-network.txt')
+
 function Get-NtDataFile {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$State, [string]$Name)
+    param([Parameter(Mandatory)]$State, [string]$Name, [switch]$Shared)
     $dir = [string]$State.Mon.DataDir
+    if ($Shared -or $script:GlobalData -contains $Name) { $dir = [string]$State.Mon.RootDir }
     if ($dir -eq '') { return '' }
     try { if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) } } catch { }
     Join-Path $dir $Name
@@ -2602,12 +2610,252 @@ function Get-NtDailySummary {
     }
 }
 
+# ============================================================================ data per network
+# Data\Networks\<name>\ holds devices, outages, alerts, speed tests, history, timeline etc. for one
+# Wi-Fi (by SSID) or one wired connection (by the router's MAC address). Each folder has a
+# network.json that says which network it is, so folders can be renamed freely.
+
+$script:PerNetData = @('devices.json', 'outages.csv', 'alerts.log', 'changes.log', 'speed-history.csv', 'last-state.json', 'ap-stats.json', 'wifi-aps.json', 'walktest.csv', 'walkmap.json', 'routes.log', 'history', 'presence', 'floorplan.png', 'floorplan.jpg', 'floorplan.jpeg', 'floorplan.bmp', 'floorplan.gif')
+$script:NetSkip = 'Virtual|Hyper-V|VMware|VirtualBox|TAP-|TAP |WireGuard|Wintun|VPN|Npcap|Loopback|Bluetooth|Teredo|ZeroTier|Tailscale|Docker|vEthernet|WSL|Fortinet|Cisco AnyConnect|Juniper'
+
+# The router's MAC address from the ARP / neighbour table ('' when not known yet).
+function Get-NtGatewayMac {
+    param([string]$GwIP, [int]$IfIndex = -1)
+    for ($try = 0; $try -lt 2; $try++) {
+        try {
+            $nb = @(Get-NetNeighbor -IPAddress $GwIP -AddressFamily IPv4 -ErrorAction SilentlyContinue)
+            if ($IfIndex -ge 0) {
+                $own = @($nb | Where-Object { [int]$_.InterfaceIndex -eq $IfIndex })
+                if ($own.Count -gt 0) { $nb = $own }
+            }
+            foreach ($x in $nb) {
+                $mac = ([string]$x.LinkLayerAddress).ToUpper()
+                if ($mac -match '^([0-9A-F]{2}-){5}[0-9A-F]{2}$' -and $mac -ne '00-00-00-00-00-00' -and $mac -ne 'FF-FF-FF-FF-FF-FF') { return $mac }
+            }
+        } catch { }
+        if ($try -eq 0) { try { $pg = New-Object System.Net.NetworkInformation.Ping; [void]$pg.Send($GwIP, 300); $pg.Dispose() } catch { } }
+    }
+    ''
+}
+
+# Which network this PC is on: the wired connection if there is one with a router, otherwise the
+# Wi-Fi. $null = no network; Pending = connected but not identified yet (no SSID / router MAC).
+# $Ssid: the SSID when already known (saves a netsh call).
+function Get-NtNetworkIdentity {
+    [CmdletBinding()]
+    param([string]$Ssid = '')
+    $best = $null
+    foreach ($nic in @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())) {
+        try {
+            if ([string]$nic.OperationalStatus -ne 'Up') { continue }
+            $type = [string]$nic.NetworkInterfaceType
+            $kind = ''
+            if ($type -eq 'Wireless80211') { $kind = 'Wi-Fi' } elseif ($type -match 'Ethernet') { $kind = 'Ethernet' } else { continue }
+            if (([string]$nic.Description + ' ' + [string]$nic.Name) -match $script:NetSkip) { continue }
+            $props = $nic.GetIPProperties()
+            $gw = ''
+            foreach ($g in $props.GatewayAddresses) {
+                if ([string]$g.Address.AddressFamily -eq 'InterNetwork' -and $g.Address.ToString() -ne '0.0.0.0') { $gw = $g.Address.ToString(); break }
+            }
+            if ($gw -eq '') { continue }
+            $idx = -1
+            try { $idx = [int]$props.GetIPv4Properties().Index } catch { }
+            $cand = @{ Kind = $kind; Alias = [string]$nic.Name; GwIP = $gw; IfIndex = $idx }
+            if ($null -eq $best -or ($best.Kind -eq 'Wi-Fi' -and $kind -eq 'Ethernet')) { $best = $cand }
+        } catch { }
+    }
+    if ($null -eq $best) { return $null }
+    if ($best.Kind -eq 'Wi-Fi') {
+        if ($Ssid -eq '') { try { $Ssid = [string](Get-NtWifiInfo)['SSID'] } catch { } }
+        if ($Ssid -eq '') { return @{ Pending = $true; Kind = 'Wi-Fi' } }
+        return @{ Pending = $false; Kind = 'Wi-Fi'; Ssid = $Ssid; GwMac = ''; GwIP = $best.GwIP; Alias = $best.Alias; Label = ('Wi-Fi - ' + $Ssid) }
+    }
+    $mac = Get-NtGatewayMac -GwIP $best.GwIP -IfIndex $best.IfIndex
+    if ($mac -eq '') { return @{ Pending = $true; Kind = 'Ethernet' } }
+    @{ Pending = $false; Kind = 'Ethernet'; Ssid = ''; GwMac = $mac; GwIP = $best.GwIP; Alias = $best.Alias; Label = ('Ethernet - router {0} ({1})' -f $best.GwIP, $mac) }
+}
+
+function Get-NtNetworkKey {
+    param($Id)
+    if ($null -eq $Id) { return '' }
+    if ([string]$Id.Kind -eq 'Wi-Fi') { return ('Wi-Fi|' + [string]$Id.Ssid) }
+    ('Ethernet|' + [string]$Id.GwMac)
+}
+
+function ConvertTo-NtFolderName {
+    param([string]$Text)
+    $t = ($Text -replace '[\\/:\*\?"<>\|\x00-\x1F]', '_').Trim().TrimEnd('.')
+    if ($t.Length -gt 60) { $t = $t.Substring(0, 60).Trim() }
+    if ($t -eq '') { $t = 'Network' }
+    $t
+}
+
+function Read-NtNetworkInfo {
+    param([string]$Dir)
+    $f = Join-Path $Dir 'network.json'
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    try { return ([System.IO.File]::ReadAllText($f) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Save-NtNetworkInfo {
+    param([string]$Dir, $Id)
+    try {
+        $old = Read-NtNetworkInfo $Dir
+        $first = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        if ($null -ne $old -and [string]$old.FirstSeen -ne '') { $first = [string]$old.FirstSeen }
+        $o = [pscustomobject]@{
+            Kind = [string]$Id.Kind; Ssid = [string]$Id.Ssid; GwMac = [string]$Id.GwMac; GwIP = [string]$Id.GwIP
+            Label = [string]$Id.Label; Adapter = [string]$Id.Alias; FirstSeen = $first; LastSeen = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        }
+        [System.IO.File]::WriteAllText((Join-Path $Dir 'network.json'), (ConvertTo-Json -InputObject $o), (New-Object System.Text.UTF8Encoding($false)))
+    } catch { Write-NtLog -Level Warn -Message ('network.json: {0}' -f $_.Exception.Message) }
+}
+
+# Finds (or creates) the folder of a network.
+function Resolve-NtNetworkFolder {
+    param($State, $Id)
+    $root = [string]$State.Mon.RootDir
+    if ($root -eq '') { return '' }
+    $nets = Join-Path $root 'Networks'
+    try { if (-not (Test-Path -LiteralPath $nets)) { [void](New-Item -ItemType Directory -Path $nets -Force) } } catch { return '' }
+    foreach ($d in @(Get-ChildItem -LiteralPath $nets -Directory -ErrorAction SilentlyContinue)) {
+        $o = Read-NtNetworkInfo $d.FullName
+        if ($null -eq $o -or [string]$o.Kind -ne [string]$Id.Kind) { continue }
+        if ([string]$Id.Kind -eq 'Wi-Fi' -and [string]$o.Ssid -ceq [string]$Id.Ssid) { return $d.FullName }
+        if ([string]$Id.Kind -eq 'Ethernet' -and [string]$o.GwMac -eq [string]$Id.GwMac) { return $d.FullName }
+    }
+    $name = ConvertTo-NtFolderName ([string]$Id.Label)
+    $dir = Join-Path $nets $name
+    $n = 2
+    while (Test-Path -LiteralPath $dir) { $dir = Join-Path $nets ('{0} {1}' -f $name, $n); $n++ }
+    try { [void](New-Item -ItemType Directory -Path $dir -Force) } catch { return '' }
+    Write-NtLog ('New data folder for {0}: {1}' -f $Id.Label, $dir)
+    $dir
+}
+
+# Moves per-network files from one folder into another (files the target already has stay put).
+function Move-NtNetworkData {
+    param([string]$From, [string]$To)
+    $n = 0
+    foreach ($name in $script:PerNetData) {
+        $src = Join-Path $From $name
+        $dst = Join-Path $To $name
+        if (-not (Test-Path -LiteralPath $src) -or (Test-Path -LiteralPath $dst)) { continue }
+        try { Move-Item -LiteralPath $src -Destination $dst -Force; $n++ } catch { Write-NtLog -Level Warn -Message ('Could not move {0}: {1}' -f $src, $_.Exception.Message) }
+    }
+    $n
+}
+
+function Test-NtLegacyData {
+    param([string]$Root)
+    foreach ($name in 'devices.json', 'outages.csv', 'alerts.log', 'speed-history.csv', 'history', 'presence') {
+        if (Test-Path -LiteralPath (Join-Path $Root $name)) { return $true }
+    }
+    $false
+}
+
+# Re-reads everything that belongs to one network after the folder changed.
+function Import-NtNetworkData {
+    param($State)
+    $m = $State.Mon
+    $summary = [string]$m.LastSummary
+    $m.Inventory = @{}
+    $m.InvBaseline = $false
+    $m.SpeedHist = @()
+    $m.LastValues = @{}
+    $m.Changes = New-Object System.Collections.ArrayList
+    $m.Days = @{}
+    $m.Hours = @{}
+    foreach ($scope in 'Gateway', 'Internet', 'Dns') { $m.Buckets[$scope].Clear() }
+    $m.HistoryLoaded = $false
+    foreach ($k in 'Routes', 'RouteSeen') { if ($m.ContainsKey($k)) { $m.Remove($k) } }
+    Import-NtInventory -State $State
+    Import-NtSpeedHistory -State $State
+    Import-NtApStats -State $State
+    Import-NtKnownAps -State $State
+    Import-NtLastState -State $State
+    # the daily summary is sent once a day, whichever network the PC is on
+    if ([string]::CompareOrdinal($summary, [string]$m.LastSummary) -gt 0) { $m.LastSummary = $summary }
+    $m.Ver = [int]$m.Ver + 1
+}
+
+# Switches the data folder to the network $Id. Returns $true when it changed (the caller then
+# reloads the device timeline, the saved history and the Events tab). Moves data from before
+# networks had folders (or from an unidentified start) into the first network found.
+function Set-NtDataNetwork {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Id, [switch]$NoReload)
+    $m = $State.Mon
+    if ($null -eq $Id -or $Id.Pending) { return $false }
+    $key = Get-NtNetworkKey $Id
+    if ($key -eq [string]$m.NetKey) { return $false }
+    $dir = Resolve-NtNetworkFolder -State $State -Id $Id
+    if ($dir -eq '') { return $false }
+    if (-not $NoReload -and $null -ne $State.Hooks -and $null -ne $State.Hooks.FlushData) { try { & $State.Hooks.FlushData } catch { } }
+    $root = [string]$m.RootDir
+    $oldDir = [string]$m.DataDir
+    $moved = 0
+    if ($oldDir -eq $root -and (Test-NtLegacyData $root)) { $moved = Move-NtNetworkData -From $root -To $dir }
+    elseif ($oldDir -ne '' -and (Split-Path -Leaf $oldDir) -eq 'Not identified') {
+        $moved = Move-NtNetworkData -From $oldDir -To $dir
+        try { if (@(Get-ChildItem -LiteralPath $oldDir -Force -ErrorAction SilentlyContinue).Count -eq 0) { Remove-Item -LiteralPath $oldDir -Force } } catch { }
+    }
+    if ($moved -gt 0) { Write-NtLog ('Moved {0} existing data file(s)/folder(s) into {1}' -f $moved, $dir) }
+    $m.DataDir = $dir
+    $m.NetKey = $key
+    $m.Network = $Id
+    Save-NtNetworkInfo -Dir $dir -Id $Id
+    try { [System.IO.File]::WriteAllText((Join-Path $root 'current-network.txt'), (Split-Path -Leaf $dir)) } catch { }
+    if (-not $NoReload) { Import-NtNetworkData -State $State }
+    Write-NtLog ('Saving data for {0} in {1}' -f $Id.Label, $dir)
+    $true
+}
+
+# Picks the data folder at startup: the network the PC is on, else the one used last time.
+function Initialize-NtDataNetwork {
+    param($State)
+    $m = $State.Mon
+    $root = [string]$m.RootDir
+    if ($root -eq '') { return }
+    $id = $null
+    try { $id = Get-NtNetworkIdentity } catch { Write-NtLog -Level Warn -Message ('Network identity: {0}' -f $_.Exception.Message) }
+    if ($null -ne $id -and -not $id.Pending) { [void](Set-NtDataNetwork -State $State -Id $id -NoReload); return }
+    # not identified yet: the folder used last time (the timer switches as soon as it knows more)
+    $last = ''
+    try { $last = ([System.IO.File]::ReadAllText((Join-Path $root 'current-network.txt'))).Trim() } catch { }
+    $lastDir = ''
+    if ($last -ne '') { $lastDir = Join-Path (Join-Path $root 'Networks') $last }
+    if ($lastDir -ne '' -and (Test-Path -LiteralPath $lastDir)) {
+        $o = Read-NtNetworkInfo $lastDir
+        if ($null -ne $o) {
+            $m.DataDir = $lastDir
+            $m.Network = @{ Pending = $false; Kind = [string]$o.Kind; Ssid = [string]$o.Ssid; GwMac = [string]$o.GwMac; GwIP = [string]$o.GwIP; Alias = [string]$o.Adapter; Label = [string]$o.Label }
+            $m.NetKey = Get-NtNetworkKey $m.Network
+            Write-NtLog ('No network identified yet - using the data of {0} for now' -f $m.Network.Label)
+            return
+        }
+    }
+    if (Test-NtLegacyData $root) { return }       # old layout: stays in Data until a network is known
+    $tmp = Join-Path (Join-Path $root 'Networks') 'Not identified'
+    try { if (-not (Test-Path -LiteralPath $tmp)) { [void](New-Item -ItemType Directory -Path $tmp -Force) } } catch { }
+    $m.DataDir = $tmp
+}
+
+# Label of the network whose data is shown ('' when none yet).
+function Get-NtDataNetworkLabel {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    if ($null -eq $State.Mon -or $null -eq $State.Mon.Network) { return '' }
+    [string]$State.Mon.Network.Label
+}
+
 # ============================================================================ startup
 
 function Initialize-NtMonitor {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [string]$DataDir)
     $State.Mon = New-NtMonitorState -DataDir $DataDir
+    try { Initialize-NtDataNetwork -State $State } catch { Write-NtLog -Level Warn -Message ('Data folder per network: {0}' -f $_.Exception.Message) }
     Import-NtInventory -State $State
     Import-NtServices -State $State
     Import-NtSpeedHistory -State $State
@@ -2618,7 +2866,7 @@ function Initialize-NtMonitor {
 }
 
 Export-ModuleMember -Function Invoke-NtRouteTrace, Invoke-NtRouteWatch, Start-NtRouteJob, Merge-NtRouteResult, Import-NtSleeps, Register-NtSleep, Test-NtWakeGrace, Test-NtAsleepAt, Add-NtSiteWatch, Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
-    New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
+    New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Get-NtNetworkIdentity, Get-NtNetworkKey, Set-NtDataNetwork, Get-NtDataNetworkLabel, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,
     Import-NtInventory, Save-NtInventory, Update-NtInventory, Set-NtDeviceLabel, Get-NtInventoryEntry,

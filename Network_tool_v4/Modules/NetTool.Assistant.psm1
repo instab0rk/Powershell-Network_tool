@@ -439,6 +439,9 @@ function Get-NtAikoReaction {
         'Wi-Fi changed from' { return @{ Text = 'We hopped to another Wi-Fi. Same LAN though, I checked.'; Mood = 'normal' } }
         'roamed' { return @{ Text = 'Wheee, we just roamed to another access point.'; Mood = 'happy' } }
         'Weak Wi-Fi' { return @{ Text = 'My signal bars are shrinking... move closer to the router, {HOST}?'; Mood = 'dizzy' } }
+        '^Bluetooth: .*(spam|pop-up)' { return @{ Text = 'Someone nearby is spamming Bluetooth pop-ups. Probably a Flipper Zero. Just tap Cancel, {HOST}.'; Mood = 'dizzy' } }
+        '^Bluetooth: .*(tracker|AirTag|Tile|SmartTag)' { return @{ Text = ('A tracker is hanging around us. Is it yours? {0}' -f $short); Mood = 'dizzy' } }
+        '^Bluetooth: ' { return @{ Text = ('Bluetooth weirdness: {0}' -f $short); Mood = 'dizzy' } }
         'ARP|spoof|Evil twin|hijack|interception|Rogue|MAC address changed' { return @{ Text = ('RED ALERT! Something smells like a hack: {0}' -f $short); Mood = 'dizzy' } }
         'Duplicate IP' { return @{ Text = 'Two devices are fighting over one address. Grab popcorn.'; Mood = 'dizzy' } }
         'IoT' { return @{ Text = 'Your smart gadgets are gossiping on the main network. I do not trust that kettle.'; Mood = 'normal' } }

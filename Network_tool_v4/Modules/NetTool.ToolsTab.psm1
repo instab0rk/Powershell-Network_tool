@@ -21,7 +21,8 @@ $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Models.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Intel.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Checks.psm1'),
-    (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1')
+    (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Bluetooth.psm1')
 )
 
 $script:TS = $null            # the shared $State
@@ -46,7 +47,8 @@ $script:ToolList = @(
     @('gameping', 'Game server ping'),
     @('vpn', 'VPN leak test'),
     @('ipplan', 'IP planner'),
-    @('router', 'Router info')
+    @('router', 'Router info'),
+    @('bt', 'Bluetooth scan')
 )
 
 # ============================================================================ small control helpers
@@ -423,6 +425,14 @@ function Invoke-NtToolAction {
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
         }
+        'bt' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'bt'; return }
+            $ui.Out.Clear()
+            $secs = 15
+            if ([string]$ui.Duration.SelectedItem -match '^(\d+)') { $secs = [int]$Matches[1] }
+            $cls = -not ([string]$ui.Mode.SelectedItem -like '*LE only*')
+            Start-NtToolJob 'bt' $Key 'Invoke-NtToolBluetooth' @{ Seconds = $secs; Classic = $cls }
+        }
         'vpn' {
             $ui.Out.Clear()
             Start-NtToolJob 'vpn' $Key 'Invoke-NtToolVpnLeak' @{ IgdLocation = (Get-NtIgdLocation) }
@@ -717,7 +727,10 @@ function Import-NtWalkMap {
             $o = (Get-Content -Raw -LiteralPath $j) | ConvertFrom-Json
             $script:Map.Points.Clear()
             foreach ($p in @($o.Points | Where-Object { $null -ne $_ })) { [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$p.X; Y = [double]$p.Y; Signal = [double]$p.Signal; Location = [string]$p.Location; RouterMs = [string]$p.RouterMs; Loss = [string]$p.Loss }) }
-            if ([string]$o.Image -ne '' -and (Test-Path -LiteralPath ([string]$o.Image))) { Set-NtWalkMapImage -Path ([string]$o.Image) -Keep $true }
+            $img = [string]$o.Image
+            # the floor plan moved with its network folder: look for it next to walkmap.json
+            if ($img -ne '' -and -not (Test-Path -LiteralPath $img)) { $img = Get-NtMapFile ([System.IO.Path]::GetFileName($img)) }
+            if ($img -ne '' -and (Test-Path -LiteralPath $img)) { Set-NtWalkMapImage -Path $img -Keep $true }
         }
     } catch { Write-NtLog -Level Warn -Message ('walkmap.json: {0}' -f $_.Exception.Message) }
 }
@@ -1047,6 +1060,13 @@ function New-NtToolsTab {
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'vpn' 'run')))
     $script:UI['vpn'] = $u
 
+    # ---- Bluetooth scan
+    $u = New-NtToolPanel 'bt' 'Bluetooth scan' 'Listens for Bluetooth devices around this PC and flags suspicious ones: pop-up spam attacks (Flipper Zero and similar), hacking gadgets, trackers that follow you (AirTag, Tile, SmartTag) and look-alikes of devices paired with this PC. Read-only: it never connects or pairs.'
+    $u.Duration = New-NtTCombo -Items @('15 s', '30 s', '60 s') -Width 80
+    $u.Mode = New-NtTCombo -Items @('LE + classic Bluetooth', 'LE only (quicker)') -Width 190
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Listen for'), $u.Duration, $u.Mode, (New-NtTButton 'Scan' 'bt' 'run'), (New-NtTButton 'Stop' 'bt' 'stop')))
+    $script:UI['bt'] = $u
+
     # ---- Fix-it
     $u = New-NtToolPanel 'fixit' 'Fix-it' 'Standard Windows network repairs, from harmless to drastic. Start with "Quick diagnosis". Actions that drop the connection ask first; some need administrator rights.' 2
     $u.Bars[0].Controls.AddRange(@((New-NtTButton 'Quick diagnosis' 'fixit' 'diag'), (New-NtTButton 'Flush DNS cache' 'fixit' 'flushdns'), (New-NtTButton 'Renew IP address' 'fixit' 'renew'), (New-NtTButton 'Release + renew' 'fixit' 'release')))
@@ -1138,6 +1158,23 @@ function Update-NtToolsTab {
     }
 }
 
+# The data folder changed to another network: show that network's floor plan and heat map.
+function Update-NtToolsNetwork {
+    [CmdletBinding()]
+    param()
+    if ($null -ne $script:Map.Image) { try { $script:Map.Image.Dispose() } catch { } }
+    $script:Map.Image = $null
+    $script:Map.ImagePath = ''
+    $script:Map.Points.Clear()
+    $script:Map.Pending = $null
+    $script:Map.Unplaced = $null
+    if ($null -ne $script:Map.Heat) { try { $script:Map.Heat.Dispose() } catch { } }
+    $script:Map.Heat = $null
+    $script:Map.HeatKey = ''
+    try { Import-NtWalkMap } catch { }
+    try { if ($null -ne $script:UI['walk'] -and $null -ne $script:UI['walk'].Map) { $script:UI['walk'].Map.Invalidate() } } catch { }
+}
+
 # Opens the Tools tab on one tool with a value filled in (used by the LAN details right-click menu).
 function Show-NtTool {
     [CmdletBinding()]
@@ -1211,4 +1248,4 @@ function Stop-NtAllToolJobs {
     $script:Jobs.Clear()
 }
 
-Export-ModuleMember -Function New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs
+Export-ModuleMember -Function Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

@@ -488,3 +488,41 @@ HOME ASSISTANT / MQTT / PROMETHEUS
   Prometheus / Grafana: with the phone dashboard on, scrape
   http://<PC IP>:8787/<key>/metrics (nettool_ping_ms, nettool_loss_percent,
   nettool_internet_up, nettool_devices_online, nettool_link_up, ...).
+
+BLUETOOTH SCAN (Tools) AND BLUETOOTH WATCH (Settings)
+  Listens for Bluetooth LE advertisements (15/30/60 s) and, optionally, runs a
+  classic Bluetooth inquiry (about 8-10 s). Shows each device with signal (dBm),
+  name, maker and what it is, plus the devices paired with this PC. Flags:
+  - pop-up spam attacks (Apple "AirPods nearby", Windows Swift Pair, Google Fast
+    Pair, Samsung) as sent by Flipper Zero and similar gadgets;
+  - names of known hacking gadgets (Flipper, ESP32 Marauder, Ubertooth, ...);
+  - trackers: AirTag / Find My separated from its owner, Tile, SmartTag, Chipolo;
+  - a device using the name of one of your paired devices with another address.
+  Settings -> BLUETOOTH WATCH runs a 15 s listen every N minutes and raises alerts
+  (category "Security and network checks"); a separated Find My tracker seen in
+  3 checks in a row gets a stronger warning.
+  Limits: needs a Bluetooth adapter that is turned on. Windows can only listen -
+  it cannot see Wi-Fi-style "Bluetooth networks", and nothing is ever connected
+  to or paired. Phones and AirTags change their address every 10-15 minutes, so
+  one device can appear several times. Only a hint, not proof: a tracker found
+  once on a bus is normal; one that follows you for hours is not.
+
+DATA PER NETWORK (Data\Networks)
+  Everything the tool remembers about a network lives in its own folder:
+    Data\Networks\Wi-Fi - <network name>\
+    Data\Networks\Ethernet - router <router IP> (<router MAC>)\
+  Wi-Fi is told apart by its name (SSID), a cable connection by the router's MAC
+  address. When both are connected, the cable wins (Windows uses it too). VPN and
+  virtual adapters are ignored.
+  Per network: devices.json (known devices, labels, watches), outages.csv,
+  alerts.log, changes.log, speed-history.csv, history\, presence\ (device
+  timeline), trusted access points, AP comparison, route log, walk test, floor
+  plan and heat map.
+  Shared by all networks (stay in Data): settings.json, services.json (site
+  watch), sleep.csv, oui.tsv, daily-summaries.log, backups\, captures\.
+  Each folder has a network.json saying which network it is, so you can rename
+  the folders as you like. Switching networks switches the folder within a few
+  seconds; the window title shows which network's data is in use. "Open data
+  folder" (Health tab) opens the current network's folder.
+  Upgrading: the first time, the existing files in Data are moved into the
+  folder of the network the PC is on at that moment.

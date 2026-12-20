@@ -65,7 +65,7 @@ if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -111,6 +111,7 @@ $State.Runspaces = @{
     Checks  = (New-NtRunspace)
     Mdns    = (New-NtRunspace)
     Route   = (New-NtRunspace)
+    Bt      = (New-NtRunspace)
 }
 $State.Mdns = @{}
 
@@ -142,6 +143,12 @@ $script:IntelJob = $null
 $script:MdnsJob = $null
 $script:RouteJob = $null
 $script:NextRoute = (Get-Date).AddMinutes(2)
+$script:BtJob = $null
+$script:NextBt = (Get-Date).AddMinutes(1)
+$script:NetIdNext = (Get-Date).AddSeconds(20)
+$script:NetIdForce = $false
+$script:NetIdPending = $false
+$script:HistStale = $false
 $script:LastMdns = [DateTime]::MinValue
 $script:FirstDataAt = [DateTime]::MinValue
 $script:LastIntel = [DateTime]::MinValue
@@ -188,6 +195,7 @@ $cSub  = Get-NtColor 'Sub'
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NETWORK TOOL // root@lan'
+try { $lbl0 = Get-NtDataNetworkLabel -State $State; if ($lbl0 -ne '') { $form.Text += ' // ' + $lbl0 } } catch { }
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 # start centred on the screen the mouse is on, at 85 % of its usable height (no wider than about
 # 16:9 on ultrawide screens, never wider than 85 % of the screen)
@@ -711,6 +719,7 @@ function Test-NetworkChange {
         $script:NetSig = $sig
         $script:NetSigPending = '<none>'
         $script:LastSsid = ''
+        try { Update-DataNetwork -Force $true } catch { Write-GuiError 'Data folder per network' $_ }
         Invoke-NetworkChanged -Old $old -New $sig -Full $true
         return
     }
@@ -724,6 +733,45 @@ function Test-NetworkChange {
         }
         $script:LastSsid = $ssid
     }
+}
+
+# ---- data folder per network (Data\Networks\<Wi-Fi name or wired router>)
+function Update-FormTitle {
+    $lbl = ''
+    try { $lbl = Get-NtDataNetworkLabel -State $State } catch { }
+    if ($lbl -ne '') { $form.Text = 'NETWORK TOOL // root@lan // ' + $lbl } else { $form.Text = 'NETWORK TOOL // root@lan' }
+}
+
+function Invoke-DataNetworkChanged {
+    try { Initialize-NtPresence -State $State } catch { Write-GuiError 'Device timeline reload' $_ }
+    if ($null -ne $script:HistJob) { $script:HistStale = $true }
+    else { try { $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History } catch { Write-GuiError 'History reload' $_ } }
+    try { if ($null -ne $State.EvTl) { $State.EvTl.Loaded = [DateTime]::MinValue } } catch { }
+    try { Update-NtToolsNetwork } catch { }
+    Update-FormTitle
+}
+
+# Cheap most of the time; asks Windows (netsh / neighbour table) only after a network change,
+# while the network is not identified yet, when the Wi-Fi name changed, and once a minute.
+function Update-DataNetwork {
+    param([bool]$Force = $false)
+    $now = Get-Date
+    $m = $State.Mon
+    $ssid = ''
+    try { $ssid = [string](Get-NtWifiSummary $m.Wifi.Info).SSID } catch { }
+    $cur = $m.Network
+    if ($ssid -ne '' -and $null -ne $cur -and [string]$cur.Kind -eq 'Wi-Fi' -and $ssid -cne [string]$cur.Ssid) { $Force = $true }
+    $fresh = ($Force -or $script:NetIdForce -or $script:NetIdPending)
+    if (-not $fresh -and $now -lt $script:NetIdNext) { return }
+    if (-not $Force -and $script:NetIdPending -and $now -lt $script:NetIdNext) { return }
+    $script:NetIdForce = $false
+    $id = $null
+    try { if ($fresh) { $id = Get-NtNetworkIdentity } else { $id = Get-NtNetworkIdentity -Ssid $ssid } } catch { }
+    if ($null -eq $id) { $script:NetIdPending = $false; $script:NetIdNext = $now.AddSeconds(60); return }     # no network: keep the folder
+    if ($id.Pending) { $script:NetIdPending = $true; $script:NetIdNext = $now.AddSeconds(5); return }
+    $script:NetIdPending = $false
+    $script:NetIdNext = $now.AddSeconds(60)
+    if (Set-NtDataNetwork -State $State -Id $id) { Invoke-DataNetworkChanged }
 }
 
 function Start-Intel {
@@ -1135,8 +1183,10 @@ $mon.Health.Edit.Add_Click({
 })
 $mon.Health.Folder.Add_Click({
     try {
-        if (-not (Test-Path -LiteralPath $dataDir)) { [void](New-Item -ItemType Directory -Path $dataDir -Force) }
-        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $dataDir)
+        $openDir = [string]$State.Mon.DataDir
+        if ($openDir -eq '') { $openDir = $dataDir }
+        if (-not (Test-Path -LiteralPath $openDir)) { [void](New-Item -ItemType Directory -Path $openDir -Force) }
+        Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $openDir)
     } catch { Write-GuiError 'Open data folder' $_ }
 })
 $mon.Health.Notify.Add_CheckedChanged({
@@ -1530,6 +1580,7 @@ $timer.Add_Tick({
             } catch { }
         }
         try { Test-NetworkChange } catch { Write-GuiError 'Network change' $_ }
+        try { Update-DataNetwork } catch { Write-GuiError 'Data folder per network' $_ }
         try {
             if (Update-NtLinks -State $State) { $canvas.Invalidate() }
         } catch {
@@ -1695,7 +1746,12 @@ $timer.Add_Tick({
         if ($null -ne $script:HistJob -and (Test-NtWorkerDone $script:HistJob)) {
             $w = $script:HistJob
             $script:HistJob = $null
-            Merge-NtHistoryLoad -State $State -Result (Complete-NtWorker $w)
+            $hres = Complete-NtWorker $w
+            if ($script:HistStale) {
+                # loaded for the network used before: load the current one's instead
+                $script:HistStale = $false
+                $script:HistJob = Start-NtHistoryLoad -State $State -Runspace $State.Runspaces.History
+            } else { Merge-NtHistoryLoad -State $State -Result $hres }
         }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'monitoring') $_ }
@@ -1734,6 +1790,20 @@ $timer.Add_Tick({
         } elseif ($State.HasData -and -not $State.Paused -and (Get-Date) -ge $script:NextRoute) {
             $script:NextRoute = (Get-Date).AddMinutes(15)
             $script:RouteJob = Start-NtRouteJob -State $State -Runspace $State.Runspaces.Route
+        }
+        if ($null -ne $script:BtJob) {
+            if (Test-NtWorkerDone $script:BtJob) {
+                $w = $script:BtJob
+                $script:BtJob = $null
+                $btRes = $null
+                try { $btRes = Complete-NtWorker $w } catch { }
+                try { Merge-NtBtWatch -State $State -Scan $btRes -Alert { param($lv, $tx) Add-NtAlert -State $State -Level $lv -Text $tx } } catch { Write-NtLog -Level Warn -Message ('Bluetooth watch: ' + $_.Exception.Message) }
+            }
+        } elseif ([bool]$State.Settings['BtWatch'] -and -not $State.Paused -and (Get-Date) -ge $script:NextBt) {
+            $btMin = 10
+            try { $btMin = [Math]::Max(2, [int]$State.Settings['BtWatchMinutes']) } catch { }
+            $script:NextBt = (Get-Date).AddMinutes($btMin)
+            $script:BtJob = Start-NtBtWatchJob -Runspace $State.Runspaces.Bt -Seconds 15
         }
         if ($null -ne $script:WifiJob) {
             if (Test-NtWorkerDone $script:WifiJob) {

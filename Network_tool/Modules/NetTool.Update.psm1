@@ -4,14 +4,14 @@
 #              you are behind; updating is "git pull --ff-only" (your own git login is used)
 #   release  - otherwise: the latest GitHub release of Settings -> UPDATES -> repository
 #              (owner/name) is compared with this version; updating downloads it and replaces the
-#              program files (Network_tool.ps1, Modules, Launcher, Build-Exe.ps1, README,
+#              program files (Network_tool.ps1, Modules, Launcher, Build-Exe.ps1,
 #              speed-servers.json). Data and Libs are never touched; the old files are kept in
 #              Data\backups\code-<version>.
 # Both run in a worker runspace. ASCII only.
 
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 
-$script:CodeItems = @('Network_tool.ps1', 'Modules', 'Launcher', 'Build-Exe.ps1', 'README.txt', 'speed-servers.json')
+$script:CodeItems = @('Network_tool.ps1', 'Modules', 'Launcher', 'Build-Exe.ps1', 'speed-servers.json')
 
 function Get-NtGitExe {
     $c = Get-Command git.exe -ErrorAction SilentlyContinue

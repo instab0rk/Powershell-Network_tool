@@ -1838,6 +1838,8 @@ function New-NtToolsTab {
     # ---- Wi-Fi walk test
     $u = New-NtToolPanel 'walk' 'Wi-Fi walk test + heat map' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
     $u.Location = New-NtTBox '' 220
+    # Enter in the spot name = "Measure here" (on the spot marked on the map, if any)
+    $u.Location.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $e.SuppressKeyPress = $true; try { Invoke-NtToolAction -Key 'walk' -Action 'run' } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } } })
     $u.Relative = New-Object System.Windows.Forms.CheckBox
     $u.Relative.Text = 'Compare my spots (weakest red, strongest green)'
     $u.Relative.AutoSize = $true

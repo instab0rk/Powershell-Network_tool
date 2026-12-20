@@ -442,3 +442,49 @@ WINDOW SIZE AND SCALING
   finish resizing, maximize or restore. On ultrawide screens the content stays
   about 16:9-wide and centred; the sides show plain background. The toolbar and
   the tab buttons wrap onto extra rows when space runs out.
+
+SEARCH (LAN details)
+  Type in "Search" (or press Ctrl+F): every word must appear somewhere in the row -
+  name, IP, MAC, vendor, type, ports, services. Esc clears.
+
+SLEEP AWARENESS
+  A gap of more than 45 s between the tool's timer ticks is recorded as "PC asleep"
+  (Data\sleep.csv). Outages open at that moment are closed quietly, and for 90 s
+  after waking (while the network reconnects) outage, device and adapter alerts are
+  only logged. Health -> outage timeline shows a "PC asleep" lane.
+
+ROUTE WATCH (Path tab)
+  Every 15 minutes a quick traceroute to the internet probe host and to 8.8.8.8.
+  An alert is raised when the route changes to one not seen in the last 12 checks
+  (load-balanced ISPs alternate between routes), and when packet loss starts at a
+  hop and continues to the destination. History: Data\routes.log.
+
+EVENTS TAB
+  One zoomable timeline of the last 7 days: internet / router / DNS outages, PC
+  asleep, network and cable changes, Wi-Fi, devices, speed tests, security and
+  service alerts (from alerts.log, outages.csv, sleep.csv and the speed history).
+  Buttons pick 1 h - 7 days and pan; the mouse wheel zooms around the pointer;
+  hover a mark for details. Export PNG works here too.
+
+IP PLANNER (Tools)
+  An ASCII map of your /24: router, this PC, devices online / known offline, free
+  addresses inside and outside the DHCP pool. Enter your router's real DHCP range
+  under Settings -> IP PLANNER (otherwise it is estimated). Lists the devices that
+  should keep the same address (consoles, printers, NAS, cameras, servers, devices
+  you named) with the DHCP reservation to make in the router.
+
+ROUTER INFO (Tools)
+  From UPnP: name, maker, model, firmware (when published), internet IP, connection
+  status and uptime, NAT, WAN link type and speed, WAN traffic counters, port
+  forwards; plus where the admin page answers. "Open admin page" opens it.
+
+HOME ASSISTANT / MQTT / PROMETHEUS
+  Settings -> HOME ASSISTANT / MQTT: broker address, optional user/password, then
+  "Test MQTT". With auto-discovery on, a device "Network tool <PC name>" appears in
+  Home Assistant with sensors for router / internet ping and loss, devices online,
+  Wi-Fi signal, last speed test, public IP, status and an "Internet" connectivity
+  sensor. State JSON: <base topic>/<pc name>/state (retained). Plain MQTT (1883)
+  only; no TLS.
+  Prometheus / Grafana: with the phone dashboard on, scrape
+  http://<PC IP>:8787/<key>/metrics (nettool_ping_ms, nettool_loss_percent,
+  nettool_internet_up, nettool_devices_online, nettool_link_up, ...).

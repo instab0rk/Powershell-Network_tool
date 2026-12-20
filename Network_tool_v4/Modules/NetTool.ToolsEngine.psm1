@@ -1345,6 +1345,100 @@ function Invoke-NtToolVpnLeak {
     Write-NtToolLine $Sync 'Browser-only leaks (WebRTC) are not covered: test those in the browser itself.'
 }
 
+# ============================================================================ router info
+
+function Invoke-NtToolRouterInfo {
+    [CmdletBinding()]
+    param($Sync, [string]$IgdLocation = '', [string]$Gateway = '', [string]$GwMac = '', [string]$GwVendor = '')
+    Write-NtToolLine $Sync 'ROUTER INFO'
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync ('Address        : {0}' -f $(if ($Gateway) { $Gateway } else { 'unknown (no gateway)' }))
+    if ($GwMac) { Write-NtToolLine $Sync ('MAC / maker    : {0}  {1}' -f $GwMac, $GwVendor) }
+    $admin = ''
+    if ($IgdLocation -ne '') {
+        try {
+            $wc = New-Object System.Net.WebClient
+            $xmlText = $wc.DownloadString($IgdLocation)
+            $wc.Dispose()
+            [xml]$x = $xmlText
+            $d = $x.root.device
+            $base = New-Object System.Uri($IgdLocation)
+            foreach ($f in @(@('Name', 'friendlyName'), @('Maker', 'manufacturer'), @('Model', 'modelName'), @('Model number', 'modelNumber'), @('Description', 'modelDescription'), @('Serial', 'serialNumber'))) {
+                $v = [string]$d.($f[1])
+                if ($v -ne '') { Write-NtToolLine $Sync ('{0,-15}: {1}' -f $f[0], $v) }
+            }
+            if ([string]$x.root.SelectSingleNode('//*[local-name()="softwareVersion"]').InnerText -ne '') { Write-NtToolLine $Sync ('Firmware       : {0}' -f $x.root.SelectSingleNode('//*[local-name()="softwareVersion"]').InnerText) }
+            $pres = [string]$d.presentationURL
+            if ($pres -ne '') { try { $admin = (New-Object System.Uri($base, $pres)).ToString() } catch { $admin = $pres } }
+            $svcs = @($x.SelectNodes('//*[local-name()="serviceType"]') | ForEach-Object { ($_.InnerText -replace '^urn:schemas-upnp-org:service:', '') })
+            if ($svcs.Count -gt 0) { Write-NtToolLine $Sync ('UPnP services  : {0}' -f ($svcs -join ', ')) }
+        } catch { Write-NtToolLine $Sync ('(UPnP description could not be read: {0})' -f $_.Exception.Message) }
+        Write-NtToolLine $Sync ''
+        $call = { param($act) try { Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WAN(IP|PPP)Connection:\d' -Action $act } catch { $null } }
+        $ext = & $call 'GetExternalIPAddress'
+        if ($null -ne $ext) { Write-NtToolLine $Sync ('Internet IP    : {0}' -f $ext['NewExternalIPAddress']) }
+        $st = & $call 'GetStatusInfo'
+        if ($null -ne $st) {
+            $up = [long]0; [void][long]::TryParse([string]$st['NewUptime'], [ref]$up)
+            $ts = [TimeSpan]::FromSeconds($up)
+            Write-NtToolLine $Sync ('Connection     : {0}, up {1} d {2} h {3} min{4}' -f $st['NewConnectionStatus'], [int]$ts.TotalDays, $ts.Hours, $ts.Minutes, $(if ([string]$st['NewLastConnectionError'] -notin '', 'ERROR_NONE') { ', last error ' + $st['NewLastConnectionError'] } else { '' }))
+        }
+        $nat = & $call 'GetNATRSIPStatus'
+        if ($null -ne $nat) { Write-NtToolLine $Sync ('NAT enabled    : {0}' -f $(if ([string]$nat['NewNATEnabled'] -eq '1') { 'yes' } else { 'no' })) }
+        $ct = & $call 'GetConnectionTypeInfo'
+        if ($null -ne $ct) { Write-NtToolLine $Sync ('Connection type: {0}' -f $ct['NewConnectionType']) }
+        try {
+            $lp = Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WANCommonInterfaceConfig:\d' -Action 'GetCommonLinkProperties'
+            if ($null -ne $lp) {
+                $dn = [double]0; $upr = [double]0
+                [void][double]::TryParse([string]$lp['NewLayer1DownstreamMaxBitRate'], [ref]$dn)
+                [void][double]::TryParse([string]$lp['NewLayer1UpstreamMaxBitRate'], [ref]$upr)
+                Write-NtToolLine $Sync ('WAN link       : {0}, {1}, max {2:N0} / {3:N0} Mbit/s' -f $lp['NewWANAccessType'], $lp['NewPhysicalLinkStatus'], ($dn / 1e6), ($upr / 1e6))
+            }
+            $rx = Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WANCommonInterfaceConfig:\d' -Action 'GetTotalBytesReceived'
+            $tx = Invoke-NtUpnpAction -Location $IgdLocation -ServicePattern 'WANCommonInterfaceConfig:\d' -Action 'GetTotalBytesSent'
+            if ($null -ne $rx -and $null -ne $tx) {
+                $r = [double]0; $t = [double]0
+                [void][double]::TryParse([string]$rx['NewTotalBytesReceived'], [ref]$r); [void][double]::TryParse([string]$tx['NewTotalBytesSent'], [ref]$t)
+                Write-NtToolLine $Sync ('WAN traffic    : {0:N1} GB down, {1:N1} GB up (since the router counter reset; 32-bit counters wrap at 4 GB on many routers)' -f ($r / 1GB), ($t / 1GB))
+            }
+        } catch { }
+        try {
+            $pm = Get-NtUpnpPortMaps -Location $IgdLocation
+            if ($pm.Found) {
+                Write-NtToolLine $Sync ('Port forwards  : {0} opened via UPnP' -f @($pm.Maps).Count)
+                foreach ($mp in @($pm.Maps)) { Write-NtToolLine $Sync ('                 {0} {1} -> {2}:{3}  {4}' -f $mp.Protocol, $mp.External, $mp.Client, $mp.Internal, $mp.Description) }
+            }
+        } catch { }
+    } else {
+        Write-NtToolLine $Sync 'UPnP           : not found (off on the router, or the port / UPnP scan has not run yet)'
+    }
+    # admin page
+    Write-NtToolLine $Sync ''
+    if ($Gateway) {
+        foreach ($u in @(('https://{0}/' -f $Gateway), ('http://{0}/' -f $Gateway))) {
+            try {
+                $req = [System.Net.HttpWebRequest]::Create($u)
+                $req.Timeout = 3000
+                $req.AllowAutoRedirect = $false
+                $req.Method = 'GET'
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                $resp = $null
+                try { $resp = $req.GetResponse() } catch [System.Net.WebException] { $resp = $_.Exception.Response }
+                if ($null -ne $resp) {
+                    $srv = [string]$resp.Headers['Server']
+                    Write-NtToolLine $Sync ('Admin page     : {0}  (HTTP {1}{2})' -f $u, [int]$resp.StatusCode, $(if ($srv) { ', server ' + $srv } else { '' }))
+                    $resp.Close()
+                    if ($admin -eq '') { $admin = $u }
+                }
+            } catch { } finally { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+        }
+    }
+    if ($admin -ne '') { Write-NtToolLine $Sync ('Open it with the button above: {0}' -f $admin); $Sync.AdminUrl = $admin }
+    Write-NtToolLine $Sync ''
+    Write-NtToolLine $Sync 'Tips: keep the firmware updated (check the maker''s site for your model), change the default admin password, and turn off remote administration and WPS if you do not use them.'
+}
+
 Export-ModuleMember -Function Write-NtToolLine, New-NtToolSync, Send-NtWakeOnLan, Get-NtSubnetInfo, ConvertTo-NtPortList, Get-NtServiceBanner,
     Invoke-NtToolPortScan, Invoke-NtToolDns, Invoke-NtToolWhois, Invoke-NtToolPerfServer, Invoke-NtToolPerfClient, Invoke-NtToolWalk,
-    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing, Get-NtHttpText, Invoke-NtToolVpnLeak
+    Test-NtIsAdmin, Invoke-NtToolCapture, Get-NtBulkAsn, Test-NtPrivateAddr, Invoke-NtToolConnections, Invoke-NtToolListening, Invoke-NtToolFix, Invoke-NtStun, Invoke-NtToolNat, Invoke-NtToolGamePing, Get-NtHttpText, Invoke-NtToolVpnLeak, Invoke-NtToolRouterInfo

@@ -27,6 +27,7 @@ $script:ToolModules = @(
 $script:TS = $null            # the shared $State
 $script:UI = @{}              # tool key -> controls
 $script:Jobs = @{}            # job key -> running job
+$script:RouterAdmin = ''      # admin page found by "Router info"
 $script:Inputs = New-Object System.Collections.ArrayList
 $script:WalkRows = New-Object System.Collections.ArrayList
 $script:ToolList = @(
@@ -43,7 +44,9 @@ $script:ToolList = @(
     @('fixit', 'Fix-it'),
     @('nat', 'NAT type (gaming)'),
     @('gameping', 'Game server ping'),
-    @('vpn', 'VPN leak test')
+    @('vpn', 'VPN leak test'),
+    @('ipplan', 'IP planner'),
+    @('router', 'Router info')
 )
 
 # ============================================================================ small control helpers
@@ -153,7 +156,7 @@ function Add-NtToolOutput {
     param([string]$Key, [string]$Text)
     if (-not $script:UI.ContainsKey($Key)) { return }
     $out = $script:UI[$Key].Out
-    $out.AppendText($Text + "`r`n")
+    Add-NtTextKeepScroll $out ($Text + "`r`n")
 }
 
 # ============================================================================ helpers that read $State
@@ -402,6 +405,24 @@ function Invoke-NtToolAction {
             $wait = ([string]$ui.Mode.SelectedItem -like '*closing*')
             Start-NtToolJob 'conns' $Key 'Invoke-NtToolConnections' @{ IncludeWaiting = $wait; Filter = ([string]$ui.Filter.Text).Trim() }
         }
+        'ipplan' {
+            $ui.Out.Clear()
+            Invoke-NtIpPlan -Key $Key
+        }
+        'router' {
+            if ($Action -eq 'open') {
+                $u = 'http://' + [string]$st.GwIP + '/'
+                if ([string]$script:RouterAdmin -ne '') { $u = [string]$script:RouterAdmin }
+                if ([string]$st.GwIP -ne '') { Start-Process $u }
+                return
+            }
+            $ui.Out.Clear()
+            $gwDev = $null
+            foreach ($s in @($st.Topology.Subnets)) { if ($s.HasGateway) { $gwDev = $s.Gateway; break } }
+            $mac = ''; $ven = ''
+            if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
+            Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
         'vpn' {
             $ui.Out.Clear()
             Start-NtToolJob 'vpn' $Key 'Invoke-NtToolVpnLeak' @{ IgdLocation = (Get-NtIgdLocation) }
@@ -518,6 +539,98 @@ function Add-NtWalkRow {
         Add-NtToolOutput 'walk' ('Strongest: {0} ({1}%)   weakest: {2} ({3}%). Below ~40% expect slow speeds and drop-outs; a mesh node or extender works best where the signal is still 50-70%.' -f $best.Location, $best.SignalPct, $worst.Location, $worst.SignalPct)
     }
     Add-NtToolOutput 'walk' ('(saved to Data\walktest.csv)')
+}
+
+# ---------------------------------------------------------------------------- IP planner (GUI side)
+
+function Invoke-NtIpPlan {
+    param([string]$Key)
+    $st = $script:TS
+    $out = New-Object System.Collections.ArrayList
+    $sub = $null
+    foreach ($s in @($st.Topology.Subnets)) { if ($s.HasGateway) { $sub = $s; break } }
+    if ($null -eq $sub) { foreach ($s in @($st.Topology.Subnets)) { $sub = $s; break } }
+    if ($null -eq $sub) { Add-NtToolOutput $Key 'No network scanned yet.'; return }
+    $selfIp = [string]$sub.Self.IP
+    $gwIp = ''
+    if ($sub.HasGateway) { $gwIp = [string]$sub.Gateway.IP }
+    $o = $selfIp.Split('.')
+    $prefix = ('{0}.{1}.{2}.' -f $o[0], $o[1], $o[2])
+    # who uses which address
+    $use = @{}
+    foreach ($d in (@($sub.Hosts) + $sub.Hub)) { if ($null -ne $d -and [string]$d.IP -like ($prefix + '*')) { $use[[int]([string]$d.IP).Split('.')[3]] = $d } }
+    $known = @{}
+    foreach ($e in @($st.Mon.Inventory.Values)) { if ([string]$e.IP -like ($prefix + '*')) { $known[[int]([string]$e.IP).Split('.')[3]] = $e } }
+    # DHCP pool: from Settings, else estimated
+    $set = $st.Settings
+    $p0 = 0; $p1 = 0; $poolNote = ''
+    try { $p0 = [int]$set['DhcpPoolStart']; $p1 = [int]$set['DhcpPoolEnd'] } catch { }
+    if ($p0 -ge 1 -and $p1 -ge $p0 -and $p1 -le 254) { $poolNote = 'from Settings' }
+    else {
+        $obs = @(@($use.Keys) + @($known.Keys) | Where-Object { $_ -ne [int]$gwIp.Split('.')[-1] } | Sort-Object -Unique)
+        if ($obs.Count -gt 0) {
+            $lo = [int]($obs | Measure-Object -Minimum).Minimum; $hi = [int]($obs | Measure-Object -Maximum).Maximum
+            # snap to the usual router defaults
+            $cands = @(@(2, 254), @(100, 199), @(100, 249), @(100, 254), @(10, 254), @(50, 250), @(64, 253), @(20, 250), @(2, 200))
+            $best = $null
+            foreach ($c in $cands) { if ($lo -ge $c[0] -and $hi -le $c[1]) { if ($null -eq $best -or ($c[1] - $c[0]) -lt ($best[1] - $best[0])) { $best = $c } } }
+            if ($null -eq $best) { $best = @($lo, $hi) }
+            $p0 = [int]$best[0]; $p1 = [int]$best[1]
+            $poolNote = 'ESTIMATED from the addresses in use - check the router''s LAN / DHCP page and enter the real range in Settings'
+        }
+    }
+    [void]$out.Add(('IP PLANNER  {0}0/24   router {1}   this PC {2}' -f $prefix, $gwIp, $selfIp))
+    if ($p0 -gt 0) { [void]$out.Add(('DHCP pool: .{0} - .{1}  ({2})' -f $p0, $p1, $poolNote)) }
+    [void]$out.Add('')
+    [void]$out.Add('       0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15')
+    for ($r = 0; $r -lt 16; $r++) {
+        $line = ('{0,4} ' -f ($r * 16))
+        for ($c = 0; $c -lt 16; $c++) {
+            $n = $r * 16 + $c
+            $ch = '.'
+            if ($n -eq 0 -or $n -eq 255) { $ch = ' ' }
+            elseif ($p0 -gt 0 -and $n -ge $p0 -and $n -le $p1) { $ch = ':' }
+            if ($known.ContainsKey($n)) { $ch = 'o' }
+            if ($use.ContainsKey($n)) { $ch = '#' }
+            if ($n -eq [int]$selfIp.Split('.')[-1]) { $ch = 'P' }
+            if ($gwIp -ne '' -and $n -eq [int]$gwIp.Split('.')[-1]) { $ch = 'G' }
+            $line += ('  {0} ' -f $ch)
+        }
+        [void]$out.Add($line)
+    }
+    [void]$out.Add('')
+    [void]$out.Add('G router   P this PC   # online   o known, offline   : free inside the DHCP pool   . free outside the pool')
+    $freeOut = @(1..254 | Where-Object { -not $use.ContainsKey($_) -and -not $known.ContainsKey($_) -and ($p0 -eq 0 -or $_ -lt $p0 -or $_ -gt $p1) })
+    $freeIn = @(1..254 | Where-Object { -not $use.ContainsKey($_) -and -not $known.ContainsKey($_) -and $p0 -gt 0 -and $_ -ge $p0 -and $_ -le $p1 })
+    [void]$out.Add(('Free: {0} outside the pool, {1} inside. In use now: {2}; known but offline: {3}.' -f $freeOut.Count, $freeIn.Count, $use.Count, @($known.Keys | Where-Object { -not $use.ContainsKey($_) }).Count))
+    [void]$out.Add('')
+    # who should get a fixed address
+    [void]$out.Add('DEVICES THAT SHOULD KEEP THE SAME ADDRESS (port forwards, printers, servers, consoles, cameras ...):')
+    $nextFree = 0
+    $sugg = 0
+    foreach ($n in @($use.Keys | Sort-Object)) {
+        $d = $use[$n]
+        if ([string]$d.Role -in 'This PC', 'Gateway') { continue }
+        $intel = Get-NtHostIntel -State $st -Device $d
+        $label = Get-NtDeviceLabel -State $st -Device $d
+        $name = $label; if ($name -eq '') { $name = [string](Get-NtDisplayName -State $st -Device $d -NoLabel).Name }; if ($name -eq '') { $name = [string]$intel.Vendor }
+        $why = ''
+        if ([string]$intel.Type -match '(?i)console|printer|scanner|NAS|camera|server|raspberry|home assistant|plex|hue|sonos|TV|media') { $why = [string]$intel.Type }
+        elseif (@($intel.Ports | Where-Object { $_ -in 21, 22, 80, 443, 445, 554, 3389, 5000, 5001, 8080, 8123, 8443, 32400 }).Count -gt 0) { $why = 'runs services (' + (@($intel.Ports) -join ',') + ')' }
+        elseif ($label -ne '') { $why = 'you named it' }
+        if ($why -eq '') { continue }
+        $sugg++
+        $alt = ''
+        if ($p0 -gt 0 -and $freeOut.Count -gt $nextFree) { $alt = ('  or fixed .{0} (outside the pool)' -f $freeOut[$nextFree]); $nextFree++ }
+        [void]$out.Add(('  {0,-15} {1,-28} {2,-17} {3}' -f $d.IP, $(if ($name.Length -gt 28) { $name.Substring(0, 27) + '~' } else { $name }), $d.Mac, $why))
+        [void]$out.Add(('                  -> reserve {0} for MAC {1} in the router''s DHCP reservations{2}' -f $d.IP, $d.Mac, $alt))
+    }
+    if ($sugg -eq 0) { [void]$out.Add('  none spotted (rename a device in LAN details to include it here)') }
+    [void]$out.Add('')
+    [void]$out.Add('A DHCP reservation keeps the device on automatic settings but always gives it the same address - the safest choice. A fixed address set on the device itself must be outside the DHCP pool, or two devices can end up with the same address.')
+    $outside = @($use.Keys | Where-Object { $p0 -gt 0 -and ($_ -lt $p0 -or $_ -gt $p1) -and $_ -ne [int]$gwIp.Split('.')[-1] } | Sort-Object)
+    if ($outside.Count -gt 0 -and $poolNote -eq 'from Settings') { [void]$out.Add(('Outside the pool now (fixed addresses, set on the device): {0}' -f ((@($outside | ForEach-Object { '.' + $_ })) -join ', '))) }
+    foreach ($l in $out) { Add-NtToolOutput $Key $l }
 }
 
 # ============================================================================ floor-plan heat map
@@ -919,6 +1032,16 @@ function New-NtToolsTab {
     $u.Bar.Controls.AddRange(@($u.Rounds, (New-NtTLabel 'Extra servers (host:port)'), $u.Extra, (New-NtTButton 'Measure' 'gameping' 'run'), (New-NtTButton 'Stop' 'gameping' 'stop')))
     $script:UI['gameping'] = $u
 
+    # ---- IP planner
+    $u = New-NtToolPanel 'ipplan' 'IP planner' 'Map of your /24 network: which addresses are used, free, inside or outside the DHCP pool, and which devices should get a DHCP reservation (fixed address). Set the real DHCP range under Settings for exact results.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Show plan' 'ipplan' 'run')))
+    $script:UI['ipplan'] = $u
+
+    # ---- Router info
+    $u = New-NtToolPanel 'router' 'Router info' 'What your router tells about itself over UPnP: model, firmware, uptime, WAN link and traffic, NAT, port forwards, and where its admin page is.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Read router info' 'router' 'run'), (New-NtTButton 'Open admin page' 'router' 'open')))
+    $script:UI['router'] = $u
+
     # ---- VPN leak test
     $u = New-NtToolPanel 'vpn' 'VPN leak test' 'With your VPN connected: checks that web traffic, IPv6 and DNS lookups really leave through the VPN and not through your own ISP (identified via the router).'
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'vpn' 'run')))
@@ -1009,6 +1132,7 @@ function Update-NtToolsTab {
             }
             if ($k -eq 'walk') { try { Add-NtWalkRow $res } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } }
             try { $j.Runspace.Dispose() } catch { }
+            if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '') { $script:RouterAdmin = [string]$j.Sync.AdminUrl }
             $script:Jobs.Remove($k)
         }
     }

@@ -116,6 +116,8 @@ function Add-NtAlert {
     # routing: alert type switches, quiet hours, minimum levels (Settings tab)
     $set = $State.Settings
     $cat = Get-NtAlertCategory $Text
+    # right after waking from sleep, reconnect noise is logged only
+    if ((Test-NtWakeGrace $State) -and $cat -in 'Outages', 'Devices', 'Adapters') { return }
     $catOn = $true
     $quiet = $false
     $deskOn = $true
@@ -150,9 +152,9 @@ function Add-NtAlert {
 # Which "alert type" switch in Settings an alert belongs to (by its wording).
 function Get-NtAlertCategory {
     param([string]$Text)
-    if ($Text -match 'unreachable|stopped answering|lookups failing|back after|WAN connection restarted') { return 'Outages' }
+    if ($Text -match 'unreachable|stopped answering|lookups failing|back after|WAN connection restarted|^Route to ') { return 'Outages' }
     if ($Text -match '^New device|Device left|back online| moved from |^Watched device') { return 'Devices' }
-    if ($Text -match 'cable (un)?plugged|turned (off|on)|adapter disabled|disconnected \(|connected \(') { return 'Adapters' }
+    if ($Text -match 'cable (un)?plugged|turned (off|on)|adapter disabled|disconnected \(|connected \(|^Network changed|^Wi-Fi changed from') { return 'Adapters' }
     if ($Text -match '^Service ') { return 'Services' }
     if ($Text -match 'Wi-Fi|access point|Evil twin|encryption|roamed') { return 'Wifi' }
     if ($Text -match 'Link speed|^Adapter |packet errors') { return 'Adapters' }
@@ -199,6 +201,7 @@ function Set-NtOutageState {
     $open = $null
     if ($m.Open.ContainsKey($Scope)) { $open = $m.Open[$Scope] }
     $now = Get-Date
+    if ($Down -and $null -eq $open -and (Test-NtWakeGrace $State)) { return }      # just woke up: the network is still reconnecting
     if ($Down -and $null -eq $open) {
         $ev = [pscustomobject]@{ Scope = $Scope; Start = $now; End = $null; Seconds = 0 }
         [void]$m.Events.Insert(0, $ev)
@@ -220,6 +223,217 @@ function Set-NtOutageState {
         } catch { }
     }
     $m.Ver = [int]$m.Ver + 1
+}
+
+# ============================================================================ route-change watch
+# Every 15 minutes: a quick traceroute (all hops probed in parallel, 3 rounds) to the internet probe
+# host and to 8.8.8.8. A changed list of hops, or packet loss that starts at one hop and continues
+# to the destination, is reported. History in Data\routes.log.
+
+# Worker side. Returns @{ Target; Hops = @(@{ Ttl; IP; Ms; Loss }); Reached; Time }
+function Invoke-NtRouteTrace {
+    [CmdletBinding()]
+    param([string]$Target, [int]$MaxHops = 20, [int]$Rounds = 3)
+    $ip = $Target
+    try { $ip = @([System.Net.Dns]::GetHostAddresses($Target) | Where-Object { [string]$_.AddressFamily -eq 'InterNetwork' })[0].ToString() } catch { }
+    $stat = @{}
+    for ($t = 1; $t -le $MaxHops; $t++) { $stat[$t] = @{ IP = ''; Ok = 0; Sum = 0.0; Dest = $false } }
+    $buf = New-Object byte[] 32
+    for ($r = 0; $r -lt $Rounds; $r++) {
+        $pend = New-Object System.Collections.ArrayList
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        for ($t = 1; $t -le $MaxHops; $t++) {
+            $p = New-Object System.Net.NetworkInformation.Ping
+            $opt = New-Object System.Net.NetworkInformation.PingOptions($t, $true)
+            [void]$pend.Add(@{ T = $t; P = $p; Task = $p.SendPingAsync($ip, 2000, $buf, $opt); Done = $false })
+        }
+        while ($sw.ElapsedMilliseconds -lt 2300 -and @($pend | Where-Object { -not $_.Done }).Count -gt 0) {
+            foreach ($x in $pend) {
+                if ($x.Done -or -not $x.Task.IsCompleted) { continue }
+                $x.Done = $true
+                if ([string]$x.Task.Status -ne 'RanToCompletion') { continue }
+                $rep = $x.Task.Result
+                $st = [string]$rep.Status
+                if (($st -eq 'TtlExpired' -or $st -eq 'Success') -and $null -ne $rep.Address) {
+                    $h = $stat[$x.T]
+                    $h.IP = $rep.Address.ToString()
+                    $h.Ok++
+                    $h.Sum += [double]$sw.ElapsedMilliseconds
+                    if ($st -eq 'Success') { $h.Dest = $true }
+                }
+            }
+            Start-Sleep -Milliseconds 3
+        }
+        foreach ($x in $pend) { try { $x.P.Dispose() } catch { } }
+        Start-Sleep -Milliseconds 200
+    }
+    $hops = New-Object System.Collections.ArrayList
+    $reached = $false
+    for ($t = 1; $t -le $MaxHops; $t++) {
+        $h = $stat[$t]
+        $ms = -1.0
+        if ($h.Ok -gt 0) { $ms = [Math]::Round($h.Sum / $h.Ok, 1) }
+        [void]$hops.Add([pscustomobject]@{ Ttl = $t; IP = [string]$h.IP; Ms = $ms; Loss = [Math]::Round(100.0 * ($Rounds - $h.Ok) / $Rounds) })
+        if ($h.Dest) { $reached = $true; break }
+    }
+    # trailing silent hops after the last answer say nothing
+    if (-not $reached) { while ($hops.Count -gt 0 -and [string]$hops[$hops.Count - 1].IP -eq '') { $hops.RemoveAt($hops.Count - 1) } }
+    [pscustomobject]@{ Target = $Target; Address = $ip; Hops = $hops.ToArray(); Reached = $reached; Time = (Get-Date) }
+}
+
+function Invoke-NtRouteWatch {
+    [CmdletBinding()]
+    param([string[]]$Targets)
+    $out = New-Object System.Collections.ArrayList
+    foreach ($t in $Targets) { if ([string]$t -ne '') { [void]$out.Add((Invoke-NtRouteTrace -Target $t)) } }
+    , $out.ToArray()
+}
+
+function Start-NtRouteJob {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Runspace)
+    $targets = @([string]$State.ProbeHost)
+    if ($targets -notcontains '8.8.8.8') { $targets += '8.8.8.8' }
+    Start-NtWorker -Runspace $Runspace -Modules $script:MonModules -Command 'Invoke-NtRouteWatch' -Arguments @{ Targets = [string[]]$targets }
+}
+
+function Get-NtRouteSig {
+    param($Trace)
+    # answering hops only: silent hops come and go between traces
+    (@($Trace.Hops | Where-Object { [string]$_.IP -ne '' } | ForEach-Object { [string]$_.IP }) -join '>')
+}
+
+function Merge-NtRouteResult {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Result)
+    $m = $State.Mon
+    if (-not $m.ContainsKey('Routes')) { $m.Routes = @{}; $m.RouteChanges = New-Object System.Collections.ArrayList }
+    foreach ($tr in @($Result | ForEach-Object { $_ })) {
+        if ($null -eq $tr -or $null -eq $tr.PSObject.Properties['Hops']) { continue }
+        $hops = @($tr.Hops)
+        if ($hops.Count -eq 0) { continue }
+        $target = [string]$tr.Target
+        $sig = Get-NtRouteSig $tr
+        $prev = $null
+        if ($m.Routes.ContainsKey($target)) { $prev = $m.Routes[$target] }
+        # where does loss start (and continue to the end)?
+        $lossFrom = 0
+        if ([double]$hops[$hops.Count - 1].Loss -gt 0 -or -not $tr.Reached) {
+            for ($i = $hops.Count - 1; $i -ge 0; $i--) {
+                if ([double]$hops[$i].Loss -gt 0 -and [string]$hops[$i].IP -ne '') { $lossFrom = [int]$hops[$i].Ttl } elseif ([string]$hops[$i].IP -ne '') { break }
+            }
+        }
+        if ($null -ne $prev) {
+            # compare answering hops only (silent hops come and go)
+            $a = @(@($prev.Trace.Hops) | ForEach-Object { [string]$_.IP })
+            $b = @($hops | ForEach-Object { [string]$_.IP })
+            $diff = -1
+            for ($i = 0; $i -lt [Math]::Max($a.Count, $b.Count); $i++) {
+                $x = ''; $y = ''
+                if ($i -lt $a.Count) { $x = $a[$i] }
+                if ($i -lt $b.Count) { $y = $b[$i] }
+                if ($x -ne '' -and $y -ne '' -and $x -ne $y) { $diff = $i; break }
+            }
+            # routes that alternate (load balancing at the ISP) are not news: only alert for a route
+            # not seen in the last 12 checks
+            $known = $false
+            if ($m.ContainsKey('RouteSeen') -and $m.RouteSeen.ContainsKey($target)) { $known = ($m.RouteSeen[$target] -contains $sig) }
+            if (-not $known -and ($diff -ge 0 -or ([Math]::Abs($a.Count - $b.Count) -ge 2))) {
+                $hopNo = $diff + 1
+                $txt = ('Route to {0} changed at hop {1}: {2} -> {3} ({4} hops now, {5} before)' -f $target, $hopNo, $(if ($diff -ge 0 -and $diff -lt $a.Count) { $a[$diff] } else { '-' }), $(if ($diff -ge 0 -and $diff -lt $b.Count) { $b[$diff] } else { '-' }), $b.Count, $a.Count)
+                if ($diff -lt 0) { $txt = ('Route to {0} changed length: {1} hops now, {2} before' -f $target, $b.Count, $a.Count) }
+                [void]$m.RouteChanges.Insert(0, [pscustomobject]@{ Time = (Get-Date); Target = $target; Text = $txt })
+                while ($m.RouteChanges.Count -gt 50) { $m.RouteChanges.RemoveAt($m.RouteChanges.Count - 1) }
+                Add-NtAlert -State $State -Level 'info' -Text $txt
+            }
+            if ($lossFrom -gt 0 -and [int]$prev.LossFrom -ne $lossFrom) {
+                $h = $hops | Where-Object { [int]$_.Ttl -eq $lossFrom } | Select-Object -First 1
+                $txt = ('Route to {0}: packet loss starts at hop {1} ({2}) and continues to the end' -f $target, $lossFrom, $h.IP)
+                if ($lossFrom -le 1) { $txt += ' - your own router / Wi-Fi' } elseif ($lossFrom -le 3) { $txt += ' - probably your ISP''s first routers' }
+                [void]$m.RouteChanges.Insert(0, [pscustomobject]@{ Time = (Get-Date); Target = $target; Text = $txt })
+                Add-NtAlert -State $State -Level 'warn' -Text $txt
+            }
+        }
+        $m.Routes[$target] = @{ Trace = $tr; Sig = $sig; LossFrom = $lossFrom; Time = (Get-Date) }
+        if (-not $m.ContainsKey('RouteSeen')) { $m.RouteSeen = @{} }
+        if (-not $m.RouteSeen.ContainsKey($target)) { $m.RouteSeen[$target] = New-Object System.Collections.ArrayList }
+        if (-not $m.RouteSeen[$target].Contains($sig)) { [void]$m.RouteSeen[$target].Add($sig) }
+        while ($m.RouteSeen[$target].Count -gt 12) { $m.RouteSeen[$target].RemoveAt(0) }
+        try {
+            $f = Get-NtDataFile -State $State -Name 'routes.log'
+            if ($f) {
+                $hopTxt = (@($hops | ForEach-Object { '{0}:{1}:{2}:{3}' -f $_.Ttl, $(if ($_.IP) { $_.IP } else { '*' }), $_.Ms, $_.Loss }) -join ' ')
+                [System.IO.File]::AppendAllText($f, ('{0}|{1}|{2}{3}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $target, $hopTxt, [Environment]::NewLine))
+            }
+        } catch { }
+    }
+    $m.Ver = [int]$m.Ver + 1
+}
+
+# ============================================================================ sleep awareness
+# When the PC sleeps (or the tool is frozen) the timer stops. A gap of more than 45 s between
+# timer ticks is recorded as "PC asleep": outages open at that moment are closed at the start of
+# the sleep, and for 90 s after waking (while Wi-Fi / the network reconnects) outage, device and
+# adapter alerts are only logged, not raised. Sleeps are saved in Data\sleep.csv.
+
+function Import-NtSleeps {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $m = $State.Mon
+    $m.Sleeps = New-Object System.Collections.ArrayList
+    try {
+        $f = Get-NtDataFile -State $State -Name 'sleep.csv'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $since = (Get-Date).AddDays(-31)
+            $inv = [Globalization.CultureInfo]::InvariantCulture
+            foreach ($line in [System.IO.File]::ReadAllLines($f)) {
+                $p = $line.Split(',')
+                if ($p.Count -lt 2) { continue }
+                $a = [DateTime]::MinValue; $b = [DateTime]::MinValue
+                if (-not [DateTime]::TryParseExact($p[0], 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$a)) { continue }
+                if (-not [DateTime]::TryParseExact($p[1], 'yyyy-MM-dd HH:mm:ss', $inv, [Globalization.DateTimeStyles]::None, [ref]$b)) { continue }
+                if ($b -lt $since) { continue }
+                [void]$m.Sleeps.Insert(0, [pscustomobject]@{ Start = $a; End = $b })
+            }
+        }
+    } catch { Write-NtLog -Level Warn -Message ('sleep.csv: {0}' -f $_.Exception.Message) }
+}
+
+function Register-NtSleep {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [DateTime]$From, [DateTime]$To)
+    $m = $State.Mon
+    if ($null -eq $m.Sleeps) { $m.Sleeps = New-Object System.Collections.ArrayList }
+    # outages still open were cut short by the sleep: end them where the sleep began, quietly
+    foreach ($scope in @($m.Open.Keys)) {
+        $ev = $m.Open[$scope]
+        $ev.End = $From
+        $ev.Seconds = [int][Math]::Max(0, ($From - [DateTime]$ev.Start).TotalSeconds)
+        $m.Open.Remove($scope)
+    }
+    $m.LastCounts = @{}
+    [void]$m.Sleeps.Insert(0, [pscustomobject]@{ Start = $From; End = $To })
+    while ($m.Sleeps.Count -gt 500) { $m.Sleeps.RemoveAt($m.Sleeps.Count - 1) }
+    $m.GraceUntil = (Get-Date).AddSeconds(90)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'sleep.csv'
+        if ($f) { [System.IO.File]::AppendAllText($f, ('{0},{1}{2}' -f $From.ToString('yyyy-MM-dd HH:mm:ss'), $To.ToString('yyyy-MM-dd HH:mm:ss'), [Environment]::NewLine)) }
+    } catch { }
+    Write-NtLog ('PC was asleep (or the tool was paused) from {0} to {1} ({2}); not counted as an outage' -f $From.ToString('HH:mm:ss'), $To.ToString('HH:mm:ss'), (Format-NtDuration ([int]($To - $From).TotalSeconds)))
+    $m.Ver = [int]$m.Ver + 1
+}
+
+function Test-NtWakeGrace {
+    param($State)
+    $m = $State.Mon
+    ($null -ne $m -and $m.ContainsKey('GraceUntil') -and (Get-Date) -lt [DateTime]$m.GraceUntil)
+}
+
+# Was the PC asleep at this moment?
+function Test-NtAsleepAt {
+    param($State, [DateTime]$Time)
+    foreach ($s in @($State.Mon.Sleeps)) { if ($null -ne $s -and $Time -ge [DateTime]$s.Start -and $Time -lt [DateTime]$s.End) { return $true } }
+    $false
 }
 
 function Format-NtDuration {
@@ -2398,11 +2612,12 @@ function Initialize-NtMonitor {
     Import-NtServices -State $State
     Import-NtSpeedHistory -State $State
     Import-NtApStats -State $State
+    Import-NtSleeps -State $State
     Import-NtKnownAps -State $State
     Import-NtLastState -State $State
 }
 
-Export-ModuleMember -Function Add-NtSiteWatch, Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
+Export-ModuleMember -Function Invoke-NtRouteTrace, Invoke-NtRouteWatch, Start-NtRouteJob, Merge-NtRouteResult, Import-NtSleeps, Register-NtSleep, Test-NtWakeGrace, Test-NtAsleepAt, Add-NtSiteWatch, Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
     New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,

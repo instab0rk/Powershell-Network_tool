@@ -42,6 +42,16 @@ function Get-NtDefaultSettings {
         DailySummaryTime = '08:00'
         Theme            = 'green'
         CertWarnDays     = 21
+        MqttEnabled      = $false
+        MqttHost         = ''
+        MqttPort         = 1883
+        MqttUser         = ''
+        MqttPassword     = ''
+        MqttBaseTopic    = 'nettool'
+        MqttDiscovery    = $true
+        MqttInterval     = 30
+        DhcpPoolStart    = 0
+        DhcpPoolEnd      = 0
         DashboardEnabled = $false
         DashboardPort    = 8787
         DashboardKey     = ''
@@ -108,6 +118,9 @@ $script:Spec = @(
     @{ Key = 'SubscribedUp'; Label = 'Subscribed upload speed (Mbit/s, 0 = unknown)'; Type = 'num'; Min = 0; Max = 100000 },
     @{ Key = 'CertWarnDays'; Label = 'Warn this many days before a watched certificate / domain expires'; Type = 'int'; Min = 1; Max = 365 },
     @{ Key = 'PingTargets'; Label = 'Ping graph targets (comma separated; "router" = your router)'; Type = 'text'; Width = 420 },
+    @{ Section = 'IP PLANNER (your router''s DHCP range, last number of the address; 0 = estimate)' },
+    @{ Key = 'DhcpPoolStart'; Label = 'DHCP pool starts at .'; Type = 'int'; Min = 0; Max = 254 },
+    @{ Key = 'DhcpPoolEnd'; Label = 'DHCP pool ends at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Section = 'WINDOW' },
     @{ Key = 'Theme'; Label = 'Colour theme (CRT phosphor; the tool restarts to apply it)'; Type = 'choice'; Items = @('green', 'amber', 'blue', 'white') },
     @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
@@ -136,6 +149,15 @@ $script:Spec = @(
     @{ Key = 'DashboardEnabled'; Label = 'Serve the phone dashboard on the local network'; Type = 'bool' },
     @{ Key = 'DashboardPort'; Label = 'Port'; Type = 'int'; Min = 1024; Max = 65535 },
     @{ Key = 'DashboardKey'; Label = 'Secret part of the address (empty = new random one)'; Type = 'text'; Width = 160 },
+    @{ Section = 'HOME ASSISTANT / MQTT (Prometheus: <dashboard link>/metrics while the phone dashboard is on)' },
+    @{ Key = 'MqttEnabled'; Label = 'Publish to an MQTT broker'; Type = 'bool' },
+    @{ Key = 'MqttHost'; Label = 'Broker address (e.g. 192.168.1.10 or homeassistant.local)'; Type = 'text'; Width = 220 },
+    @{ Key = 'MqttPort'; Label = 'Port (plain MQTT, no TLS)'; Type = 'int'; Min = 1; Max = 65535 },
+    @{ Key = 'MqttUser'; Label = 'User name (optional)'; Type = 'text'; Width = 160 },
+    @{ Key = 'MqttPassword'; Label = 'Password (optional; stored in settings.json)'; Type = 'secret'; Width = 160 },
+    @{ Key = 'MqttBaseTopic'; Label = 'Base topic'; Type = 'text'; Width = 160 },
+    @{ Key = 'MqttDiscovery'; Label = 'Home Assistant auto-discovery (sensors appear by themselves)'; Type = 'bool' },
+    @{ Key = 'MqttInterval'; Label = 'Publish every (seconds)'; Type = 'int'; Min = 10; Max = 3600 },
     @{ Section = 'DAILY SUMMARY' },
     @{ Key = 'DailySummary'; Label = 'Send a summary of yesterday every day'; Type = 'bool' },
     @{ Key = 'DailySummaryTime'; Label = 'Send at (HH:mm)'; Type = 'time' }
@@ -171,7 +193,7 @@ function New-NtSettingsTab {
     $bar.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 0)
     $bar.BackColor = Get-NtColor 'Node'
     $actions = @(
-        @('Save and apply', 'save'), @('Undo changes', 'reload'), @('Test Discord', 'discord'), @('Test ntfy', 'ntfy'),
+        @('Save and apply', 'save'), @('Undo changes', 'reload'), @('Test Discord', 'discord'), @('Test ntfy', 'ntfy'), @('Test MQTT', 'mqtt'),
         @('Send daily summary now', 'summary'), @('Open settings.json', 'file'), @('Back up...', 'backup'), @('Restore...', 'restore')
     )
     foreach ($a in $actions) {
@@ -418,6 +440,13 @@ function Invoke-NtSettingsAction {
                 'discord' { & $st.Hooks.TestRemote 'discord'; Set-NtSettingsStatus 'Test message sent to Discord (see the Log tab if it does not arrive).' }
                 'ntfy'    { & $st.Hooks.TestRemote 'ntfy'; Set-NtSettingsStatus 'Test message sent to ntfy (see the Log tab if it does not arrive).' }
                 'summary' { & $st.Hooks.SendSummary; Set-NtSettingsStatus 'Daily summary sent.' }
+                'mqtt'    {
+                    Set-NtSettingsStatus 'Publishing to the MQTT broker...'
+                    [System.Windows.Forms.Application]::DoEvents()
+                    $merr = Test-NtMqtt -State $st
+                    if ([string]$merr -eq '') { Set-NtSettingsStatus 'MQTT OK: published. In Home Assistant look for the device "Network tool <PC name>".' }
+                    else { Set-NtSettingsStatus ('MQTT failed: ' + $merr) }
+                }
             }
         }
     }

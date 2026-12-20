@@ -310,5 +310,69 @@ function Invoke-NtDrawScanlines {
     } finally { $pen.Dispose() }
 }
 
-Export-ModuleMember -Function Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
+# ---------------------------------------------------------------------------- text boxes that keep their scroll position
+# Live updates used to replace the whole text, which threw the reader back to the top (or bottom).
+if (-not ('NtScrollV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NtScrollV1 {
+    [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+    public static int FirstVisibleLine(IntPtr h) { return (int)SendMessage(h, 0x00CE, IntPtr.Zero, IntPtr.Zero); }   // EM_GETFIRSTVISIBLELINE
+    public static void ScrollLines(IntPtr h, int lines) { SendMessage(h, 0x00B6, IntPtr.Zero, (IntPtr)lines); }        // EM_LINESCROLL
+    public static void Redraw(IntPtr h, bool on) { SendMessage(h, 0x000B, (IntPtr)(on ? 1 : 0), IntPtr.Zero); }         // WM_SETREDRAW
+}
+'@
+}
+
+# $true when the last line is visible (the reader is "following" the end).
+function Test-NtTextAtBottom {
+    param([System.Windows.Forms.TextBoxBase]$Box)
+    try {
+        if (-not $Box.IsHandleCreated -or $Box.TextLength -eq 0) { return $true }
+        $first = [NtScrollV1]::FirstVisibleLine($Box.Handle)
+        $total = $Box.GetLineFromCharIndex($Box.TextLength) + 1
+        $visible = [Math]::Max(1, [int]($Box.ClientSize.Height / [Math]::Max(1, $Box.Font.GetHeight())))
+        return (($first + $visible) -ge ($total - 1))
+    } catch { $true }
+}
+
+# Replaces the text but keeps the reader where they were (unless $Follow and they were at the end).
+function Set-NtTextKeepScroll {
+    param([System.Windows.Forms.TextBoxBase]$Box, [string]$Text, [bool]$Follow = $false)
+    if ($Box.Text -eq $Text) { return }
+    if (-not $Box.IsHandleCreated) { $Box.Text = $Text; return }
+    $atEnd = Test-NtTextAtBottom $Box
+    $first = [NtScrollV1]::FirstVisibleLine($Box.Handle)
+    [NtScrollV1]::Redraw($Box.Handle, $false)
+    try {
+        $Box.Text = $Text
+        if ($Follow -and $atEnd) {
+            $Box.SelectionStart = $Box.TextLength
+            $Box.ScrollToCaret()
+        } else {
+            $Box.SelectionStart = 0
+            $Box.SelectionLength = 0
+            $now = [NtScrollV1]::FirstVisibleLine($Box.Handle)
+            if ($first -ne $now) { [NtScrollV1]::ScrollLines($Box.Handle, $first - $now) }
+        }
+    } finally { [NtScrollV1]::Redraw($Box.Handle, $true); $Box.Invalidate() }
+}
+
+# Appends a line; scrolls along only when the reader is at the end.
+function Add-NtTextKeepScroll {
+    param([System.Windows.Forms.TextBoxBase]$Box, [string]$Line)
+    if (-not $Box.IsHandleCreated -or (Test-NtTextAtBottom $Box)) { $Box.AppendText($Line); return }
+    $first = [NtScrollV1]::FirstVisibleLine($Box.Handle)
+    $selS = $Box.SelectionStart; $selL = $Box.SelectionLength
+    [NtScrollV1]::Redraw($Box.Handle, $false)
+    try {
+        $Box.AppendText($Line)
+        $Box.Select($selS, $selL)
+        $now = [NtScrollV1]::FirstVisibleLine($Box.Handle)
+        if ($first -ne $now) { [NtScrollV1]::ScrollLines($Box.Handle, $first - $now) }
+    } finally { [NtScrollV1]::Redraw($Box.Handle, $true); $Box.Invalidate() }
+}
+
+Export-ModuleMember -Function Test-NtTextAtBottom, Set-NtTextKeepScroll, Add-NtTextKeepScroll, Get-NtThemeName, Get-NtThemeNames, Invoke-NtDrawCheckGlyph, Get-NtPalette, Get-NtFontName, New-NtThemeFont, Set-NtThemeControl, Enable-NtThemeTabs, Update-NtTabStrip,
     Enable-NtThemeList, Invoke-NtDrawScanlines

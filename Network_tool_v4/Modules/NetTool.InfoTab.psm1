@@ -26,6 +26,7 @@ function Get-NtInfoCells {
 function New-NtInfoTab {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
+    $script:InfoState = $State
 
     $back = (Get-NtColor 'Back')
     $node = (Get-NtColor 'Node')
@@ -66,7 +67,20 @@ function New-NtInfoTab {
     $lblInfo.AutoSize = $true
     $lblInfo.ForeColor = (Get-NtColor 'Sub')
     $lblInfo.Margin = New-Object System.Windows.Forms.Padding(12, 8, 0, 0)
-    $bar.Controls.AddRange(@($btnRescan, $btnCopy, $btnCsv, $lblInfo))
+    $lblFind = New-Object System.Windows.Forms.Label
+    $lblFind.Text = 'Search'
+    $lblFind.AutoSize = $true
+    $lblFind.ForeColor = (Get-NtColor 'Sub')
+    $lblFind.Margin = New-Object System.Windows.Forms.Padding(12, 8, 0, 0)
+    $txtFind = New-Object System.Windows.Forms.TextBox
+    $txtFind.Width = 220
+    $txtFind.Margin = New-Object System.Windows.Forms.Padding(4, 5, 0, 0)
+    $txtFind.BackColor = (Get-NtColor 'Input')
+    $txtFind.ForeColor = (Get-NtColor 'Text')
+    $txtFind.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $txtFind.Add_TextChanged({ try { $script:InfoState.Info.Force = [int]$script:InfoState.Info.Force + 1; $script:InfoState.Info.LastTick = 0; Update-NtInfoTab -State $script:InfoState -Visible $true } catch { } })
+    $txtFind.Add_KeyDown({ param($sender, $e) if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $sender.Text = ''; $e.SuppressKeyPress = $true } })
+    $bar.Controls.AddRange(@($btnRescan, $btnCopy, $btnCsv, $lblFind, $txtFind, $lblInfo))
 
     $list = New-Object System.Windows.Forms.ListView
     $list.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -91,6 +105,7 @@ function New-NtInfoTab {
         Rescan    = $btnRescan
         Copy      = $btnCopy
         Csv       = $btnCsv
+        Find      = $txtFind
         LastKey   = ''
         Force     = 0
         LastTick  = [long]-5000
@@ -352,6 +367,19 @@ function Update-NtInfoTab {
     $info.LastTick = [long]$State.Clock.ElapsedMilliseconds
 
     $rows = @(Get-NtInfoRows -State $State)
+    $total = $rows.Count
+    # search: every word must appear somewhere in the row (name, IP, MAC, vendor, type, ports ...)
+    $q = ''
+    if ($null -ne $info.Find) { $q = ([string]$info.Find.Text).Trim().ToLower() }
+    if ($q -ne '') {
+        $words = @($q -split '\s+' | Where-Object { $_ -ne '' })
+        $rows = @($rows | Where-Object {
+            $hay = ((Get-NtInfoCells $_) -join ' ').ToLower()
+            $all = $true
+            foreach ($w in $words) { if ($hay.IndexOf($w) -lt 0) { $all = $false; break } }
+            $all
+        })
+    }
     $info.Rows = $rows
     $monVer = 0
     if ($null -ne $State.Mon -and $null -ne $State.Mon.Ver) { $monVer = [int]$State.Mon.Ver }
@@ -360,21 +388,42 @@ function Update-NtInfoTab {
     $info.LastKey = $key
 
     $list = $info.List
-    $list.BeginUpdate()
-    try {
-        $list.Items.Clear()
-        foreach ($r in $rows) {
-            $cells = Get-NtInfoCells $r
-            $item = New-Object System.Windows.Forms.ListViewItem([string]$cells[0])
-            for ($ci = 1; $ci -lt $cells.Count; $ci++) { [void]$item.SubItems.Add([string]$cells[$ci]) }
-            $item.Tag = [string]$r.IP
-            [void]$list.Items.Add($item)
+    # Same devices in the same order: only changed cells are rewritten, so scroll position and
+    # selection stay. Otherwise rebuild and put the view back where it was.
+    $same = ($list.Items.Count -eq $rows.Count)
+    if ($same) { for ($i = 0; $i -lt $rows.Count; $i++) { if ([string]$list.Items[$i].Tag -ne [string]$rows[$i].IP) { $same = $false; break } } }
+    if ($same) {
+        for ($i = 0; $i -lt $rows.Count; $i++) {
+            $cells = Get-NtInfoCells $rows[$i]
+            $item = $list.Items[$i]
+            for ($ci = 0; $ci -lt $cells.Count -and $ci -lt $item.SubItems.Count; $ci++) {
+                if ($item.SubItems[$ci].Text -ne [string]$cells[$ci]) { $item.SubItems[$ci].Text = [string]$cells[$ci] }
+            }
         }
-    } finally { $list.EndUpdate() }
-    $info.Net.Text = Get-NtInfoNetText -State $State
+    } else {
+        $topIdx = -1
+        try { if ($null -ne $list.TopItem) { $topIdx = $list.TopItem.Index } } catch { }
+        $selTags = @($list.SelectedItems | ForEach-Object { [string]$_.Tag })
+        $list.BeginUpdate()
+        try {
+            $list.Items.Clear()
+            foreach ($r in $rows) {
+                $cells = Get-NtInfoCells $r
+                $item = New-Object System.Windows.Forms.ListViewItem([string]$cells[0])
+                for ($ci = 1; $ci -lt $cells.Count; $ci++) { [void]$item.SubItems.Add([string]$cells[$ci]) }
+                $item.Tag = [string]$r.IP
+                if ($selTags -contains [string]$r.IP) { $item.Selected = $true }
+                [void]$list.Items.Add($item)
+            }
+        } finally { $list.EndUpdate() }
+        try { if ($topIdx -gt 0 -and $list.Items.Count -gt 0) { $list.TopItem = $list.Items[[Math]::Min($topIdx, $list.Items.Count - 1)] } } catch { }
+    }
+    if ($info.Net -is [System.Windows.Forms.TextBoxBase]) { Set-NtTextKeepScroll $info.Net (Get-NtInfoNetText -State $State) } else { $info.Net.Text = Get-NtInfoNetText -State $State }
     $when = 'never'
     if ($State.IntelTime -gt [DateTime]::MinValue) { $when = $State.IntelTime.ToString('HH:mm:ss') }
-    $info.Label.Text = ('{0} devices | ports/UPnP last scanned {1}' -f $rows.Count, $when)
+    $shown = ('{0} devices' -f $total)
+    if ($q -ne '') { $shown = ('{0} of {1} devices match' -f $rows.Count, $total) }
+    $info.Label.Text = ('{0} | ports/UPnP last scanned {1}' -f $shown, $when)
 }
 
 

@@ -343,6 +343,20 @@ function Invoke-NtDrawHealth {
         }
         $y += 20
     }
+    # PC asleep: one lane across the last 24 h
+    Invoke-NtText $g 'PC asleep' 12 $y 'Sub'
+    $g.FillRectangle((Get-NtMBrush 'Node'), $left, $y + 2, $stripW, 14)
+    foreach ($sl in @($m.Sleeps)) {
+        if ($null -eq $sl) { continue }
+        $a = ($nowMin - [DateTime]$sl.Start).TotalMinutes
+        $b = ($nowMin - [DateTime]$sl.End).TotalMinutes
+        if ($a -lt 0 -or $b -ge 1440) { continue }
+        $a = [Math]::Min(1440.0, $a); $b = [Math]::Max(0.0, $b)
+        $x1 = $left + $stripW * (1 - $a / 1440.0)
+        $x2 = $left + $stripW * (1 - $b / 1440.0)
+        $g.FillRectangle((Get-NtMBrush 'Pc'), [single]$x1, [single]($y + 5), [single][Math]::Max(1.0, $x2 - $x1), [single]8)
+    }
+    $y += 20
     for ($h = 24; $h -ge 0; $h -= 3) {
         $x = $left + $stripW * (1 - $h / 24.0)
         $lbl = '-{0}h' -f $h
@@ -350,7 +364,7 @@ function Invoke-NtDrawHealth {
         Invoke-NtText $g $lbl ([int]$x - 10) $y 'Sub' 'S'
     }
     $y += 18
-    Invoke-NtText $g 'green = answered   amber = some loss   red = no answer   dark = no data (paused or not started)' 12 $y 'Sub' 'S'
+    Invoke-NtText $g 'green = answered   amber = some loss   red = no answer   dark = no data (tool not running)   cyan = PC asleep (not counted as outage)' 12 $y 'Sub' 'S'
     $y += 20
 
     $rows = New-Object System.Collections.ArrayList
@@ -543,6 +557,42 @@ function Invoke-NtDrawPath {
     }
     $y += 10
     $y = Invoke-NtPara $g 'How to read it: loss that starts at one hop and continues to the last hop is real. Loss on a middle hop only is usually a router that deprioritises ping. Hop 1 is normally your router; the next few hops are your ISP.' 12 $y ($W - 24) 'Sub' 'S'
+
+    # ---- route watch (scheduled traceroutes)
+    $y += 10
+    $routes = $null
+    if ($State.Mon.ContainsKey('Routes')) { $routes = $State.Mon.Routes }
+    $y = Invoke-NtSection $g 'ROUTE WATCH  (automatic traceroute every 15 min; changes and new loss are alerted)' $y $W
+    if ($null -eq $routes -or $routes.Count -eq 0) {
+        Invoke-NtText $g 'First check about 2 minutes after start.' 12 $y 'Sub'
+        $y += 22
+    } else {
+        foreach ($k in @($routes.Keys | Sort-Object)) {
+            $rt = $routes[$k]
+            $hops = @($rt.Trace.Hops)
+            $reach = 'reached'
+            if (-not $rt.Trace.Reached) { $reach = 'NOT reached' }
+            Invoke-NtText $g ('{0} ({1})  {2} hops, {3}, checked {4}' -f $k, $rt.Trace.Address, $hops.Count, $reach, ([DateTime]$rt.Time).ToString('HH:mm')) 12 $y 'Text' 'B'
+            $y += 18
+            $line = (@($hops | ForEach-Object {
+                $ipT = [string]$_.IP; if ($ipT -eq '') { $ipT = '*' }
+                $ms = ''; if ([double]$_.Ms -ge 0) { $ms = (' {0:N0}ms' -f $_.Ms) }
+                $ls = ''; if ([double]$_.Loss -gt 0) { $ls = (' {0}%!' -f $_.Loss) }
+                ('{0}:{1}{2}{3}' -f $_.Ttl, $ipT, $ms, $ls)
+            }) -join '  >  ')
+            $col = 'Sub'
+            if ([int]$rt.LossFrom -gt 0) { $col = 'Gw' }
+            $y = Invoke-NtPara $g $line 24 $y ($W - 36) $col 'S'
+            $y += 4
+        }
+        $chg = @()
+        if ($State.Mon.ContainsKey('RouteChanges')) { $chg = @($State.Mon.RouteChanges | Select-Object -First 8) }
+        if ($chg.Count -gt 0) {
+            Invoke-NtText $g 'Recent changes:' 12 $y 'Text'
+            $y += 18
+            foreach ($c in $chg) { $y = Invoke-NtPara $g (('{0}  {1}' -f ([DateTime]$c.Time).ToString('dd.MM HH:mm'), $c.Text)) 24 $y ($W - 36) 'Sub' 'S' }
+        } else { Invoke-NtText $g 'No route changes since start.' 12 $y 'Sub'; $y += 18 }
+    }
     Invoke-NtDrawScanlines -Graphics $g
     $y + 10
 }

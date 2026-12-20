@@ -24,6 +24,158 @@ function New-NtDashKey {
 
 # ---------------------------------------------------------------------------- server (runspace)
 
+# ---------------------------------------------------------------------------- metrics (Prometheus / MQTT)
+
+# The numbers other systems want, in one flat table.
+function Get-NtMetricsSnapshot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $r = [ordered]@{ router_ms = $null; router_avg_ms = $null; router_loss = $null; internet_ms = $null; internet_avg_ms = $null; internet_loss = $null
+        internet_up = $false; devices_online = 0; wifi_signal = $null; wifi_ssid = ''; download_mbps = $null; upload_mbps = $null; speed_ping_ms = $null
+        bufferbloat = ''; public_ip = ''; status = 'unknown'; asleep = $false }
+    foreach ($k in 'router', 'internet') {
+        $ip = [string]$State.ProbeHost
+        if ($k -eq 'router') { $ip = [string]$State.GwIP }
+        if ($ip -ne '' -and $State.Stats.ContainsKey($ip)) {
+            $s = Get-NtStatSummary $State.Stats[$ip]
+            if ($s.Last -ge 0) { $r[$k + '_ms'] = [double]$s.Last }
+            if ($s.Avg -ge 0) { $r[$k + '_avg_ms'] = [double]$s.Avg }
+            $r[$k + '_loss'] = [double]$s.LossPct
+            if ($k -eq 'internet') { $r.internet_up = ($s.Last -ge 0 -or [int]$State.Stats[$ip].Consec -lt 3) }
+        }
+    }
+    $n = 0
+    foreach ($sub in @($State.Topology.Subnets)) { $n += @($sub.Hosts).Count; if ($null -ne $sub.Hub) { $n++ } }
+    $r.devices_online = $n
+    try { $w = Get-NtWifiSummary $State.Mon.Wifi.Info; if ($w.Signal -ge 0) { $r.wifi_signal = [double]$w.Signal; $r.wifi_ssid = [string]$w.SSID } } catch { }
+    $last = @($State.Mon.SpeedHist | Select-Object -Last 1)
+    if ($last.Count -gt 0 -and $null -ne $last[0]) {
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        foreach ($p in @(@('download_mbps', 'DownMbps'), @('upload_mbps', 'UpMbps'), @('speed_ping_ms', 'IdleMs'))) {
+            $v = 0.0
+            if ([double]::TryParse([string]$last[0].($p[1]), [Globalization.NumberStyles]::Float, $inv, [ref]$v)) { $r[$p[0]] = $v }
+        }
+        $r.bufferbloat = [string]$last[0].Bufferbloat
+    }
+    if ($null -ne $State.Public -and $State.Public.Found) { $r.public_ip = [string]$State.Public.IP }
+    $st = 'OK'
+    if (-not $r.internet_up) { $st = 'DOWN' } elseif ([double]$r.internet_loss -ge 2 -or [double]$r.router_loss -ge 2) { $st = 'DEGRADED' }
+    $r.status = $st
+    $r
+}
+
+function ConvertTo-NtPrometheus {
+    param($Snap, $State)
+    $sb = New-Object System.Text.StringBuilder
+    $hostLbl = [Environment]::MachineName
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $num = { param($v) ([double]$v).ToString('0.###', $inv) }
+    [void]$sb.AppendLine('# HELP nettool_up 1 while the network tool runs')
+    [void]$sb.AppendLine('# TYPE nettool_up gauge')
+    [void]$sb.AppendLine(('nettool_up{{host="{0}"}} 1' -f $hostLbl))
+    foreach ($k in 'router', 'internet') {
+        foreach ($m in @(@('_ms', 'nettool_ping_ms'), @('_avg_ms', 'nettool_ping_avg_ms'), @('_loss', 'nettool_loss_percent'))) {
+            $v = $Snap[$k + $m[0]]
+            if ($null -ne $v) { [void]$sb.AppendLine(('{0}{{host="{1}",target="{2}"}} {3}' -f $m[1], $hostLbl, $k, (& $num $v))) }
+        }
+    }
+    [void]$sb.AppendLine(('nettool_internet_up{{host="{0}"}} {1}' -f $hostLbl, [int][bool]$Snap.internet_up))
+    [void]$sb.AppendLine(('nettool_devices_online{{host="{0}"}} {1}' -f $hostLbl, $Snap.devices_online))
+    if ($null -ne $Snap.wifi_signal) { [void]$sb.AppendLine(('nettool_wifi_signal_percent{{host="{0}",ssid="{1}"}} {2}' -f $hostLbl, ([string]$Snap.wifi_ssid -replace '["\\]', ''), (& $num $Snap.wifi_signal))) }
+    foreach ($m in @(@('download_mbps', 'nettool_speedtest_download_mbps'), @('upload_mbps', 'nettool_speedtest_upload_mbps'), @('speed_ping_ms', 'nettool_speedtest_ping_ms'))) {
+        if ($null -ne $Snap[$m[0]]) { [void]$sb.AppendLine(('{0}{{host="{1}"}} {2}' -f $m[1], $hostLbl, (& $num $Snap[$m[0]]))) }
+    }
+    try {
+        foreach ($l in @($State.Mon.Links)) {
+            if ($null -eq $l) { continue }
+            [void]$sb.AppendLine(('nettool_link_up{{host="{0}",adapter="{1}",kind="{2}"}} {3}' -f $hostLbl, ([string]$l.Name -replace '["\\]', ''), $l.Kind, [int]([string]$l.State -eq 'connected')))
+        }
+        foreach ($sc in 'Gateway', 'Internet', 'Dns') { [void]$sb.AppendLine(('nettool_outage_open{{host="{0}",scope="{1}"}} {2}' -f $hostLbl, $sc, [int]$State.Mon.Open.ContainsKey($sc))) }
+    } catch { }
+    $sb.ToString()
+}
+
+# ---------------------------------------------------------------------------- MQTT (GUI side)
+
+$script:MqttModules = @((Join-Path $PSScriptRoot 'NetTool.Core.psm1'), (Join-Path $PSScriptRoot 'NetTool.Mqtt.psm1'))
+
+function Get-NtMqttMessages {
+    param($State, $Snap, [bool]$Discovery)
+    $set = $State.Settings
+    $hostId = ([Environment]::MachineName.ToLower() -replace '[^a-z0-9_]', '_')
+    $base = ([string]$set['MqttBaseTopic']).Trim('/')
+    if ($base -eq '') { $base = 'nettool' }
+    $stateTopic = ('{0}/{1}/state' -f $base, $hostId)
+    $msgs = New-Object System.Collections.ArrayList
+    if ($Discovery) {
+        $dev = [ordered]@{ identifiers = @('nettool_' + $hostId); name = ('Network tool ' + [Environment]::MachineName); manufacturer = 'Network tool'; model = 'PowerShell network monitor' }
+        $sensors = @(
+            @('router_ms', 'Router ping', 'ms', 'measurement'), @('internet_ms', 'Internet ping', 'ms', 'measurement'),
+            @('router_loss', 'Router packet loss', '%', 'measurement'), @('internet_loss', 'Internet packet loss', '%', 'measurement'),
+            @('devices_online', 'Devices online', '', 'measurement'), @('wifi_signal', 'Wi-Fi signal', '%', 'measurement'),
+            @('download_mbps', 'Speed test download', 'Mbit/s', 'measurement'), @('upload_mbps', 'Speed test upload', 'Mbit/s', 'measurement'),
+            @('public_ip', 'Public IP', '', ''), @('status', 'Network status', '', ''), @('bufferbloat', 'Bufferbloat grade', '', '')
+        )
+        foreach ($s in $sensors) {
+            $cfg = [ordered]@{ name = $s[1]; state_topic = $stateTopic; value_template = ('{{{{ value_json.{0} }}}}' -f $s[0]); unique_id = ('nettool_{0}_{1}' -f $hostId, $s[0]); object_id = ('nettool_{0}_{1}' -f $hostId, $s[0]); device = $dev }
+            if ($s[2] -ne '') { $cfg.unit_of_measurement = $s[2] }
+            if ($s[3] -ne '') { $cfg.state_class = $s[3] }
+            [void]$msgs.Add(@{ Topic = ('homeassistant/sensor/nettool_{0}/{1}/config' -f $hostId, $s[0]); Payload = (ConvertTo-Json -InputObject $cfg -Depth 4 -Compress); Retain = $true })
+        }
+        $bin = [ordered]@{ name = 'Internet'; state_topic = $stateTopic; value_template = '{{ ''ON'' if value_json.internet_up else ''OFF'' }}'; device_class = 'connectivity'; unique_id = ('nettool_{0}_internet_up' -f $hostId); device = $dev }
+        [void]$msgs.Add(@{ Topic = ('homeassistant/binary_sensor/nettool_{0}/internet_up/config' -f $hostId); Payload = (ConvertTo-Json -InputObject $bin -Depth 4 -Compress); Retain = $true })
+    }
+    [void]$msgs.Add(@{ Topic = $stateTopic; Payload = (ConvertTo-Json -InputObject ([pscustomobject]$Snap) -Compress); Retain = $true })
+    , $msgs.ToArray()
+}
+
+# Timer: publishes every MqttInterval seconds while enabled.
+function Update-NtMqtt {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $set = $State.Settings
+    if ($null -eq $State.Mqtt) { $State.Mqtt = @{ Job = $null; Rs = $null; Next = [DateTime]::MinValue; LastErr = ''; Disc = [DateTime]::MinValue; Sig = '' } }
+    $mq = $State.Mqtt
+    if ($null -ne $mq.Job) {
+        if (Test-NtWorkerDone $mq.Job) {
+            $err = [string](Complete-NtWorker $mq.Job)
+            $mq.Job = $null
+            if ($err -ne $mq.LastErr) {
+                if ($err -ne '') { Write-NtLog -Level Warn -Message ('MQTT: {0}' -f $err) } else { Write-NtLog ('MQTT: publishing to {0}:{1}' -f $set['MqttHost'], $set['MqttPort']) }
+                $mq.LastErr = $err
+            }
+        }
+        return
+    }
+    if (-not [bool]$set['MqttEnabled'] -or [string]$set['MqttHost'] -eq '' -or -not $State.HasData) { return }
+    $now = Get-Date
+    if ($now -lt [DateTime]$mq.Next) { return }
+    $mq.Next = $now.AddSeconds([Math]::Max(10, [int]$set['MqttInterval']))
+    # discovery: at start, when the settings change, and every hour
+    $sig = ('{0}|{1}|{2}' -f $set['MqttHost'], $set['MqttBaseTopic'], $set['MqttDiscovery'])
+    $disc = ([bool]$set['MqttDiscovery'] -and ($sig -ne $mq.Sig -or ($now - [DateTime]$mq.Disc).TotalMinutes -ge 60))
+    if ($disc) { $mq.Disc = $now; $mq.Sig = $sig }
+    $snap = Get-NtMetricsSnapshot -State $State
+    $msgs = Get-NtMqttMessages -State $State -Snap $snap -Discovery $disc
+    if ($null -eq $mq.Rs) { $mq.Rs = New-NtRunspace }
+    $mq.Job = Start-NtWorker -Runspace $mq.Rs -Modules $script:MqttModules -Command 'Invoke-NtMqttPublish' -Arguments @{
+        Server = [string]$set['MqttHost']; Port = [int]$set['MqttPort']; User = [string]$set['MqttUser']; Password = [string]$set['MqttPassword']
+        ClientId = ('nettool-' + [Environment]::MachineName); Messages = $msgs
+    }
+}
+
+# One-off publish from the Settings tab ("Test MQTT"). Returns '' or the error.
+function Test-NtMqtt {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $set = $State.Settings
+    if ([string]$set['MqttHost'] -eq '') { return 'enter the broker address first' }
+    Import-Module (Join-Path $PSScriptRoot 'NetTool.Mqtt.psm1') -DisableNameChecking
+    $snap = Get-NtMetricsSnapshot -State $State
+    $msgs = Get-NtMqttMessages -State $State -Snap $snap -Discovery ([bool]$set['MqttDiscovery'])
+    Invoke-NtMqttPublish -Server ([string]$set['MqttHost']) -Port ([int]$set['MqttPort']) -User ([string]$set['MqttUser']) -Password ([string]$set['MqttPassword']) -ClientId ('nettool-' + [Environment]::MachineName + '-test') -Messages $msgs
+}
+
 # ---------------------------------------------------------------------------- GUI side
 
 function Get-NtDashUrl {
@@ -48,7 +200,7 @@ function Sync-NtDashboard {
     $running = ($null -ne $d -and $null -ne $d.Worker)
     if ($running -and (-not $want -or [int]$d.Sync.Port -ne $port -or [string]$d.Sync.Key -ne [string]$set['DashboardKey'])) { Stop-NtDashboard -State $State; $running = $false }
     if ($want -and -not $running) {
-        $sync = [hashtable]::Synchronized(@{ Port = $port; Key = [string]$set['DashboardKey']; Html = 'Starting...'; Json = '{}'; Stop = $false; Running = $false; Error = ''; Hits = 0; LastClient = '' })
+        $sync = [hashtable]::Synchronized(@{ Port = $port; Key = [string]$set['DashboardKey']; Html = 'Starting...'; Json = '{}'; Metrics = ''; Stop = $false; Running = $false; Error = ''; Hits = 0; LastClient = '' })
         $rs = New-NtRunspace
         $w = Start-NtWorker -Runspace $rs -Modules $script:DashModules -Command 'Invoke-NtDashboardServer' -Arguments @{ Sync = $sync }
         $State.Dash = @{ Sync = $sync; Worker = $w; Runspace = $rs; Tick = [DateTime]::MinValue; Logged = $false }
@@ -191,6 +343,7 @@ function Update-NtDashboard {
         }
         $d.Sync.Json = ConvertTo-Json -InputObject $obj -Depth 4 -Compress
     } catch { }
+    try { $d.Sync.Metrics = ConvertTo-NtPrometheus (Get-NtMetricsSnapshot -State $State) $State } catch { }
 }
 
-Export-ModuleMember -Function New-NtDashKey, Get-NtDashUrl, Sync-NtDashboard, Stop-NtDashboard, Update-NtDashboard
+Export-ModuleMember -Function Get-NtMetricsSnapshot, ConvertTo-NtPrometheus, Update-NtMqtt, Test-NtMqtt, New-NtDashKey, Get-NtDashUrl, Sync-NtDashboard, Stop-NtDashboard, Update-NtDashboard

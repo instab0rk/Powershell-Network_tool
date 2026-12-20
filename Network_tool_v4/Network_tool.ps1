@@ -65,7 +65,7 @@ if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -110,6 +110,7 @@ $State.Runspaces = @{
     History = (New-NtRunspace)
     Checks  = (New-NtRunspace)
     Mdns    = (New-NtRunspace)
+    Route   = (New-NtRunspace)
 }
 $State.Mdns = @{}
 
@@ -139,6 +140,8 @@ $script:ScanJob = $null
 $script:ResJob = $null
 $script:IntelJob = $null
 $script:MdnsJob = $null
+$script:RouteJob = $null
+$script:NextRoute = (Get-Date).AddMinutes(2)
 $script:LastMdns = [DateTime]::MinValue
 $script:FirstDataAt = [DateTime]::MinValue
 $script:LastIntel = [DateTime]::MinValue
@@ -308,6 +311,7 @@ $pageWifi = $mon.Wifi.Page
 $pagePing = New-NtPingGraphTab -State $State -Spec ([string]$State.Settings.PingTargets)
 $pageSettings = New-NtSettingsTab -State $State
 $pagePres = New-NtPresenceTab -State $State
+$pageEvents = New-NtEventsTab -State $State
 
 # tools tab: Wake-on-LAN, port scan, DNS, IP info, subnet calc, LAN speed, walk test, capture
 $pageTools = New-NtToolsTab -State $State
@@ -333,7 +337,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)
@@ -592,7 +596,7 @@ function Update-Canvas {
         }
     }
     $State.LastDetail = Get-NtNodeDetail -State $State -Node $State.Selected
-    $details.Text = $State.LastDetail
+    Set-NtTextKeepScroll $details $State.LastDetail
     $canvas.Invalidate()
     $statsPanel.Invalidate()
 }
@@ -1274,6 +1278,7 @@ $script:HotkeyHelp = @(
     'Ctrl+L        Log tab',
     'Ctrl+H        Health tab',
     'Ctrl+D        LAN details tab',
+    'Ctrl+F        search devices (LAN details; Esc clears)',
     'Ctrl+M        minimize to the tray',
     'Ctrl+R        rename the selected device (LAN details)'
 ) -join "`r`n"
@@ -1318,6 +1323,7 @@ $form.Add_KeyDown({
                     ([System.Windows.Forms.Keys]::L) { $tabs.SelectedTab = $pageLog }
                     ([System.Windows.Forms.Keys]::H) { $tabs.SelectedTab = $pageHealth }
                     ([System.Windows.Forms.Keys]::D) { $tabs.SelectedTab = $pageInfo }
+                    ([System.Windows.Forms.Keys]::F) { $tabs.SelectedTab = $pageInfo; $State.Info.Find.Focus(); $State.Info.Find.SelectAll() }
                     ([System.Windows.Forms.Keys]::M) { Hide-ToTray }
                     ([System.Windows.Forms.Keys]::R) { if ($tabs.SelectedTab -eq $pageInfo) { Edit-DeviceLabel } else { $handled = $false } }
                     default { $handled = $false }
@@ -1426,6 +1432,7 @@ function Get-ExportTarget {
     if ($sel -eq $pageWifi)  { return 'Wifi' }
     if ($sel -eq $pagePing)  { return 'Ping graph' }
     if ($sel -eq $pagePres)  { return 'Device timeline' }
+    if ($sel -eq $pageEvents) { return 'Events' }
     ''
 }
 
@@ -1476,6 +1483,7 @@ $btnExport.Add_Click({
             'Wifi'        { $dlg.FileName = 'wifi_' + $stamp + '.png' }
             'Ping graph'  { $dlg.FileName = 'ping-graph_' + $stamp + '.png' }
             'Device timeline' { $dlg.FileName = 'device-timeline_' + $stamp + '.png' }
+            'Events'      { $dlg.FileName = 'events_' + $stamp + '.png' }
         }
         if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
         $bmp = $null
@@ -1485,6 +1493,7 @@ $btnExport.Add_Click({
             'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, [int]($mon.Health.Canvas.Width / (Get-NtUiScale)))) }
             'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, [int]($mon.Path.Canvas.Width / (Get-NtUiScale)))) }
             'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PGUi.Canvas.Width / (Get-NtUiScale)))) }
+            'Events'      { $bmp = New-NtEventsBitmap -State $State -Width ([Math]::Max(1000, [int]($State.EvUi.Canvas.Width / (Get-NtUiScale)))) }
             'Device timeline' { $bmp = New-NtPresenceBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PresUi.Canvas.Width / (Get-NtUiScale)))) }
             'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, [int]($mon.Wifi.Canvas.Width / (Get-NtUiScale)))) }
             'Speed test'  {
@@ -1503,8 +1512,15 @@ $btnExport.Add_Click({
 # One timer drives everything: scan job, resolver job, auto-scan, live pings, redraws, web tabs, log view.
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 250
+$script:LastTickWall = [DateTime]::MinValue
 $timer.Add_Tick({
     try {
+        # sleep awareness: a long gap between ticks means the PC slept (or the tool was frozen)
+        $nowWall = Get-Date
+        if ($script:LastTickWall -ne [DateTime]::MinValue -and ($nowWall - $script:LastTickWall).TotalSeconds -gt 45) {
+            try { Register-NtSleep -State $State -From $script:LastTickWall -To $nowWall } catch { Write-GuiError 'Sleep' $_ }
+        }
+        $script:LastTickWall = $nowWall
         # live resize: catch up the layout and the drawn page even when the mouse pauses
         if ($script:InSizeMove) {
             try {
@@ -1637,7 +1653,7 @@ $timer.Add_Tick({
             $statsPanel.Invalidate()
             if ($null -ne $State.Selected) {
                 $txt = Get-NtNodeDetail -State $State -Node $State.Selected
-                if ($txt -ne $State.LastDetail) { $State.LastDetail = $txt; $details.Text = $txt }
+                if ($txt -ne $State.LastDetail) { $State.LastDetail = $txt; Set-NtTextKeepScroll $details $txt }
             }
         }
 
@@ -1688,7 +1704,9 @@ $timer.Add_Tick({
         if (Update-NtPresence -State $State) { if ($tabs.SelectedTab -eq $pagePres) { $State.PresUi.Canvas.Invalidate() } }
         if ($State.HasData) { try { Update-NtIotCheck -State $State } catch { Write-GuiError 'IoT check' $_ } }
         try { Update-NtDeviceWatch -State $State } catch { Write-GuiError 'Device watch' $_ }
+        try { Update-NtEventsTab -State $State -Visible ($tabs.SelectedTab -eq $pageEvents) } catch { Write-GuiError 'Events' $_ }
         try { Update-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
+        try { Update-NtMqtt -State $State } catch { Write-GuiError 'MQTT' $_ }
         Update-NtOutages -State $State
         Update-NtNicStats -State $State
         if ($null -ne $script:HealthJob) {
@@ -1706,6 +1724,17 @@ $timer.Add_Tick({
             }
         } elseif ($State.HasData) { Start-Checks $false }
         $mon.Health.RunChecks.Enabled = ($null -eq $script:ChecksJob)
+        if ($null -ne $script:RouteJob) {
+            if (Test-NtWorkerDone $script:RouteJob) {
+                $w = $script:RouteJob
+                $script:RouteJob = $null
+                Merge-NtRouteResult -State $State -Result (Complete-NtWorker $w)
+                if ($tabs.SelectedTab -eq $pagePath) { $mon.Path.Canvas.Invalidate() }
+            }
+        } elseif ($State.HasData -and -not $State.Paused -and (Get-Date) -ge $script:NextRoute) {
+            $script:NextRoute = (Get-Date).AddMinutes(15)
+            $script:RouteJob = Start-NtRouteJob -State $State -Runspace $State.Runspaces.Route
+        }
         if ($null -ne $script:WifiJob) {
             if (Test-NtWorkerDone $script:WifiJob) {
                 $w = $script:WifiJob
@@ -1774,9 +1803,8 @@ $timer.Add_Tick({
             $lv = Get-NtLogVersion
             if ($lv -ne $script:LogShown) {
                 $script:LogShown = $lv
-                $logBox.Lines = [string[]]@(Get-NtLog)
-                $logBox.SelectionStart = $logBox.TextLength
-                $logBox.ScrollToCaret()
+                # follows new lines only while you are at the bottom; scrolled up, it stays put
+                Set-NtTextKeepScroll $logBox ((@(Get-NtLog)) -join "`r`n") $true
             }
         }
     } catch {

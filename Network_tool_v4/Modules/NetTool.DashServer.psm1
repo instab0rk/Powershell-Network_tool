@@ -47,6 +47,7 @@ function Invoke-NtDashboardServer {
                 if (-not (Test-NtLanClient $remote)) { $code = '403 Forbidden'; $body = 'Only devices on the local network may connect.' }
                 elseif ($path -eq ('/' + $Sync.Key) -or $path -eq ('/' + $Sync.Key + '/')) { $code = '200 OK'; $type = 'text/html; charset=utf-8'; $body = [string]$Sync.Html }
                 elseif ($path -eq ('/' + $Sync.Key + '/json')) { $code = '200 OK'; $type = 'application/json; charset=utf-8'; $body = [string]$Sync.Json }
+                elseif ($path -eq ('/' + $Sync.Key + '/metrics')) { $code = '200 OK'; $type = 'text/plain; version=0.0.4; charset=utf-8'; $body = [string]$Sync.Metrics }
                 $bytes = $utf8.GetBytes($body)
                 $head = ("HTTP/1.1 {0}`r`nContent-Type: {1}`r`nContent-Length: {2}`r`nCache-Control: no-store`r`nX-Content-Type-Options: nosniff`r`nConnection: close`r`n`r`n" -f $code, $type, $bytes.Length)
                 $hb = [System.Text.Encoding]::ASCII.GetBytes($head)

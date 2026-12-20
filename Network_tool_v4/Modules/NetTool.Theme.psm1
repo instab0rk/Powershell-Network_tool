@@ -13,30 +13,54 @@ function ConvertFrom-NtThemeHex {
 
 # CRT phosphor themes. Picked once at start-up from Data\settings.json ("Theme"), because every
 # module caches its brushes when it loads; changing it in Settings restarts the tool.
+# Scan = darkness of the CRT scanlines (0 = none, for the flat / light themes).
 $script:Themes = @{
-    green = @{ Back = '#020b05'; Node = '#04160a'; Text = '#35ff6b'; Sub = '#1da34b'; Line = '#127a35'; Inet = '#b8ffcf'
-               Gw = '#ffb000'; Pc = '#3df2ff'; Ok = '#35ff6b'; Unk = '#14602b'; Bad = '#ff3b30'; Hi = '#d8ffe4'; Input = '#0b3d1a' }
-    amber = @{ Back = '#0c0700'; Node = '#1a1000'; Text = '#ffb000'; Sub = '#c27f00'; Line = '#7a4f00'; Inet = '#ffe2a6'
-               Gw = '#ff6a1a'; Pc = '#fff0b8'; Ok = '#ffc23d'; Unk = '#5e3d00'; Bad = '#ff3b30'; Hi = '#fff4d8'; Input = '#3d2700' }
-    blue  = @{ Back = '#01060d'; Node = '#04101f'; Text = '#5cc8ff'; Sub = '#2f86b8'; Line = '#1a4f73'; Inet = '#cdeeff'
-               Gw = '#ffb000'; Pc = '#c4a7ff'; Ok = '#5cc8ff'; Unk = '#164061'; Bad = '#ff4d4d'; Hi = '#e6f6ff'; Input = '#0b2a3d' }
-    white = @{ Back = '#0a0a0a'; Node = '#161616'; Text = '#e8e8e8'; Sub = '#9a9a9a'; Line = '#555555'; Inet = '#ffffff'
-               Gw = '#ffb000'; Pc = '#6fd3ff'; Ok = '#e8e8e8'; Unk = '#3a3a3a'; Bad = '#ff4d4d'; Hi = '#ffffff'; Input = '#2c2c2c' }
+    amber     = @{ Back = '#0c0700'; Node = '#1a1000'; Text = '#ffb000'; Sub = '#c27f00'; Line = '#7a4f00'; Inet = '#ffe2a6'
+                   Gw = '#ff6a1a'; Pc = '#fff0b8'; Ok = '#ffc23d'; Unk = '#5e3d00'; Bad = '#ff3b30'; Hi = '#fff4d8'; Input = '#3d2700'; Scan = 46 }
+    green     = @{ Back = '#020b05'; Node = '#04160a'; Text = '#35ff6b'; Sub = '#1da34b'; Line = '#127a35'; Inet = '#b8ffcf'
+                   Gw = '#ffb000'; Pc = '#3df2ff'; Ok = '#35ff6b'; Unk = '#14602b'; Bad = '#ff3b30'; Hi = '#d8ffe4'; Input = '#0b3d1a'; Scan = 46 }
+    blue      = @{ Back = '#01060d'; Node = '#04101f'; Text = '#5cc8ff'; Sub = '#2f86b8'; Line = '#1a4f73'; Inet = '#cdeeff'
+                   Gw = '#ffb000'; Pc = '#c4a7ff'; Ok = '#5cc8ff'; Unk = '#164061'; Bad = '#ff4d4d'; Hi = '#e6f6ff'; Input = '#0b2a3d'; Scan = 46 }
+    white     = @{ Back = '#0a0a0a'; Node = '#161616'; Text = '#e8e8e8'; Sub = '#9a9a9a'; Line = '#555555'; Inet = '#ffffff'
+                   Gw = '#ffb000'; Pc = '#6fd3ff'; Ok = '#e8e8e8'; Unk = '#3a3a3a'; Bad = '#ff4d4d'; Hi = '#ffffff'; Input = '#2c2c2c'; Scan = 46 }
+    # red phosphor: easy on the eyes at night (keeps night vision)
+    red       = @{ Back = '#0d0202'; Node = '#1a0505'; Text = '#ff4a3d'; Sub = '#b8322a'; Line = '#6e1d18'; Inet = '#ffc9c4'
+                   Gw = '#ffb000'; Pc = '#ff9a8f'; Ok = '#ff6a5e'; Unk = '#4d1410'; Bad = '#ffe14d'; Hi = '#ffe3e0'; Input = '#3d0d0a'; Scan = 46 }
+    # cyan phosphor, like old IBM colour terminals
+    cyan      = @{ Back = '#010b0c'; Node = '#03181a'; Text = '#33fff0'; Sub = '#1fa8a0'; Line = '#11706b'; Inet = '#c9fffb'
+                   Gw = '#ffb000'; Pc = '#ff7ae0'; Ok = '#33fff0'; Unk = '#0f4f4b'; Bad = '#ff4d4d'; Hi = '#e0fffd'; Input = '#0a3a37'; Scan = 46 }
+    # 80s neon
+    synthwave = @{ Back = '#0d0618'; Node = '#1a0d2e'; Text = '#ff6ad5'; Sub = '#b07ad9'; Line = '#5a2d82'; Inet = '#ffd1f2'
+                   Gw = '#ffd319'; Pc = '#3df2ff'; Ok = '#72f1b8'; Unk = '#3b1d5c'; Bad = '#ff3b5c'; Hi = '#fff0fb'; Input = '#2e1650'; Scan = 30 }
+    # flat dark themes (no scanlines)
+    solarized = @{ Back = '#002b36'; Node = '#073642'; Text = '#93a1a1'; Sub = '#839496'; Line = '#2a5a66'; Inet = '#fdf6e3'
+                   Gw = '#b58900'; Pc = '#268bd2'; Ok = '#859900'; Unk = '#34545e'; Bad = '#dc322f'; Hi = '#eee8d5'; Input = '#0b4452'; Scan = 0 }
+    nord      = @{ Back = '#2e3440'; Node = '#3b4252'; Text = '#d8dee9'; Sub = '#9aa5b8'; Line = '#4c566a'; Inet = '#eceff4'
+                   Gw = '#ebcb8b'; Pc = '#88c0d0'; Ok = '#a3be8c'; Unk = '#4c566a'; Bad = '#bf616a'; Hi = '#eceff4'; Input = '#434c5e'; Scan = 0 }
+    dracula   = @{ Back = '#1e1f29'; Node = '#282a36'; Text = '#f8f8f2'; Sub = '#9aa0c8'; Line = '#44475a'; Inet = '#ffffff'
+                   Gw = '#ffb86c'; Pc = '#8be9fd'; Ok = '#50fa7b'; Unk = '#3a3d4e'; Bad = '#ff5555'; Hi = '#ffffff'; Input = '#383a4a'; Scan = 0 }
+    # light theme for bright rooms and printing screenshots
+    paper     = @{ Back = '#f4f1ea'; Node = '#ffffff'; Text = '#1d2a38'; Sub = '#5b6b7a'; Line = '#c9c2b4'; Inet = '#000000'
+                   Gw = '#b35c00'; Pc = '#0063b1'; Ok = '#1d7a3a'; Unk = '#d9d3c6'; Bad = '#c62828'; Hi = '#000000'; Input = '#ffffff'; Scan = 0 }
 }
-$script:ThemeName = 'green'
+$script:ThemeOrder = @('amber', 'green', 'blue', 'cyan', 'red', 'white', 'synthwave', 'solarized', 'nord', 'dracula', 'paper')
+$script:ThemeName = 'amber'
 try {
     $sf = Join-Path (Split-Path $PSScriptRoot -Parent) 'Data\settings.json'
     if (Test-Path -LiteralPath $sf) {
         $so = (Get-Content -Raw -LiteralPath $sf) | ConvertFrom-Json
         $tn = ([string]$so.Theme).ToLower()
+        # settings saved before amber became the default still say "green": treat that as the default
+        if ($tn -eq 'green' -and $null -eq $so.PSObject.Properties['ThemeV']) { $tn = 'amber' }
         if ($script:Themes.ContainsKey($tn)) { $script:ThemeName = $tn }
     }
 } catch { }
 $script:Palette = @{}
-foreach ($k in @($script:Themes[$script:ThemeName].Keys)) { $script:Palette[$k] = ConvertFrom-NtThemeHex ([string]$script:Themes[$script:ThemeName][$k]) }
+$script:ScanAlpha = [int]$script:Themes[$script:ThemeName].Scan
+foreach ($k in @($script:Themes[$script:ThemeName].Keys)) { if ($k -ne 'Scan') { $script:Palette[$k] = ConvertFrom-NtThemeHex ([string]$script:Themes[$script:ThemeName][$k]) } }
 
 function Get-NtThemeName { $script:ThemeName }
-function Get-NtThemeNames { @('green', 'amber', 'blue', 'white') }
+function Get-NtThemeNames { $script:ThemeOrder }
 
 $script:FontName = 'Consolas'
 try {
@@ -297,8 +321,9 @@ function Enable-NtThemeList {
 function Invoke-NtDrawScanlines {
     [CmdletBinding()]
     param([Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
+    if ($script:ScanAlpha -le 0) { return }
     $clip = $Graphics.VisibleClipBounds
-    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(46, 0, 0, 0), 1)
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb($script:ScanAlpha, 0, 0, 0), 1)
     try {
         $y = [int][Math]::Floor($clip.Top / 3) * 3 + 2
         $x1 = [single]$clip.Left

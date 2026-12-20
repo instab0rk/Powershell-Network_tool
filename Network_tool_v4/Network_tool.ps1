@@ -65,7 +65,7 @@ if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -470,7 +470,8 @@ function Save-UiBase {
     param([System.Windows.Forms.Control]$C)
     if (-not $script:UiBase.ContainsKey($C)) {
         $cols = $null
-        if ($C -is [System.Windows.Forms.ListView]) { $cols = @($C.Columns | ForEach-Object { [int]$_.Width }) }
+        # lists tagged 'AutoCols' size their own columns to the content
+        if ($C -is [System.Windows.Forms.ListView] -and [string]$C.Tag -ne 'AutoCols') { $cols = @($C.Columns | ForEach-Object { [int]$_.Width }) }
         $itemH = 0
         if ($C -is [System.Windows.Forms.ListBox] -and [string]$C.DrawMode -ne 'Normal') { $itemH = [int]$C.ItemHeight }
         $script:UiBase[$C] = @{ Font = $C.Font; W = $C.Width; H = $C.Height; Margin = $C.Margin; Padding = $C.Padding; Cols = $cols; ItemH = $itemH }
@@ -1106,6 +1107,16 @@ $State.Hooks.SendSummary = {
     Write-NtLog ('Daily summary: ' + $sum.Short)
 }
 try { Sync-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
+$State.Hooks.SendWeekly = {
+    $sum = Get-NtWeeklySummary -State $State
+    Send-NtRemoteNow -State $State -Title $sum.Title -Text $sum.Text -Level 'info'
+    try { $notify.ShowBalloonTip(8000, $sum.Title, ([string]$sum.Short), [System.Windows.Forms.ToolTipIcon]::Info) } catch { }
+    try {
+        $f = Get-NtDataFile -State $State -Name 'weekly-reports.log'
+        if ($f) { [System.IO.File]::AppendAllText($f, ('== {0}{1}{2}{1}{1}' -f $sum.Title, [Environment]::NewLine, $sum.Text.Replace("`n", [Environment]::NewLine))) }
+    } catch { }
+    Write-NtLog ('Weekly report: ' + $sum.Short)
+}
 $mon.Health.Notify.Checked = [bool]$State.Settings.DesktopNotify
 $State.Mon.NotifyOn = [bool]$State.Settings.DesktopNotify
 
@@ -1251,6 +1262,21 @@ $miTrace = $infoMenu.Items.Add('Trace path (Path tab)')
 $miPerf = $infoMenu.Items.Add('LAN speed test against this device')
 $miCap = $infoMenu.Items.Add('Capture this device''s traffic')
 $miCopyIp = $infoMenu.Items.Add('Copy IP address')
+# "Connect to" submenu: the usual ways into a device, and quick checks with the IP filled in
+$miConnect = New-Object System.Windows.Forms.ToolStripMenuItem('Connect to')
+$script:ConnectItems = @(
+    @('Web page (http)', 'http'), @('Web page (https)', 'https'), @('Remote Desktop (RDP)', 'rdp'), @('SSH (terminal)...', 'ssh'),
+    @('Shared folders (\\IP in Explorer)', 'smb'), @('-', ''), @('Ping until stopped', 'ping'), @('Traceroute', 'tracert'),
+    @('Is a TCP port open?...', 'port'), @('NetBIOS name (nbtstat)', 'nbt'), @('Reverse DNS (nslookup)', 'rdns'), @('HTTP headers (curl -I)', 'curl'), @('SNMP: read device', 'snmp')
+)
+foreach ($ci in $script:ConnectItems) {
+    if ([string]$ci[0] -eq '-') { [void]$miConnect.DropDownItems.Add('-'); continue }
+    $it = New-Object System.Windows.Forms.ToolStripMenuItem([string]$ci[0])
+    $it.Tag = [string]$ci[1]
+    $it.Add_Click({ param($sender, $e) try { Invoke-ConnectTo ([string]$sender.Tag) } catch { Write-GuiError 'Connect to' $_ } })
+    [void]$miConnect.DropDownItems.Add($it)
+}
+[void]$infoMenu.Items.Add($miConnect)
 [void]$infoMenu.Items.Add('-')
 $miWatchOn = New-Object System.Windows.Forms.ToolStripMenuItem('Alert me when it comes online')
 $miWatchOff = New-Object System.Windows.Forms.ToolStripMenuItem('Alert me when it goes offline')
@@ -1277,6 +1303,42 @@ $State.Info.List.Add_MouseDown({
         }
     } catch { }
 })
+$script:LastSshUser = ''
+function Invoke-ConnectTo {
+    param([string]$What)
+    $r = Get-SelectedInfoRow
+    if ($null -eq $r) { return }
+    $ip = [string]$r.IP
+    switch ($What) {
+        'http'    { Start-Process ('http://{0}/' -f $ip) }
+        'https'   { Start-Process ('https://{0}/' -f $ip) }
+        'rdp'     { Start-Process (Join-Path $env:SystemRoot 'System32\mstsc.exe') -ArgumentList ('/v:{0}' -f $ip) }
+        'smb'     { Start-Process 'explorer.exe' -ArgumentList ('\\{0}' -f $ip) }
+        'ssh'     {
+            $u = [Microsoft.VisualBasic.Interaction]::InputBox(('User name for SSH to {0} (empty = your Windows user name).' -f $ip), 'SSH', $script:LastSshUser)
+            if ($u -match '[^A-Za-z0-9._\-@]') { return }
+            $script:LastSshUser = $u
+            $dest = $ip
+            if ($u -ne '') { $dest = '{0}@{1}' -f $u, $ip }
+            $wt = Get-Command 'wt.exe' -ErrorAction SilentlyContinue
+            if ($null -ne $wt) { Start-Process $wt.Source -ArgumentList ('ssh {0}' -f $dest) }
+            else { Start-Process (Join-Path $env:SystemRoot 'System32\cmd.exe') -ArgumentList ('/k ssh {0}' -f $dest) }
+        }
+        'ping'    { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'ping -t' -Target $ip -Run $true }
+        'tracert' { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'tracert' -Target $ip -Run $true }
+        'nbt'     { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'nbtstat' -Target $ip -Run $true }
+        'rdns'    { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'nslookup' -Target $ip -Run $true }
+        'curl'    { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'curl' -Target ('http://{0}/' -f $ip) -Run $true }
+        'port'    {
+            $p = [Microsoft.VisualBasic.Interaction]::InputBox(('TCP port to test on {0} (e.g. 80, 443, 22, 3389, 445, 9100).' -f $ip), 'Test port', '443')
+            if ($p -notmatch '^\d{1,5}$') { return }
+            $tabs.SelectedTab = $pageTools
+            Invoke-NtQuickCommand -State $State -Match 'Test-NetConnection' -Target $ip -Extra $p -Run $true
+        }
+        'snmp'    { Open-ToolFor 'snmp' $ip $true }
+    }
+}
+
 function Open-ToolFor {
     param([string]$Key, [string]$Value, [bool]$Run)
     $tabs.SelectedTab = $pageTools
@@ -1325,13 +1387,169 @@ $script:HotkeyHelp = @(
     'Ctrl+Left / Right  previous / next tab (wraps around)',
     'Ctrl+1 .. 9   switch to tab 1-9 (Ctrl+0 = tab 10)',
     'Ctrl+Tab      next tab (Windows default)',
-    'Ctrl+L        Log tab',
+    'Ctrl+L        go to anything: tabs, tools, quick commands, devices, actions',
+    'Ctrl+G        Log tab',
     'Ctrl+H        Health tab',
     'Ctrl+D        LAN details tab',
     'Ctrl+F        search devices (LAN details; Esc clears)',
     'Ctrl+M        minimize to the tray',
     'Ctrl+R        rename the selected device (LAN details)'
 ) -join "`r`n"
+# ---- Ctrl+L: type to jump to a tab, tool, quick command, device or action
+function Get-PaletteEntries {
+    $list = New-Object System.Collections.ArrayList
+    $i = 0
+    foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
+    foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'))) {
+        [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
+    }
+    foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
+    foreach ($c in @(Get-NtSettingsCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Setting'; Text = ('{0}   [{1}]' -f $c.Label, $c.Section); Arg = [string]$c.Key; Extra = [string]$c.Search }) }
+    foreach ($a in @(Get-NtSettingsActions)) { if ([string]$a.Action -ne 'reload') { [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = ('Settings: ' + [string]$a.Text); Arg = ('set:' + [string]$a.Action); Extra = 'settings' }) } }
+    foreach ($q in @(Get-NtQuickCommandList)) { [void]$list.Add([pscustomobject]@{ Kind = 'Command'; Text = [string]$q.Name; Arg = @([int]$q.Index, (-not [bool]$q.NeedsTarget)) }) }
+    foreach ($r in @(Get-NtInfoRows -State $State)) {
+        $nm = [string]$r.Label
+        if ($nm -eq '' -or $nm -eq '-') { $nm = [string]$r.Name }
+        [void]$list.Add([pscustomobject]@{ Kind = 'Device'; Text = ('{0}   {1}   {2}  {3}' -f $nm, $r.IP, $r.Mac, $r.Vendor); Arg = [string]$r.IP })
+    }
+    foreach ($e in $list) {
+        $x = ''
+        if ($null -ne $e.PSObject.Properties['Extra']) { $x = ' ' + [string]$e.Extra }
+        $e | Add-Member -NotePropertyName Search -NotePropertyValue (([string]$e.Kind + ' ' + [string]$e.Text + $x).ToLower()) -Force
+    }
+    $list.ToArray()
+}
+
+function Invoke-PaletteEntry {
+    param($Entry)
+    switch ([string]$Entry.Kind) {
+        'Tab'     { $tabs.SelectedIndex = [int]$Entry.Arg }
+        'Tool'    { $tabs.SelectedTab = $pageTools; Show-NtTool -State $State -Key ([string]$Entry.Arg) }
+        'Command' { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Index ([int]$Entry.Arg[0]) -Run ([bool]$Entry.Arg[1]) }
+        'Device'  { Select-InfoDevice ([string]$Entry.Arg) }
+        'Setting' {
+            $tabs.SelectedTab = $pageSettings
+            [System.Windows.Forms.Application]::DoEvents()
+            Show-NtSetting -Key ([string]$Entry.Arg)
+        }
+        'Action'  {
+            if (([string]$Entry.Arg).StartsWith('set:')) { $tabs.SelectedTab = $pageSettings; Invoke-NtSettingsButton -Action ([string]$Entry.Arg).Substring(4); return }
+            switch ([string]$Entry.Arg) {
+                'scan'   { Reset-NtNameRetry -State $State; Start-Scan $true }
+                'speed'  { $script:SpeedTrigger = 'Manual'; $tabs.SelectedTab = $pageSuite; Start-NtSpeedRun -State $State }
+                'export' { if ($btnExport.Enabled) { $btnExport.PerformClick() } }
+                'keys'   { Show-Hotkeys }
+                'find'   { $tabs.SelectedTab = $pageInfo; $State.Info.Find.Focus(); $State.Info.Find.SelectAll() }
+                'folder' { $mon.Health.Folder.PerformClick() }
+                'tray'   { Hide-ToTray }
+                'admin'  { & $State.Tools.OnRestartAdmin }
+            }
+        }
+    }
+}
+
+function Select-InfoDevice {
+    param([string]$IP)
+    $tabs.SelectedTab = $pageInfo
+    $State.Info.Find.Text = ''
+    $State.Info.Force = [int]$State.Info.Force + 1
+    $State.Info.LastTick = [long]-5000
+    try { Update-NtInfoTab -State $State -Visible $true } catch { }
+    $lv = $State.Info.List
+    foreach ($it in $lv.Items) {
+        if ([string]$it.Tag -eq $IP) { $lv.SelectedItems.Clear(); $it.Selected = $true; $it.Focused = $true; $it.EnsureVisible(); [void]$lv.Focus(); break }
+    }
+}
+
+function Update-PaletteList {
+    $P = $script:Pal
+    $q = ([string]$P.Box.Text).Trim().ToLower()
+    $words = @($q -split '\s+' | Where-Object { $_ -ne '' })
+    $P.Shown.Clear()
+    $P.List.BeginUpdate()
+    try {
+        $P.List.Items.Clear()
+        $hits = @()
+        foreach ($e in $P.Entries) {
+            $ok = $true
+            foreach ($w in $words) { if ($e.Search.IndexOf($w) -lt 0) { $ok = $false; break } }
+            if ($ok) { $hits += $e }
+        }
+        if ($words.Count -gt 0) {
+            # names that start with what was typed come first
+            $first = [string]$words[0]
+            $rank = @{ Tab = 0; Setting = 1; Tool = 2; Action = 3; Command = 4; Device = 5 }
+            $hits = @($hits | Sort-Object @{ Expression = { if (([string]$_.Text).ToLower().StartsWith($first)) { 0 } else { 1 } } }, @{ Expression = { $rank[[string]$_.Kind] } })
+        }
+        foreach ($e in ($hits | Select-Object -First 200)) {
+            [void]$P.Shown.Add($e)
+            [void]$P.List.Items.Add(('{0,-8} {1}' -f $e.Kind, $e.Text))
+        }
+        if ($P.List.Items.Count -gt 0) { $P.List.SelectedIndex = 0 }
+    } finally { $P.List.EndUpdate() }
+}
+
+function Select-PaletteItem {
+    $P = $script:Pal
+    $i = $P.List.SelectedIndex
+    if ($i -lt 0 -or $i -ge $P.Shown.Count) { return }
+    $P.Pick = $P.Shown[$i]
+    $P.Dlg.Close()
+}
+
+function Show-Palette {
+    $s = Get-NtUiScale
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Go to (Ctrl+L)'
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.ShowInTaskbar = $false
+    $dlg.KeyPreview = $true
+    $dlg.Size = New-Object System.Drawing.Size([int](720 * $s), [int](460 * $s))
+    $dlg.BackColor = Get-NtColor 'Back'
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Dock = [System.Windows.Forms.DockStyle]::Top
+    $box.Font = New-Object System.Drawing.Font('Consolas', [single](12 * $s))
+    $box.BackColor = Get-NtColor 'Input'
+    $box.ForeColor = Get-NtColor 'Text'
+    $box.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $lst = New-Object System.Windows.Forms.ListBox
+    $lst.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $lst.Font = New-Object System.Drawing.Font('Consolas', [single](10 * $s))
+    $lst.BackColor = Get-NtColor 'Node'
+    $lst.ForeColor = Get-NtColor 'Text'
+    $lst.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $lst.IntegralHeight = $false
+    $hint = New-Object System.Windows.Forms.Label
+    $hint.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $hint.Height = [int](22 * $s)
+    $hint.Font = New-Object System.Drawing.Font('Consolas', [single](8.5 * $s))
+    $hint.ForeColor = Get-NtColor 'Sub'
+    $hint.Text = ' Type to filter (every word must match)   Up/Down choose   Enter go   Esc close'
+    $dlg.Controls.AddRange(@($lst, $hint, $box))
+    $script:Pal = @{ Dlg = $dlg; Box = $box; List = $lst; Shown = (New-Object System.Collections.ArrayList); Entries = @(Get-PaletteEntries); Pick = $null }
+    $box.Add_TextChanged({ try { Update-PaletteList } catch { } })
+    $dlg.Add_KeyDown({
+        param($sender, $e)
+        try {
+            $P = $script:Pal
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $e.Handled = $true; $P.Dlg.Close() }
+            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $e.Handled = $true; $e.SuppressKeyPress = $true; Select-PaletteItem }
+            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down -and $P.Box.Focused) { $e.Handled = $true; if ($P.List.SelectedIndex -lt $P.List.Items.Count - 1) { $P.List.SelectedIndex = $P.List.SelectedIndex + 1 } }
+            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Up -and $P.Box.Focused) { $e.Handled = $true; if ($P.List.SelectedIndex -gt 0) { $P.List.SelectedIndex = $P.List.SelectedIndex - 1 } }
+        } catch { }
+    })
+    $lst.Add_DoubleClick({ try { Select-PaletteItem } catch { } })
+    $dlg.Add_Shown({ try { [void]$script:Pal.Box.Focus() } catch { } })
+    Update-PaletteList
+    [void]$dlg.ShowDialog($form)
+    $pick = $script:Pal.Pick
+    $script:Pal = $null
+    $dlg.Dispose()
+    if ($null -ne $pick) { try { Invoke-PaletteEntry $pick } catch { Write-GuiError ('Go to: ' + $pick.Text) $_ } }
+}
+
 function Show-Hotkeys {
     [void][System.Windows.Forms.MessageBox]::Show($form, $script:HotkeyHelp, 'Keyboard shortcuts', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
 }
@@ -1370,7 +1588,8 @@ $form.Add_KeyDown({
                 switch ($e.KeyCode) {
                     ([System.Windows.Forms.Keys]::E) { if ($btnExport.Enabled) { $btnExport.PerformClick() } }
                     ([System.Windows.Forms.Keys]::T) { $script:SpeedTrigger = 'Manual'; $tabs.SelectedTab = $pageSuite; Start-NtSpeedRun -State $State }
-                    ([System.Windows.Forms.Keys]::L) { $tabs.SelectedTab = $pageLog }
+                    ([System.Windows.Forms.Keys]::L) { Show-Palette }
+                    ([System.Windows.Forms.Keys]::G) { $tabs.SelectedTab = $pageLog }
                     ([System.Windows.Forms.Keys]::H) { $tabs.SelectedTab = $pageHealth }
                     ([System.Windows.Forms.Keys]::D) { $tabs.SelectedTab = $pageInfo }
                     ([System.Windows.Forms.Keys]::F) { $tabs.SelectedTab = $pageInfo; $State.Info.Find.Focus(); $State.Info.Find.SelectAll() }
@@ -1737,6 +1956,16 @@ $timer.Add_Tick({
                 $yesterday = (Get-Date).Date.AddDays(-1).ToString('yyyy-MM-dd')
                 if ($State.Mon.Days.ContainsKey($yesterday)) { & $State.Hooks.SendSummary }
                 else { Write-NtLog 'Daily summary skipped: no data for yesterday' }
+            }
+        }
+        if ([bool]$State.Settings.WeeklyReport -and [bool]$State.Mon.HistoryLoaded) {
+            $now = Get-Date
+            $today = $now.ToString('yyyy-MM-dd')
+            $at = [TimeSpan]::Zero
+            if ($now.DayOfWeek.ToString() -eq [string]$State.Settings.WeeklyDay -and [TimeSpan]::TryParse([string]$State.Settings.WeeklyTime, [ref]$at) -and $now.TimeOfDay -ge $at -and [string]$State.Settings.LastWeekly -ne $today) {
+                $State.Settings.LastWeekly = $today
+                try { Save-NtAppSettings -State $State } catch { }
+                & $State.Hooks.SendWeekly
             }
         }
 

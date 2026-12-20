@@ -550,3 +550,82 @@ QUICK COMMANDS (Tools)
   Event Viewer, Firewall, Internet options, Computer management, Resource
   Monitor, Remote desktop.
   Commands marked "needs administrator" only work when the tool runs as admin.
+
+GO TO ANYTHING (Ctrl+L)
+  Type a few letters to jump to a tab, a tool, a quick command, a device (by
+  name, IP, MAC or vendor) or an action (scan, speed test, export, restart as
+  admin ...). Up/Down choose, Enter goes, Esc closes. The Log tab moved to Ctrl+G.
+  Settings are searchable too, also by words that are not in the label
+  ("notifications", "alerts", "autostart", "dark", "plan", "vlan", "home
+  assistant" ...): Enter opens the Settings tab, scrolls to the option, puts the
+  cursor in it and flashes the row for about 3 seconds. The Settings buttons
+  (Test Discord, Back up, Restore, Send weekly report now ...) are listed as actions.
+
+CONNECT TO (right-click a device in LAN details)
+  Web page (http / https), Remote Desktop, SSH (Windows Terminal if installed),
+  shared folders in Explorer, and with the IP filled in: ping until stopped,
+  traceroute, TCP port test, NetBIOS name, reverse DNS, HTTP headers, SNMP read.
+
+DIAGNOSTICS BUNDLE (Tools)
+  One zip for IT support or the ISP: summary (connection, current problems,
+  outages, speed tests, alerts), ipconfig /all, routes, ARP, DNS lookups, pings to
+  router / internet, traceroute, Wi-Fi details and driver, proxy, adapters, plus
+  outages.csv, speed-history.csv, alerts.log, changes.log, routes.log. Contains IP
+  and MAC addresses of your network.
+
+ISP REPORT (Tools)
+  Printable HTML (Ctrl+P -> PDF) for 7 / 14 / 30 / 60 days: availability per day,
+  internet outages while the router answered (home-network problems and sleep are
+  left out), all speed tests compared with the plan from Settings. Saved in
+  Data\Networks\<network>\reports\.
+
+PROGRAMS USING THE NETWORK (Tools)
+  Live, every 2 s: programs with TCP connections, number of hosts, countries of
+  the other ends; as administrator also download / upload per second and in total
+  per program (TCP over IPv4 only - UDP such as video calls and QUIC is not seen).
+
+NETWORKS SEEN (Tools)
+  All folders in Data\Networks side by side: last seen, devices, speed of the last
+  10 tests, internet outages in 30 days, days of history.
+
+WHAT THE INTERNET SEES (Tools)
+  Your public IP in Shodan InternetDB (free, no key): open ports, software and
+  known vulnerabilities seen by internet-wide scans (can be days old), next to the
+  router's UPnP port forwards. Needs internetdb.shodan.io reachable.
+
+SHARED FOLDERS (Tools)
+  Devices with SMB (port 445), their shares (net view) and whether this PC can open
+  them (read only, with your Windows login or as guest).
+
+DNS FILTERING TEST (Tools)
+  Ads, trackers and phishing / malware test domains through your DNS, compared
+  with Cloudflare 1.1.1.1: shows whether the router / Pi-hole / AdGuard / Quad9
+  filters them, and warns when normal sites are blocked.
+
+SNMP (Tools)
+  SNMP v2c, read-only: system, uptime, interfaces (state, speed, traffic,
+  errors), storage use, printer toner / ink and state. "Find SNMP devices" asks
+  every device with the community name you typed (default public).
+
+WI-FI QR CODE (Tools)
+  Saved networks from Windows; "Get saved password" reads it (usually needs admin)
+  or type it. Makes a QR code phones join by scanning; Save PNG for printing.
+
+OTHER SUBNETS / VLANS (Settings)
+  Extra ranges (e.g. 192.168.20.0/24) are ping-swept through the router on every
+  scan and shown as their own group in the topology ("VLAN ..."). No MAC
+  addresses across a router, so no vendor from MAC there.
+
+WEEKLY REPORT (Settings)
+  Last 7 days to Discord / ntfy on the chosen day and time: availability, ISP
+  outages, router / Wi-Fi dropouts, speed, new devices, devices not seen this week,
+  open issues. Also kept in Data\Networks\<network>\weekly-reports.log. "Send
+  weekly report now" in Settings sends one straight away.
+
+COLOUR THEMES
+  Amber is the default now (settings that still said the old default "green" are
+  switched to amber once; pick green again if you want it). Themes:
+  amber, green, blue, cyan, red (night-friendly), white - CRT phosphor with
+  scanlines; synthwave (neon, light scanlines); solarized, nord, dracula - flat
+  dark themes; paper - light theme for bright rooms. Settings -> WINDOW or the tray
+  menu "Colour theme"; the tool restarts to apply it.

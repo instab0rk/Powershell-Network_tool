@@ -93,6 +93,8 @@ function New-NtInfoTab {
     $list.BorderStyle = [System.Windows.Forms.BorderStyle]::None
     $list.Font = New-Object System.Drawing.Font('Consolas', 9)
     foreach ($c in $script:InfoCols) { [void]$list.Columns.Add([string]$c[0], [int]$c[1]) }
+    $list.Tag = 'AutoCols'          # the UI scaler leaves the column widths to Update-NtInfoColumns
+    $list.ShowItemToolTips = $true
 
     Enable-NtThemeList -List $list
     $page.Controls.AddRange(@($list, $bar, $net))        # Fill control first
@@ -107,11 +109,58 @@ function New-NtInfoTab {
         Csv       = $btnCsv
         Find      = $txtFind
         LastKey   = ''
+        FitKey    = ''
         Force     = 0
         LastTick  = [long]-5000
         Rows      = @()
     }
     $page
+}
+
+# Widens every column to its longest value (and header), so nothing is cut off; the table scrolls
+# sideways when it is wider than the window. Only the longest text of each column is measured.
+function Update-NtInfoColumns {
+    param($Info, $Rows)
+    $list = $Info.List
+    $font = $list.Font
+    $n = $script:InfoCols.Count
+    $longest = New-Object 'string[]' $n
+    for ($i = 0; $i -lt $n; $i++) { $longest[$i] = ([string]$script:InfoCols[$i][0]).ToUpper() }
+    $lens = New-Object 'int[]' $n
+    for ($i = 0; $i -lt $n; $i++) { $lens[$i] = $longest[$i].Length }
+    foreach ($r in $Rows) {
+        $cells = Get-NtInfoCells $r
+        for ($i = 0; $i -lt $n -and $i -lt $cells.Count; $i++) {
+            $t = [string]$cells[$i]
+            if ($t.Length -gt $lens[$i]) { $lens[$i] = $t.Length; $longest[$i] = $t }
+        }
+    }
+    $key = ('{0}|{1}' -f $font.Size, ($lens -join ','))
+    if ($key -eq [string]$Info.FitKey) { return }
+    $Info.FitKey = $key
+    $pad = [int][Math]::Ceiling($font.Size * 2.2) + 8
+    $cap = 1400
+    $flags = [System.Windows.Forms.TextFormatFlags]::NoPrefix -bor [System.Windows.Forms.TextFormatFlags]::SingleLine
+    $list.BeginUpdate()
+    try {
+        for ($i = 0; $i -lt $n -and $i -lt $list.Columns.Count; $i++) {
+            $w = [System.Windows.Forms.TextRenderer]::MeasureText($longest[$i], $font, (New-Object System.Drawing.Size(4000, 100)), $flags).Width + $pad
+            if ($w -gt $cap) { $w = $cap }
+            if ($list.Columns[$i].Width -ne $w) { $list.Columns[$i].Width = $w }
+        }
+    } finally { $list.EndUpdate() }
+}
+
+# Hover text of a row: every column on its own line (handy for long port / service lists).
+function Get-NtInfoTip {
+    param([string[]]$Cells)
+    $lines = @()
+    for ($i = 0; $i -lt $script:InfoCols.Count -and $i -lt $Cells.Count; $i++) {
+        $v = [string]$Cells[$i]
+        if ($v -eq '' -or $v -eq '-') { continue }
+        $lines += ('{0}: {1}' -f $script:InfoCols[$i][0], $v)
+    }
+    ($lines -join "`r`n")
 }
 
 function Get-NtInfoRows {
@@ -384,7 +433,11 @@ function Update-NtInfoTab {
     $monVer = 0
     if ($null -ne $State.Mon -and $null -ne $State.Mon.Ver) { $monVer = [int]$State.Mon.Ver }
     $key = ('{0}|{1}|{2}|{3}|{4}' -f $State.IntelVer, $State.ScanNo, $monVer, $info.Force, (@($rows | ForEach-Object { '{0}{1}{2}' -f $_.IP, $_.Name, $_.Ping }) -join ';'))
-    if ($key -eq $info.LastKey) { return }
+    if ($key -eq $info.LastKey) {
+        # same rows, but the UI scale (font) may have changed
+        try { Update-NtInfoColumns $info $rows } catch { }
+        return
+    }
     $info.LastKey = $key
 
     $list = $info.List
@@ -399,6 +452,8 @@ function Update-NtInfoTab {
             for ($ci = 0; $ci -lt $cells.Count -and $ci -lt $item.SubItems.Count; $ci++) {
                 if ($item.SubItems[$ci].Text -ne [string]$cells[$ci]) { $item.SubItems[$ci].Text = [string]$cells[$ci] }
             }
+            $tip = Get-NtInfoTip $cells
+            if ($item.ToolTipText -ne $tip) { $item.ToolTipText = $tip }
         }
     } else {
         $topIdx = -1
@@ -412,12 +467,14 @@ function Update-NtInfoTab {
                 $item = New-Object System.Windows.Forms.ListViewItem([string]$cells[0])
                 for ($ci = 1; $ci -lt $cells.Count; $ci++) { [void]$item.SubItems.Add([string]$cells[$ci]) }
                 $item.Tag = [string]$r.IP
+                $item.ToolTipText = (Get-NtInfoTip $cells)
                 if ($selTags -contains [string]$r.IP) { $item.Selected = $true }
                 [void]$list.Items.Add($item)
             }
         } finally { $list.EndUpdate() }
         try { if ($topIdx -gt 0 -and $list.Items.Count -gt 0) { $list.TopItem = $list.Items[[Math]::Min($topIdx, $list.Items.Count - 1)] } } catch { }
     }
+    try { Update-NtInfoColumns $info $rows } catch { }
     if ($info.Net -is [System.Windows.Forms.TextBoxBase]) { Set-NtTextKeepScroll $info.Net (Get-NtInfoNetText -State $State) } else { $info.Net.Text = Get-NtInfoNetText -State $State }
     $when = 'never'
     if ($State.IntelTime -gt [DateTime]::MinValue) { $when = $State.IntelTime.ToString('HH:mm:ss') }

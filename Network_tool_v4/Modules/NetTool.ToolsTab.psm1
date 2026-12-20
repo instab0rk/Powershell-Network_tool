@@ -15,6 +15,8 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Render.psm1') -DisableNameChecki
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Reports.psm1') -DisableNameChecking
 
 $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
@@ -22,10 +24,13 @@ $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Intel.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Checks.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1'),
-    (Join-Path $PSScriptRoot 'NetTool.Bluetooth.psm1')
+    (Join-Path $PSScriptRoot 'NetTool.Bluetooth.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Extras.psm1')
 )
 
 $script:TS = $null            # the shared $State
+$script:LastDiag = ''
+$script:QrText = ''
 $script:UI = @{}              # tool key -> controls
 $script:Jobs = @{}            # job key -> running job
 $script:RouterAdmin = ''      # admin page found by "Router info"
@@ -49,7 +54,16 @@ $script:ToolList = @(
     @('ipplan', 'IP planner'),
     @('router', 'Router info'),
     @('bt', 'Bluetooth scan'),
-    @('cmds', 'Quick commands')
+    @('cmds', 'Quick commands'),
+    @('diag', 'Diagnostics bundle'),
+    @('isp', 'ISP report'),
+    @('apps', 'Programs using the network'),
+    @('networks', 'Networks seen'),
+    @('exposure', 'What the internet sees'),
+    @('shares', 'Shared folders (LAN)'),
+    @('dnsfilter', 'DNS filtering test'),
+    @('snmp', 'SNMP (printers, NAS, switches)'),
+    @('wifiqr', 'Wi-Fi QR code')
 )
 
 # Quick commands. M: cmd | ps. C: command with {T} (target) and {X} (extra). In: what Target takes
@@ -332,7 +346,7 @@ function Start-NtToolJob {
     $rs = New-NtRunspace
     $w = Start-NtWorker -Runspace $rs -Modules $script:ToolModules -Command $Command -Arguments $Arguments
     if ($null -eq $w) { Add-NtToolOutput $ToolKey 'ERROR: could not start (see the Log tab).'; try { $rs.Dispose() } catch { }; return }
-    $script:Jobs[$JobKey] = @{ Worker = $w; Sync = $sync; Shown = 0; Tool = $ToolKey; Runspace = $rs }
+    $script:Jobs[$JobKey] = @{ Worker = $w; Sync = $sync; Shown = 0; Tool = $ToolKey; Runspace = $rs; Table = '' }
 }
 
 function Stop-NtToolJob {
@@ -556,6 +570,136 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'diag' {
+            if ($Action -eq 'show') {
+                if ([string]$script:LastDiag -ne '' -and (Test-Path -LiteralPath $script:LastDiag)) { Start-Process 'explorer.exe' -ArgumentList ('/select,"{0}"' -f $script:LastDiag) }
+                return
+            }
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog
+            $dlg.Filter = 'Zip file|*.zip'
+            $dlg.InitialDirectory = [Environment]::GetFolderPath('Desktop')
+            $dlg.FileName = ('network-diagnostics_{0}_{1}.zip' -f [Environment]::MachineName, (Get-Date).ToString('yyyy-MM-dd_HHmm'))
+            if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            $ui.Out.Clear()
+            $files = @{}
+            foreach ($n in 'outages.csv', 'speed-history.csv', 'alerts.log', 'changes.log', 'routes.log') { $f = Get-NtDataFile -State $st -Name $n; if ($f) { $files[$n] = $f } }
+            $script:LastDiag = $dlg.FileName
+            Add-NtToolOutput 'diag' 'Collecting...'
+            Start-NtToolJob 'diag' $Key 'Invoke-NtToolDiag' @{ ZipPath = $dlg.FileName; Summary = (Get-NtDiagSummary -State $st); Files = $files; Gateway = [string]$st.GwIP }
+        }
+        'isp' {
+            $days = 30
+            if ([string]$ui.Days.SelectedItem -match '^(\d+)') { $days = [int]$Matches[1] }
+            $html = New-NtIspReportHtml -State $st -Days $days
+            $dir = Get-NtDataFile -State $st -Name 'reports'
+            if (-not $dir) { $dir = [System.IO.Path]::GetTempPath() }
+            if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
+            $file = Join-Path $dir ('isp-report_{0}d_{1}.html' -f $days, (Get-Date).ToString('yyyy-MM-dd_HHmm'))
+            [System.IO.File]::WriteAllText($file, $html, (New-Object System.Text.UTF8Encoding($false)))
+            $ui.Out.Clear()
+            Add-NtToolOutput 'isp' ('Report for the last {0} days saved and opened in your browser:' -f $days)
+            Add-NtToolOutput 'isp' ('  ' + $file)
+            Add-NtToolOutput 'isp' 'Print it or save it as PDF from the browser (Ctrl+P) to send it to your ISP.'
+            if ([double]$st.Settings['SubscribedDown'] -le 0) { Add-NtToolOutput 'isp' 'Tip: set your plan speed in Settings (subscribed download / upload) so the report compares every test with it.' }
+            try { Start-Process $file } catch { }
+        }
+        'apps' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'apps'; return }
+            $ui.Out.Clear()
+            Add-NtToolOutput 'apps' 'Starting...'
+            Start-NtToolJob 'apps' $Key 'Invoke-NtToolApps' @{}
+        }
+        'networks' {
+            if ($Action -eq 'open') {
+                $d = Join-Path ([string]$st.Mon.RootDir) 'Networks'
+                if (Test-Path -LiteralPath $d) { Start-Process 'explorer.exe' -ArgumentList ('"{0}"' -f $d) }
+                return
+            }
+            Set-NtTextKeepScroll $ui.Out (Get-NtNetworkOverview -State $st)
+        }
+        'exposure' {
+            $ui.Out.Clear()
+            $pub = ''
+            if ($null -ne $st.Public -and $st.Public.Found) { $pub = [string]$st.Public.IP }
+            $fw = @()
+            try { foreach ($pm in @($st.IntelPortMaps.Maps)) { if ($null -ne $pm) { $fw += ('{0} {1} -> {2}:{3}  {4}' -f $pm.Protocol, $pm.External, $pm.Client, $pm.Internal, $pm.Description) } } } catch { }
+            Start-NtToolJob 'exposure' $Key 'Invoke-NtToolExposure' @{ PublicIP = $pub; Forwards = [string[]]$fw }
+        }
+        'shares' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'shares'; return }
+            $ui.Out.Clear()
+            $hosts = @(Get-NtToolDevices | ForEach-Object { $p = ([string]$_).Split('|'); ('{0}|{1}' -f $p[0].Trim(), $(if ($p.Count -gt 1) { $p[1].Trim() } else { '' })) })
+            Start-NtToolJob 'shares' $Key 'Invoke-NtToolShares' @{ Hosts = [string[]]$hosts }
+        }
+        'dnsfilter' {
+            $ui.Out.Clear()
+            $srv = @()
+            foreach ($s in @($st.DnsServers)) { if ([string]$s -match '^\d{1,3}(\.\d{1,3}){3}$') { $srv += [string]$s } }
+            Start-NtToolJob 'dnsfilter' $Key 'Invoke-NtToolDnsFilter' @{ Servers = [string[]]$srv }
+        }
+        'snmp' {
+            if ($Action -eq 'refresh') { Set-NtComboItems $ui.Target (Get-NtToolDevices); return }
+            if ($Action -eq 'stop') { Stop-NtToolJob 'snmp'; return }
+            $comm = ([string]$ui.Community.Text).Trim()
+            if ($comm -eq '') { $comm = 'public' }
+            $ui.Out.Clear()
+            if ($Action -eq 'scan') {
+                $hosts = @(Get-NtToolDevices | ForEach-Object { ([string]$_).Split('|')[0].Trim() })
+                Start-NtToolJob 'snmp' $Key 'Invoke-NtToolSnmpScan' @{ Hosts = [string[]]$hosts; Community = $comm }
+                return
+            }
+            $t = ([string]$ui.Target.Text).Split('|')[0].Trim()
+            if ($t -notmatch '^[A-Za-z0-9\.\-]+$') { Add-NtToolOutput 'snmp' 'Pick a device or type its IP address.'; return }
+            Start-NtToolJob 'snmp' $Key 'Invoke-NtToolSnmp' @{ Target = $t; Community = $comm }
+        }
+        'wifiqr' {
+            switch ($Action) {
+                'refresh' {
+                    $prof = @(Get-NtWifiProfiles)
+                    $cur = ''
+                    try { $cur = [string](Get-NtWifiSummary $st.Mon.Wifi.Info).SSID } catch { }
+                    Set-NtComboItems $ui.Profile $prof
+                    if ($cur -ne '' -and $ui.Profile.Items.Contains($cur)) { $ui.Profile.SelectedItem = $cur }
+                    elseif ($ui.Profile.Items.Count -gt 0 -and $ui.Profile.SelectedIndex -lt 0) { $ui.Profile.SelectedIndex = 0 }
+                    $ui.Out.Clear()
+                    Add-NtToolOutput 'wifiqr' ('{0} saved Wi-Fi network(s) on this PC.' -f $prof.Count)
+                }
+                'getkey' {
+                    $name = [string]$ui.Profile.Text
+                    if ($name -eq '') { return }
+                    $k = Get-NtWifiProfileKey $name
+                    if ($k.Key -ne '') { $ui.Password.Text = $k.Key; Add-NtToolOutput 'wifiqr' ('Password of "{0}" filled in ({1}).' -f $name, $k.Auth) }
+                    else { Add-NtToolOutput 'wifiqr' $k.Error }
+                }
+                'show' { $ui.Password.UseSystemPasswordChar = -not $ui.Password.UseSystemPasswordChar }
+                'save' {
+                    if ($null -eq $ui.Pic.Image) { Add-NtToolOutput 'wifiqr' 'Make the QR code first.'; return }
+                    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+                    $dlg.Filter = 'PNG image|*.png'
+                    $dlg.FileName = ('wifi-{0}.png' -f (([string]$ui.Profile.Text) -replace '[\\/:\*\?"<>\|]', '_'))
+                    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                        $big = New-NtQrBitmap -Text $script:QrText -Pixels 1200
+                        try { $big.Save($dlg.FileName, [System.Drawing.Imaging.ImageFormat]::Png) } finally { $big.Dispose() }
+                        Add-NtToolOutput 'wifiqr' ('Saved: ' + $dlg.FileName)
+                    }
+                }
+                default {
+                    $ssid = [string]$ui.Profile.Text
+                    if ($ssid -eq '') { Add-NtToolOutput 'wifiqr' 'Pick or type the Wi-Fi name.'; return }
+                    $sec = 'WPA'
+                    if ([string]$ui.Security.SelectedItem -like 'WEP*') { $sec = 'WEP' } elseif ([string]$ui.Security.SelectedItem -like 'Open*') { $sec = 'nopass' }
+                    $script:QrText = Get-NtWifiQrText -Ssid $ssid -Password ([string]$ui.Password.Text) -Security $sec -Hidden ([bool]$ui.Hidden.Checked)
+                    $px = [Math]::Max(200, [Math]::Min($ui.Pic.Width, $ui.Pic.Height) - 10)
+                    $bmp = New-NtQrBitmap -Text $script:QrText -Pixels $px
+                    if ($null -eq $bmp) { Add-NtToolOutput 'wifiqr' 'Name + password are too long for a QR code.'; return }
+                    if ($null -ne $ui.Pic.Image) { try { $ui.Pic.Image.Dispose() } catch { } }
+                    $ui.Pic.Image = $bmp
+                    $ui.Out.Clear()
+                    Add-NtToolOutput 'wifiqr' ('QR code for "{0}" ({1}). Point the phone camera at it to join.' -f $ssid, $(if ($sec -eq 'nopass') { 'no password' } else { $sec }))
+                    Add-NtToolOutput 'wifiqr' 'The code contains the password in plain text: share or print it only for a guest network you are happy to give out.'
+                }
+            }
         }
         'cmds' {
             if ($Action -eq 'stop') { Stop-NtToolJob 'cmds'; return }
@@ -1213,6 +1357,71 @@ function New-NtToolsTab {
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'vpn' 'run')))
     $script:UI['vpn'] = $u
 
+    # ---- Diagnostics bundle
+    $u = New-NtToolPanel 'diag' 'Diagnostics bundle' 'One zip with everything IT support or your ISP asks for: ipconfig /all, routes, DNS lookups, ping and traceroute results, Wi-Fi details, proxy, adapters, recent outages, speed tests and alerts, plus a summary. Takes about a minute.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Make bundle...' 'diag' 'run'), (New-NtTButton 'Show in folder' 'diag' 'show')))
+    $script:UI['diag'] = $u
+
+    # ---- ISP report
+    $u = New-NtToolPanel 'isp' 'ISP report' 'A printable page for complaints to the internet provider: availability per day, every internet outage while the router was fine (home-network problems left out), and every speed test compared with your plan.'
+    $u.Days = New-NtTCombo -Items @('30 days', '7 days', '14 days', '60 days') -Width 100
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Period'), $u.Days, (New-NtTButton 'Make report' 'isp' 'run')))
+    $script:UI['isp'] = $u
+
+    # ---- Programs using the network
+    $u = New-NtToolPanel 'apps' 'Programs using the network' 'Live list of the programs on this PC with internet / LAN connections, how many hosts they talk to and in which countries; download / upload per program when the tool runs as administrator.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Start' 'apps' 'run'), (New-NtTButton 'Stop' 'apps' 'stop')))
+    $script:UI['apps'] = $u
+
+    # ---- Networks seen
+    $u = New-NtToolPanel 'networks' 'Networks seen' 'Every Wi-Fi and wired network this PC has been on (Data\Networks), side by side: last seen, devices, speed, outages and days of history.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Refresh' 'networks' 'run'), (New-NtTButton 'Open folder' 'networks' 'open')))
+    $script:UI['networks'] = $u
+
+    # ---- What the internet sees
+    $u = New-NtToolPanel 'exposure' 'What the internet sees' 'Looks up your public IP in Shodan InternetDB: open ports that internet-wide scanners have found on it, the software they saw and known vulnerabilities. No scan is sent from here.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check my public IP' 'exposure' 'run')))
+    $script:UI['exposure'] = $u
+
+    # ---- Shared folders
+    $u = New-NtToolPanel 'shares' 'Shared folders (LAN)' 'Finds devices that share folders over SMB (NAS, PCs, routers with USB disks) and whether this PC can open them - shares anyone on the network can read are worth a password. Nothing is written.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Scan' 'shares' 'run'), (New-NtTButton 'Stop' 'shares' 'stop')))
+    $script:UI['shares'] = $u
+
+    # ---- DNS filtering test
+    $u = New-NtToolPanel 'dnsfilter' 'DNS filtering test' 'Checks whether your DNS (router, Pi-hole, AdGuard, Quad9, ...) blocks ads, trackers and known malware / phishing test domains, compared with an unfiltered resolver.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Run test' 'dnsfilter' 'run')))
+    $script:UI['dnsfilter'] = $u
+
+    # ---- SNMP
+    $u = New-NtToolPanel 'snmp' 'SNMP (printers, NAS, switches)' 'Reads what a device reports over SNMP v2c (read-only): model, uptime, interfaces with traffic and errors, disk use, toner / ink levels. "Find SNMP devices" asks every device with the community name you entered.'
+    $u.Target = New-NtTCombo -Width 320 -Editable $true
+    $u.Community = New-NtTBox 'public' 110
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Device'), $u.Target, (New-NtTButton 'Devices' 'snmp' 'refresh'), (New-NtTLabel 'Community'), $u.Community, (New-NtTButton 'Read device' 'snmp' 'run'), (New-NtTButton 'Find SNMP devices' 'snmp' 'scan'), (New-NtTButton 'Stop' 'snmp' 'stop')))
+    $script:UI['snmp'] = $u
+
+    # ---- Wi-Fi QR code
+    $u = New-NtToolPanel 'wifiqr' 'Wi-Fi QR code' 'Makes a QR code guests can scan with the phone camera to join a Wi-Fi. Pick a saved network; the password can be read from Windows (needs administrator) or typed in.' 2
+    $u.Profile = New-NtTCombo -Width 240 -Editable $true
+    $u.Password = New-NtTBox '' 200
+    $u.Password.UseSystemPasswordChar = $true
+    $u.Security = New-NtTCombo -Items @('WPA / WPA2 / WPA3', 'WEP', 'Open (no password)') -Width 150
+    $u.Hidden = New-Object System.Windows.Forms.CheckBox
+    $u.Hidden.Text = 'Hidden network'
+    $u.Hidden.AutoSize = $true
+    $u.Hidden.Margin = New-Object System.Windows.Forms.Padding(10, 8, 0, 0)
+    $u.Bars[0].Controls.AddRange(@((New-NtTLabel 'Wi-Fi'), $u.Profile, (New-NtTButton 'Saved networks' 'wifiqr' 'refresh'), (New-NtTLabel 'Password'), $u.Password, (New-NtTButton 'Show' 'wifiqr' 'show'), (New-NtTButton 'Get saved password' 'wifiqr' 'getkey')))
+    $u.Bars[1].Controls.AddRange(@($u.Security, $u.Hidden, (New-NtTButton 'Make QR code' 'wifiqr' 'run'), (New-NtTButton 'Save PNG...' 'wifiqr' 'save')))
+    $u.Pic = New-Object System.Windows.Forms.PictureBox
+    $u.Pic.Dock = [System.Windows.Forms.DockStyle]::Right
+    $u.Pic.Width = 420
+    $u.Pic.BackColor = [System.Drawing.Color]::White
+    $u.Pic.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::CenterImage
+    $u.Panel.Controls.Add($u.Pic)
+    $u.Pic.BringToFront()
+    $u.Out.BringToFront()
+    $script:UI['wifiqr'] = $u
+
     # ---- Quick commands
     $u = New-NtToolPanel 'cmds' 'Quick commands' 'Everyday Windows network and IT commands (ipconfig, nslookup, ping, tracert, netstat, netsh, gpresult, dsregcmd ...) with the output here. Pick a command, fill in Target if it asks for one, press Run or Enter.' 3
     $u.Cmd = New-NtTCombo -Items @($script:QuickCmds | ForEach-Object { [string]$_.N }) -Width 470
@@ -1297,6 +1506,9 @@ function Show-NtToolPanel {
             if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'admin: yes' } else { $ui.AdminLabel.Text = 'admin: NO (some fixes need it)' }
         }
         'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
+        'wifiqr' { if ($ui.Profile.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'wifiqr' -Action 'refresh' } catch { } } }
+        'snmp' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
+        'networks' { try { Invoke-NtToolAction -Key 'networks' -Action 'run' } catch { } }
         'capture' {
             if ($ui.IP.Items.Count -eq 0) { Set-NtComboItems $ui.IP (Get-NtToolDevices) }
             if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'Running as administrator: yes' } else { $ui.AdminLabel.Text = 'Running as administrator: NO - capture needs it' }
@@ -1318,6 +1530,11 @@ function Update-NtToolsTab {
     param([Parameter(Mandatory)]$State)
     foreach ($k in @($script:Jobs.Keys)) {
         $j = $script:Jobs[$k]
+        # live tables (Programs using the network) replace the whole output
+        if ($j.Sync.ContainsKey('Table') -and [string]$j.Sync.Table -ne [string]$j.Table) {
+            $j.Table = [string]$j.Sync.Table
+            if ($script:UI.ContainsKey($j.Tool)) { Set-NtTextKeepScroll $script:UI[$j.Tool].Out $j.Table }
+        }
         $lines = $j.Sync.Lines
         while ([int]$j.Shown -lt $lines.Count) {
             Add-NtToolOutput $j.Tool ([string]$lines[[int]$j.Shown])
@@ -1373,6 +1590,8 @@ function Show-NtTool {
         'perf'    { $ui.Server.Text = $Value }
         'capture' { $ui.IP.Text = $Value }
         'subnet'  { $ui.Input.Text = $Value }
+        'cmds'    { $ui.Target.Text = $Value }
+        'snmp'    { $ui.Target.Text = $Value }
     }
 }
 
@@ -1380,6 +1599,37 @@ function Invoke-NtTool {
     [CmdletBinding()]
     param([string]$Key)
     Invoke-NtToolAction -Key $Key -Action 'run'
+}
+
+# Tool keys and names (for the Ctrl+L palette).
+function Get-NtToolCatalog {
+    [CmdletBinding()]
+    param()
+    @($script:ToolList | ForEach-Object { [pscustomobject]@{ Key = [string]$_[0]; Name = [string]$_[1] } })
+}
+
+# Quick command names and whether they need a target (for the palette).
+function Get-NtQuickCommandList {
+    [CmdletBinding()]
+    param()
+    $i = 0
+    foreach ($q in $script:QuickCmds) { [pscustomobject]@{ Index = $i; Name = [string]$q.N; NeedsTarget = ([string]$q.In -in 'host', 'url', 'name', 'free') }; $i++ }
+}
+
+# Opens Quick commands on one command (by index or by the start of its name), fills Target and
+# runs it when $Run (and nothing is missing).
+function Invoke-NtQuickCommand {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [int]$Index = -1, [string]$Match = '', [string]$Target = '', [string]$Extra = '', [bool]$Run = $false)
+    Show-NtTool -State $State -Key 'cmds'
+    $ui = $script:UI['cmds']
+    if ($Index -lt 0 -and $Match -ne '') {
+        for ($i = 0; $i -lt $script:QuickCmds.Count; $i++) { if (([string]$script:QuickCmds[$i].N).StartsWith($Match)) { $Index = $i; break } }
+    }
+    if ($Index -ge 0 -and $Index -lt $ui.Cmd.Items.Count) { $ui.Cmd.SelectedIndex = $Index }
+    if ($Target -ne '') { $ui.Target.Text = $Target }
+    if ($Extra -ne '') { $ui.Extra.Text = $Extra }
+    if ($Run) { Invoke-NtToolAction -Key 'cmds' -Action 'run' } else { try { $ui.Target.Focus() } catch { } }
 }
 
 # Output of the tool that is currently visible (for "Export TXT").
@@ -1428,4 +1678,4 @@ function Stop-NtAllToolJobs {
     $script:Jobs.Clear()
 }
 
-Export-ModuleMember -Function Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs
+Export-ModuleMember -Function Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

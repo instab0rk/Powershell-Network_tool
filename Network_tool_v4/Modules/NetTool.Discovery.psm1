@@ -220,7 +220,7 @@ function Get-NtPublicInfo {
 # Runs in a background runspace. Always returns a topology object, or $null if it failed badly.
 function Invoke-NtDiscovery {
     [CmdletBinding()]
-    param([bool]$Sweep = $true, [bool]$Public = $false, $Sync = $null)
+    param([bool]$Sweep = $true, [bool]$Public = $false, $Sync = $null, [string]$Extra = '')
 
     Set-NtSyncStatus $Sync 'Reading adapters...'
     $adapters = @(Get-NtAdapters)
@@ -281,6 +281,54 @@ function Invoke-NtDiscovery {
         [void]$subnets.Add((New-NtSubnet -Interface $a.Alias -Cidr $a.Cidr -Gateway $gateway -Self $self -Hosts $sorted))
     }
 
+    # other subnets / VLANs from Settings: pinged through the router (no ARP, so no MAC addresses)
+    if ($Sweep -and $Extra.Trim() -ne '' -and $adapters.Count -gt 0) {
+        $selfIp = [string]$adapters[0].IP
+        foreach ($a in $adapters) { if ($a.GwIP) { $selfIp = [string]$a.IP; break } }
+        $local = @{}
+        foreach ($a in $adapters) { $local[[string]$a.Cidr] = $true }
+        $ranges = @()
+        foreach ($part in ($Extra -split '[,; ]+')) {
+            $t = $part.Trim()
+            if ($t -notmatch '^(\d{1,3}(?:\.\d{1,3}){3})/(\d{1,2})$') { if ($t -ne '') { Write-NtLog -Level Warn -Message ('Extra subnet "{0}" ignored (use e.g. 192.168.20.0/24)' -f $t) }; continue }
+            $prefix = [int]$Matches[2]
+            if ($prefix -lt 22 -or $prefix -gt 30) { Write-NtLog -Level Warn -Message ('Extra subnet "{0}" ignored (allowed: /22 to /30)' -f $t); continue }
+            $full = [long]4294967295
+            $mask = ($full -shl (32 - $prefix)) -band $full
+            $netL = (ConvertTo-NtIPLong $Matches[1]) -band $mask
+            $cidr = ('{0}/{1}' -f (ConvertFrom-NtIPLong $netL), $prefix)
+            if ($local.ContainsKey($cidr)) { continue }
+            $local[$cidr] = $true
+            $ranges += [pscustomobject]@{ Cidr = $cidr; Network = $netL; Broadcast = ($netL -bor ($full -bxor $mask)); MyLong = [long]-1 }
+        }
+        if ($ranges.Count -gt 0) {
+            Set-NtSyncStatus $Sync ('Pinging {0} extra subnet(s)...' -f $ranges.Count)
+            $alive2 = Invoke-NtPingSweep -Adapters $ranges -TimeoutMs 600 -WaitMs 4000
+            if ($null -eq $alive2) { $alive2 = @{} }
+            foreach ($r in $ranges) {
+                $hosts = New-Object System.Collections.ArrayList
+                for ($n = $r.Network + 1; $n -lt $r.Broadcast; $n++) {
+                    $ip = ConvertFrom-NtIPLong $n
+                    if ($alive2.ContainsKey($ip)) { [void]$hosts.Add((New-NtDevice -Role 'Host' -IP $ip -ArpState 'routed' -Alive $true -Ttl (ConvertTo-NtInt $alive2[$ip] 0))) }
+                }
+                if ($hosts.Count -eq 0) { continue }
+                # the hub: the VLAN's router address (.1 or .254) when it answers, else a label
+                $gw = $null
+                foreach ($cand in @(($r.Network + 1), ($r.Broadcast - 1))) {
+                    $cip = ConvertFrom-NtIPLong $cand
+                    foreach ($h in $hosts) { if ($h.IP -eq $cip) { $gw = $h; break } }
+                    if ($null -ne $gw) { break }
+                }
+                if ($null -ne $gw) { [void]$hosts.Remove($gw); $gw.Role = 'Gateway' }
+                else { $gw = New-NtDevice -Role 'Gateway' -IP (ConvertFrom-NtIPLong ($r.Network + 1)) -ArpState 'n/a' -Alive $false }
+                $gw.Name = ('VLAN {0}' -f $r.Cidr)
+                $self = New-NtDevice -Role 'This PC' -IP $selfIp -Name (ConvertTo-NtString $env:COMPUTERNAME 'This PC') -ArpState 'local' -Alive $true
+                $sorted = @($hosts | Sort-Object { ConvertTo-NtIPLong $_.IP })
+                [void]$subnets.Add((New-NtSubnet -Interface ('Routed ' + $r.Cidr) -Cidr $r.Cidr -Gateway $gw -Self $self -Hosts $sorted))
+            }
+        }
+    }
+
     $pub = $null
     if ($Public) {
         Set-NtSyncStatus $Sync 'Looking up public IP...'
@@ -303,7 +351,7 @@ function Start-NtDiscoveryJob {
     $State.Sync.Status = 'Starting...'
     $State.ScanStart = Get-Date
     Start-NtWorker -Runspace $Runspace -Modules $script:DiscoveryModules -Command 'Invoke-NtDiscovery' `
-        -Arguments @{ Sweep = $Sweep; Public = $Public; Sync = $State.Sync }
+        -Arguments @{ Sweep = $Sweep; Public = $Public; Sync = $State.Sync; Extra = $(if ($null -ne $State.Settings) { [string]$State.Settings['ExtraSubnets'] } else { '' }) }
 }
 
 # Folds a finished scan into the GUI state: live-stat targets, new/gone tracking, summary line.

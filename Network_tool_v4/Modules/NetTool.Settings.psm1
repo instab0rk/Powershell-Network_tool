@@ -40,7 +40,8 @@ function Get-NtDefaultSettings {
         RemoteMinLevel   = 'warn'
         DailySummary     = $true
         DailySummaryTime = '08:00'
-        Theme            = 'green'
+        Theme            = 'amber'
+        ThemeV           = 2
         CertWarnDays     = 21
         MqttEnabled      = $false
         MqttHost         = ''
@@ -50,6 +51,11 @@ function Get-NtDefaultSettings {
         MqttBaseTopic    = 'nettool'
         MqttDiscovery    = $true
         MqttInterval     = 30
+        ExtraSubnets     = ''
+        WeeklyReport     = $false
+        WeeklyDay        = 'Monday'
+        WeeklyTime       = '08:00'
+        LastWeekly       = ''
         BtWatch          = $false
         BtWatchMinutes   = 10
         DhcpPoolStart    = 0
@@ -73,6 +79,7 @@ function Initialize-NtAppSettings {
     param([Parameter(Mandatory)]$State, [hashtable]$Overrides = @{})
     $s = Get-NtDefaultSettings
     $f = Get-NtSettingsPath $State
+    $o = $null
     try {
         if ($f -and (Test-Path -LiteralPath $f)) {
             $o = (Get-Content -Raw -LiteralPath $f) | ConvertFrom-Json
@@ -88,6 +95,9 @@ function Initialize-NtAppSettings {
     } catch {
         Write-NtLog -Level Warn -Message ('settings.json could not be read ({0}); using defaults' -f $_.Exception.Message)
     }
+    # settings saved before amber became the default: "green" there just meant "the default"
+    if ($null -ne $o -and $null -eq $o.PSObject.Properties['ThemeV'] -and [string]$s['Theme'] -eq 'green') { $s['Theme'] = 'amber' }
+    $s['ThemeV'] = 2
     foreach ($k in @($Overrides.Keys)) { $s[$k] = $Overrides[$k] }
     $State.Settings = $s
     $s
@@ -124,7 +134,7 @@ $script:Spec = @(
     @{ Key = 'DhcpPoolStart'; Label = 'DHCP pool starts at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Key = 'DhcpPoolEnd'; Label = 'DHCP pool ends at .'; Type = 'int'; Min = 0; Max = 254 },
     @{ Section = 'WINDOW' },
-    @{ Key = 'Theme'; Label = 'Colour theme (CRT phosphor; the tool restarts to apply it)'; Type = 'choice'; Items = @('green', 'amber', 'blue', 'white') },
+    @{ Key = 'Theme'; Label = 'Colour theme (the tool restarts to apply it)'; Type = 'choice'; Items = @(Get-NtThemeNames) },
     @{ Key = 'MinimizeToTray'; Label = 'Minimize to the tray'; Type = 'bool' },
     @{ Key = 'CloseToTray'; Label = 'Close button keeps it running in the tray'; Type = 'bool' },
     @{ Key = 'StartWithWindows'; Label = 'Start with Windows (minimized to the tray)'; Type = 'bool' },
@@ -163,6 +173,12 @@ $script:Spec = @(
     @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
     @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
     @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
+    @{ Section = 'OTHER SUBNETS / VLANS (scanned by ping through the router; no MAC addresses)' },
+    @{ Key = 'ExtraSubnets'; Label = 'Extra ranges, comma separated (e.g. 192.168.20.0/24, 10.0.30.0/24; /22 - /30)'; Type = 'text'; Width = 380 },
+    @{ Section = 'WEEKLY REPORT (to Discord / ntfy above, and Data\Networks\<network>\weekly-reports.log)' },
+    @{ Key = 'WeeklyReport'; Label = 'Send a summary of the last 7 days once a week'; Type = 'bool' },
+    @{ Key = 'WeeklyDay'; Label = 'Day'; Type = 'choice'; Items = @('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') },
+    @{ Key = 'WeeklyTime'; Label = 'Send at (HH:mm)'; Type = 'time' },
     @{ Section = 'DAILY SUMMARY' },
     @{ Key = 'DailySummary'; Label = 'Send a summary of yesterday every day'; Type = 'bool' },
     @{ Key = 'DailySummaryTime'; Label = 'Send at (HH:mm)'; Type = 'time' }
@@ -199,8 +215,9 @@ function New-NtSettingsTab {
     $bar.BackColor = Get-NtColor 'Node'
     $actions = @(
         @('Save and apply', 'save'), @('Undo changes', 'reload'), @('Test Discord', 'discord'), @('Test ntfy', 'ntfy'), @('Test MQTT', 'mqtt'),
-        @('Send daily summary now', 'summary'), @('Open settings.json', 'file'), @('Back up...', 'backup'), @('Restore...', 'restore')
+        @('Send daily summary now', 'summary'), @('Send weekly report now', 'weekly'), @('Open settings.json', 'file'), @('Back up...', 'backup'), @('Restore...', 'restore')
     )
+    $script:SetActions = $actions
     foreach ($a in $actions) {
         $b = New-Object System.Windows.Forms.Button
         $b.Text = [string]$a[0]
@@ -227,8 +244,10 @@ function New-NtSettingsTab {
     $flow.AutoScroll = $true
     $flow.BackColor = Get-NtColor 'Back'
 
+    $curSection = ''
     foreach ($f in $script:Spec) {
         if ($f.ContainsKey('Section')) {
+            $curSection = [string]$f.Section
             $h = New-Object System.Windows.Forms.Label
             $h.Text = ('> ' + $f.Section)
             $h.AutoSize = $true
@@ -262,8 +281,9 @@ function New-NtSettingsTab {
                 [void]$script:SetInputs.Add($ctl)
             }
         }
-        $flow.Controls.Add((New-NtSetRow ([string]$f.Label) $ctl))
-        [void]$script:Fields.Add(@{ Spec = $f; Control = $ctl })
+        $row = New-NtSetRow ([string]$f.Label) $ctl
+        $flow.Controls.Add($row)
+        [void]$script:Fields.Add(@{ Spec = $f; Control = $ctl; Row = $row; Section = $curSection })
     }
     $note = New-Object System.Windows.Forms.Label
     $note.AutoSize = $true
@@ -276,9 +296,109 @@ function New-NtSettingsTab {
 
     $page.Controls.Add($flow)
     $page.Controls.Add($bar)
-    $State.SettingsUi = @{ Page = $page; Status = $status }
+    $State.SettingsUi = @{ Page = $page; Status = $status; Flow = $flow }
     Read-NtSettingsIntoUi
     $page
+}
+
+# ============================================================================ search (Ctrl+L)
+
+# Extra words people might type for a setting (matched against "section key label").
+$script:SetWords = @{
+    'DESKTOP NOTIFICATIONS' = 'notifications notification popup pop-up toast balloon alerts windows'
+    'ALERT TYPES'           = 'alerts notifications categories types what to alert'
+    'PHONE / REMOTE ALERTS' = 'phone push notifications alerts mobile remote'
+    'PHONE DASHBOARD'       = 'phone mobile web page dashboard browser'
+    'HOME ASSISTANT / MQTT' = 'home assistant mqtt smart home prometheus grafana'
+    'BLUETOOTH WATCH'       = 'bluetooth ble tracker airtag flipper'
+    'OTHER SUBNETS / VLANS' = 'vlan subnet range network extra iot guest'
+    'WEEKLY REPORT'         = 'report summary weekly week'
+    'DAILY SUMMARY'         = 'report summary daily day'
+    'IP PLANNER'            = 'dhcp pool range addresses'
+    'WINDOW'                = 'window appearance look tray startup'
+    'GENERAL'               = 'general basic'
+    'Theme'                 = 'colour color theme dark light night amber green blue cyan red white synthwave solarized nord dracula paper look appearance'
+    'StartWithWindows'      = 'autostart startup boot login launch'
+    'MinimizeToTray'        = 'tray background hide minimise'
+    'CloseToTray'           = 'tray background exit quit close'
+    'QuietEnabled'          = 'quiet hours do not disturb night silent mute'
+    'SubscribedDown'        = 'plan subscription isp contract internet speed'
+    'SubscribedUp'          = 'plan subscription isp contract internet speed'
+    'ProbeHost'             = 'ping probe internet check host'
+    'ScanInterval'          = 'scan interval refresh how often'
+    'SpeedTestHours'        = 'speed test automatic schedule'
+    'DiscordWebhook'        = 'discord webhook'
+    'NtfyUrl'               = 'ntfy push'
+    'CertWarnDays'          = 'certificate ssl tls https domain expiry expire'
+    'PingTargets'           = 'ping graph targets latency'
+}
+
+# One entry per setting for the Ctrl+L palette: Key, Label, Section, Search (lower case words).
+function Get-NtSettingsCatalog {
+    [CmdletBinding()]
+    param()
+    foreach ($fld in $script:Fields) {
+        $k = [string]$fld.Spec.Key
+        $sec = [string]$fld.Section
+        $short = ($sec -replace '\s*\(.*$', '').Trim()
+        $extra = ''
+        foreach ($w in $script:SetWords.Keys) { if ($w -eq $k -or $w -eq $short) { $extra += ' ' + $script:SetWords[$w] } }
+        [pscustomobject]@{ Key = $k; Label = [string]$fld.Spec.Label; Section = $short; Search = ('setting settings {0} {1} {2} {3}' -f $short, $k, $fld.Spec.Label, $extra).ToLower() }
+    }
+}
+
+# The buttons on top of the Settings tab (label, action) for the palette.
+function Get-NtSettingsActions {
+    [CmdletBinding()]
+    param()
+    foreach ($a in @($script:SetActions)) { [pscustomobject]@{ Text = [string]$a[0]; Action = [string]$a[1] } }
+}
+
+function Invoke-NtSettingsButton {
+    [CmdletBinding()]
+    param([string]$Action)
+    try { Invoke-NtSettingsAction -Action $Action }
+    catch { Write-NtLog -Level Error -Message ('Settings: {0}' -f $_.Exception.Message); Set-NtSettingsStatus ('Error: ' + $_.Exception.Message) }
+}
+
+$script:Hl = $null
+# Scrolls to a setting, puts the cursor in it and flashes its row for about 3 seconds.
+function Show-NtSetting {
+    [CmdletBinding()]
+    param([string]$Key)
+    $fld = $null
+    foreach ($x in $script:Fields) { if ([string]$x.Spec.Key -eq $Key) { $fld = $x; break } }
+    if ($null -eq $fld) { return }
+    $ui = $script:TS.SettingsUi
+    Stop-NtSettingHighlight
+    try { $ui.Flow.ScrollControlIntoView($fld.Row) } catch { }
+    try { [void]$fld.Control.Focus() } catch { }
+    $row = $fld.Row
+    $script:Hl = @{ Row = $row; Back = $row.BackColor; Fore = $row.Controls[0].ForeColor; N = 0; Timer = (New-Object System.Windows.Forms.Timer) }
+    $script:Hl.Timer.Interval = 300
+    $script:Hl.Timer.Add_Tick({
+        try {
+            $h = $script:Hl
+            if ($null -eq $h) { return }
+            $h.N = [int]$h.N + 1
+            # on - off - on - off - on, then steady on for the rest, then back to normal
+            $on = ($h.N -le 5 -and ($h.N % 2) -eq 1) -or ($h.N -gt 5 -and $h.N -lt 11)
+            if ($h.N -ge 11) { Stop-NtSettingHighlight; return }
+            if ($on) { $h.Row.BackColor = Get-NtColor 'Text'; $h.Row.Controls[0].ForeColor = Get-NtColor 'Back' }
+            else { $h.Row.BackColor = $h.Back; $h.Row.Controls[0].ForeColor = $h.Fore }
+        } catch { }
+    })
+    $row.BackColor = Get-NtColor 'Text'
+    $row.Controls[0].ForeColor = Get-NtColor 'Back'
+    $script:Hl.Timer.Start()
+}
+
+function Stop-NtSettingHighlight {
+    $h = $script:Hl
+    if ($null -eq $h) { return }
+    $script:Hl = $null
+    try { $h.Timer.Stop(); $h.Timer.Dispose() } catch { }
+    try { $h.Row.BackColor = $h.Back; $h.Row.Controls[0].ForeColor = $h.Fore } catch { }
 }
 
 function Set-NtSettingsStatus {
@@ -445,6 +565,7 @@ function Invoke-NtSettingsAction {
                 'discord' { & $st.Hooks.TestRemote 'discord'; Set-NtSettingsStatus 'Test message sent to Discord (see the Log tab if it does not arrive).' }
                 'ntfy'    { & $st.Hooks.TestRemote 'ntfy'; Set-NtSettingsStatus 'Test message sent to ntfy (see the Log tab if it does not arrive).' }
                 'summary' { & $st.Hooks.SendSummary; Set-NtSettingsStatus 'Daily summary sent.' }
+                'weekly'  { & $st.Hooks.SendWeekly; Set-NtSettingsStatus 'Weekly report sent.' }
                 'mqtt'    {
                     Set-NtSettingsStatus 'Publishing to the MQTT broker...'
                     [System.Windows.Forms.Application]::DoEvents()
@@ -488,4 +609,4 @@ function Update-NtSettingsUi {
     Read-NtSettingsIntoUi
 }
 
-Export-ModuleMember -Function Export-NtBackup, Import-NtBackup, Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi
+Export-ModuleMember -Function Get-NtSettingsCatalog, Get-NtSettingsActions, Invoke-NtSettingsButton, Show-NtSetting, Export-NtBackup, Import-NtBackup, Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi

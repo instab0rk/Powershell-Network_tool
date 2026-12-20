@@ -738,6 +738,7 @@ function Invoke-NtToolCapture {
     [void](Invoke-NtPktmon $Sync @('etl2pcap', $etl, '--out', $pcap))
     if (Test-Path -LiteralPath $pcap) {
         Write-NtToolLine $Sync ('Saved {0} ({1:N1} MB)' -f $pcap, ((Get-Item -LiteralPath $pcap).Length / 1MB))
+        $Sync.Result = $pcap
         try { Remove-Item -LiteralPath $etl -Force } catch { }
     } else {
         Write-NtToolLine $Sync ('Saved {0} (conversion to pcapng failed; open the .etl with Microsoft Network Monitor or convert with "pktmon etl2pcap")' -f $etl)

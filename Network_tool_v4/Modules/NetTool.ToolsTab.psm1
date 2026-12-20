@@ -72,11 +72,13 @@ $script:ToolList = @(
     @('wifilog', 'Wi-Fi drops and roaming'),
     @('spikes', 'Latency spike hunter'),
     @('hotspot', 'Hotspot / captive portal check'),
-    @('pcapview', 'Capture summary (pcap)'),
     @('devreview', 'Device security review'),
     @('syslog', 'Router logs (syslog)'),
     @('schedule', 'Scheduled tasks')
 )
+
+# the list on the left is alphabetical
+$script:ToolList = @($script:ToolList | Sort-Object { [string]$_[1] })
 
 # Tools that can run on a schedule (key, name, what Target means or '').
 $script:SchedTools = @(
@@ -763,22 +765,6 @@ function Invoke-NtToolAction {
             foreach ($s in @($st.Topology.Subnets)) { $n += @($s.Hosts | Where-Object { [string]$_.Role -eq 'Host' }).Count }
             Start-NtToolJob 'hotspot' $Key 'Invoke-NtToolHotspot' @{ LanDevices = $n; Gateway = [string]$st.GwIP }
         }
-        'pcapview' {
-            $path = ''
-            $capDir = Get-NtDataFile -State $st -Name 'captures'
-            if ($Action -eq 'last') {
-                if ($capDir -and (Test-Path -LiteralPath $capDir)) { $f = @(Get-ChildItem -LiteralPath $capDir -Filter '*.pcap*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1); if ($f.Count -gt 0) { $path = $f[0].FullName } }
-                if ($path -eq '') { Add-NtToolOutput 'pcapview' 'No capture yet - make one with Packet capture, or use "Open file...".'; return }
-            } else {
-                $dlg = New-Object System.Windows.Forms.OpenFileDialog
-                $dlg.Filter = 'Captures (*.pcapng;*.pcap)|*.pcapng;*.pcap|All files|*.*'
-                if ($capDir -and (Test-Path -LiteralPath $capDir)) { $dlg.InitialDirectory = $capDir }
-                if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
-                $path = $dlg.FileName
-            }
-            $ui.Out.Clear()
-            Start-NtToolJob 'pcapview' $Key 'Invoke-NtToolPcapView' @{ Path = $path }
-        }
         'devreview' {
             if ($Action -eq 'stop') { Stop-NtToolJob 'devreview'; return }
             $ui.Out.Clear()
@@ -1047,6 +1033,22 @@ function Invoke-NtToolAction {
                 }
                 'admin' {
                     if ($null -ne $st.Tools -and $null -ne $st.Tools.OnRestartAdmin) { & $st.Tools.OnRestartAdmin }
+                }
+                { $_ -in 'sumlast', 'sumfile' } {
+                    $path = ''
+                    $capDir = Get-NtDataFile -State $st -Name 'captures'
+                    if ($Action -eq 'sumlast') {
+                        if ($capDir -and (Test-Path -LiteralPath $capDir)) { $f = @(Get-ChildItem -LiteralPath $capDir -Filter '*.pcap*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1); if ($f.Count -gt 0) { $path = $f[0].FullName } }
+                        if ($path -eq '') { Add-NtToolOutput 'capture' 'No capture yet - press Start capture first, or use "Summarize a file...".'; return }
+                    } else {
+                        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+                        $dlg.Filter = 'Captures (*.pcapng;*.pcap)|*.pcapng;*.pcap|All files|*.*'
+                        if ($capDir -and (Test-Path -LiteralPath $capDir)) { $dlg.InitialDirectory = $capDir }
+                        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+                        $path = $dlg.FileName
+                    }
+                    $ui.Out.Clear()
+                    Start-NtToolJob 'pcapview' 'capture' 'Invoke-NtToolPcapView' @{ Path = $path }
                 }
                 default {
                     $secs = 30
@@ -1595,13 +1597,18 @@ function New-NtToolsTab {
     try { Import-NtWalkMap } catch { }
 
     # ---- Packet capture
-    $u = New-NtToolPanel 'capture' 'Packet capture' 'Record network traffic with Windows'' built-in pktmon and save it as .pcapng for Wireshark. Needs administrator rights. Captures may contain private data - handle with care.' 2
+    $u = New-NtToolPanel 'capture' 'Packet capture' 'Record network traffic with Windows'' built-in pktmon and save it as .pcapng for Wireshark - then see a summary right here: protocols, top talkers, ports, DNS names, HTTPS sites (SNI), unencrypted HTTP. Needs administrator rights. Captures may contain private data.' 2
     $u.Duration = New-NtTCombo -Items @('30 s', '10 s', '60 s', '120 s', '300 s') -Width 80
     $u.IP = New-NtTCombo -Width 260 -Editable $true
     $u.Port = New-NtTBox '' 70
     $u.Bars[0].Controls.AddRange(@((New-NtTLabel 'Duration'), $u.Duration, (New-NtTLabel 'Only IP (optional)'), $u.IP, (New-NtTLabel 'Only port'), $u.Port, (New-NtTButton 'Start capture' 'capture' 'run'), (New-NtTButton 'Stop' 'capture' 'stop')))
     $u.AdminLabel = New-NtTLabel ''
-    $u.Bars[1].Controls.AddRange(@($u.AdminLabel, (New-NtTButton 'Restart as administrator' 'capture' 'admin'), (New-NtTButton 'Open captures folder' 'capture' 'folder')))
+    $u.AutoSum = New-Object System.Windows.Forms.CheckBox
+    $u.AutoSum.Text = 'Show a summary after capture'
+    $u.AutoSum.AutoSize = $true
+    $u.AutoSum.Checked = $true
+    $u.AutoSum.Margin = New-Object System.Windows.Forms.Padding(10, 8, 0, 0)
+    $u.Bars[1].Controls.AddRange(@($u.AdminLabel, (New-NtTButton 'Restart as administrator' 'capture' 'admin'), (New-NtTButton 'Open captures folder' 'capture' 'folder'), (New-NtTButton 'Summary of last capture' 'capture' 'sumlast'), (New-NtTButton 'Summarize a file...' 'capture' 'sumfile'), $u.AutoSum))
     $script:UI['capture'] = $u
 
     # ---- Connections of this PC
@@ -1728,11 +1735,6 @@ function New-NtToolsTab {
     $u = New-NtToolPanel 'hotspot' 'Hotspot / captive portal check' 'For hotels, trains, cafes and guest Wi-Fi: finds the login page and opens it, then checks DNS, which outgoing ports and UDP are blocked (will my VPN work?) and whether other guests can see this PC.'
     $u.Bar.Controls.AddRange(@((New-NtTButton 'Check this network' 'hotspot' 'run')))
     $script:UI['hotspot'] = $u
-
-    # ---- Capture summary
-    $u = New-NtToolPanel 'pcapview' 'Capture summary (pcap)' 'Summary of a .pcap / .pcapng capture without Wireshark: protocols, top conversations and addresses, ports, DNS names looked up, HTTPS server names (SNI) and unencrypted HTTP hosts.'
-    $u.Bar.Controls.AddRange(@((New-NtTButton 'Latest capture' 'pcapview' 'last'), (New-NtTButton 'Open file...' 'pcapview' 'run')))
-    $script:UI['pcapview'] = $u
 
     # ---- Device security review
     $u = New-NtToolPanel 'devreview' 'Device security review' 'Looks at every device''s web page header / title, UPnP and SNMP description: flags makers known for factory logins, old firmware and software (old Linux kernels, web servers, UPnP stacks), Telnet and HTTP-only admin pages. Never logs in.'
@@ -1891,6 +1893,12 @@ function Update-NtToolsTab {
             if ($k -eq 'walk') { try { Add-NtWalkRow $res } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } }
             try { $j.Runspace.Dispose() } catch { }
             if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '') { $script:RouterAdmin = [string]$j.Sync.AdminUrl; try { Set-NtRouterBookmark -State $script:TS -Url ([string]$j.Sync.AdminUrl) } catch { } }
+            if ($k -eq 'capture' -and [string]$j.Sync.Result -match '\.pcap' -and [bool]$script:UI['capture'].AutoSum.Checked) {
+                try {
+                    Add-NtToolOutput 'capture' ''
+                    Start-NtToolJob 'pcapview' 'capture' 'Invoke-NtToolPcapView' @{ Path = [string]$j.Sync.Result }
+                } catch { }
+            }
             if ($k -eq 'hotspot' -and [string]$j.Sync.Result -match '^https?://') { try { Start-Process ([string]$j.Sync.Result) } catch { } }
             if ($script:SchedRunning.ContainsKey($k)) { try { Complete-NtScheduled $k $j } catch { } }
             $script:Jobs.Remove($k)

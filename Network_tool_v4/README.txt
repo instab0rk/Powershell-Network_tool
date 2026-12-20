@@ -676,8 +676,10 @@ HOTSPOT / CAPTIVE PORTAL CHECK (Tools)
   HTTPS), outgoing TCP ports (via portquiz.net), UDP, says which VPN types will
   work, and whether other guests can see this PC.
 
-CAPTURE SUMMARY (Tools)
-  Reads .pcap / .pcapng (e.g. from Packet capture; up to 512 MB): protocols, top
+CAPTURE SUMMARY (part of Tools -> Packet capture)
+  Shown automatically after a capture ("Show a summary after capture"), or via
+  "Summary of last capture" / "Summarize a file...". Reads .pcap / .pcapng (up to
+  512 MB): protocols, top
   conversations / addresses / ports, DNS names, HTTPS server names (SNI) and
   unencrypted HTTP hosts.
 
@@ -698,3 +700,6 @@ AIKO
   the network's health (happy / worried / outage); a morning greeting after 06:00
   with how the night went (outages, new devices, lag spikes); Settings -> AIKO:
   "Quiet AIKO" only speaks up about warnings, problems and speed tests.
+
+TOOLS LIST
+  Sorted alphabetically; drag the bar next to it to make it wider or narrower.

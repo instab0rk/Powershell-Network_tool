@@ -385,6 +385,8 @@ function New-NtAssistantState {
         Crt        = $false
         Say        = ''
         Shown      = 0
+        ScrollY    = 0.0
+        ScrollFor  = ''
         Mood       = 'normal'      # normal | happy | dizzy | star
         NextQuip   = [long]6000
         QuietUntil = [long]0
@@ -429,6 +431,8 @@ function Set-NtAssistantSay {
     $now = [long]$State.Clock.ElapsedMilliseconds
     $a.Say = $Text
     $a.Shown = 0
+    $a.ScrollY = 0.0
+    $a.ScrollFor = $Text
     $a.Mood = $Mood
     $a.LastSay = $Text
     $a.NextQuip = $now + [long](($Text.Length / 3.0) * 250) + $HoldMs + 6000
@@ -441,7 +445,7 @@ function Get-NtAikoReaction {
     param([string]$Text, [string]$Level)
     $pick = { param([string[]]$opts) [string](Get-Random -InputObject $opts) }
     $short = $Text
-    if ($short.Length -gt 90) { $short = $short.Substring(0, 87) + '...' }
+    if ($short.Length -gt 300) { $short = $short.Substring(0, 297) + '...' }
     switch -Regex ($Text) {
         '^New device joined: (.+?) at (\S+)' { return @{ Text = (& $pick @(('Fresh face on the LAN: {0} ({1}). Friend or foe, {{HOST}}?' -f $Matches[1], $Matches[2]), ('Ooh, {0} just plugged into our grid. Should I be jealous?' -f $Matches[1]), ('New signal detected: {0}. I am keeping an eye on it. Both eyes, actually.' -f $Matches[1]))); Mood = 'star' } }
         '^Device left: (.+?) \(' { return @{ Text = (& $pick @(('{0} logged off. Bye bye~' -f $Matches[1]), ('{0} left without saying goodbye. Rude.' -f $Matches[1]))); Mood = 'normal' } }
@@ -605,7 +609,23 @@ function Invoke-NtDrawAssistant {
         $shown = [string]$a.Say
         if ($a.Shown -lt $shown.Length) { $shown = $shown.Substring(0, [int]$a.Shown) + '_' }
         $rect = [System.Drawing.RectangleF]::new([single]($bx + 6), [single]($by + 5), [single]($bw - 10), [single]($bh - 8))
-        $g.DrawString('AIKO> ' + $shown, $fontTxt, $bText, $rect)
+        # long messages scroll like a terminal: the newest typed line stays in view
+        $txt = 'AIKO> ' + $shown
+        $need = $g.MeasureString($txt, $fontTxt, [int]$rect.Width).Height
+        $target = [Math]::Max(0.0, [double]$need - [double]$rect.Height + 2)
+        if ($null -eq $a.ScrollY -or [string]$a.ScrollFor -ne [string]$a.Say) { $a.ScrollY = 0.0; $a.ScrollFor = [string]$a.Say }
+        $sy = [double]$a.ScrollY
+        if ($sy -lt $target) { $sy = [Math]::Min($target, $sy + [Math]::Max(1.0, ($target - $sy) * 0.25)) }
+        elseif ($sy -gt $target) { $sy = $target }
+        $a.ScrollY = $sy
+        $clip = $g.Clip
+        $g.SetClip($rect)
+        $g.DrawString($txt, $fontTxt, $bText, [System.Drawing.RectangleF]::new($rect.X, [single]($rect.Y - $sy), $rect.Width, [single]([Math]::Max([double]$rect.Height, $need + 4))))
+        $g.Clip = $clip
+        if ($sy -gt 0.5) {
+            # small marker: there is more above
+            $g.FillRectangle($bText, [single]($rect.Right - 3), $rect.Y, [single]2, [single]([Math]::Max(6.0, $rect.Height * $rect.Height / ($need + 1))))
+        }
         Invoke-NtDrawScanlines -Graphics $g
 
         # the CRT picture goes on last so its own scanlines are not doubled

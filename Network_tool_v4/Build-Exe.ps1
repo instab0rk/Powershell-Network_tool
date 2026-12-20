@@ -67,7 +67,7 @@ try {
     $sma = [System.Management.Automation.PSObject].Assembly.Location
     $tmpExe = Join-Path $build 'NetworkTool.exe'
     $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu ('/win32icon:' + $ico) ('/resource:' + $zip + ',NetworkTool.payload.zip') `
-        ('/reference:' + $sma) /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll /reference:System.Core.dll ('/out:' + $tmpExe) $src 2>&1
+        ('/reference:' + $sma) /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.Core.dll ('/out:' + $tmpExe) $src 2>&1
     if ($LASTEXITCODE -ne 0) { $out | ForEach-Object { Write-Host $_ }; throw 'Compiling NetworkTool.exe failed.' }
 
     try { Copy-Item -LiteralPath $tmpExe -Destination $exe -Force }

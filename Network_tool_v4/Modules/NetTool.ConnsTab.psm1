@@ -474,7 +474,7 @@ function Export-NtConnsFile {
     if ($ext -eq '.csv') {
         $sep = [System.Globalization.CultureInfo]::CurrentCulture.TextInfo.ListSeparator
         if ([string]::IsNullOrEmpty($sep)) { $sep = ',' }
-        $q = { param($v) '"' + ([string]$v).Replace('"', '""') + '"' }
+        $q = { param($v) '"' + ([string](ConvertTo-NtCsvSafe $v)).Replace('"', '""') + '"' }
         [void]$sb.AppendLine((@($head | ForEach-Object { & $q $_ }) -join $sep))
         foreach ($r in $rows) { [void]$sb.AppendLine((@(Get-NtCnRowCells $r | ForEach-Object { & $q $_ }) -join $sep)) }
     } elseif ($ext -eq '.html' -or $ext -eq '.htm') {

@@ -632,7 +632,12 @@ function Invoke-NtToolWalk {
     $pg.Dispose()
     $w2 = @{}
     try { $w2 = Get-NtWifiInfo } catch { }
-    [pscustomobject]@{ Time = (Get-Date); Location = $Location; Wifi1 = $w1; Wifi2 = $w2; Pings = $res; Gateway = $Gateway; Probe = $Probe }
+    # no signal in netsh's answer: keep what Windows said, to explain it (e.g. location permission)
+    $raw = ''
+    if (($w1.Count -eq 0 -or -not (@($w1.Values) -match '^\d{1,3}%$')) -and ($w2.Count -eq 0 -or -not (@($w2.Values) -match '^\d{1,3}%$'))) {
+        try { $raw = ((@(Invoke-NtNative 'netsh.exe' 'wlan show interfaces') | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' } | Select-Object -First 4) -join ' / ') } catch { $raw = $_.Exception.Message }
+    }
+    [pscustomobject]@{ Time = (Get-Date); Location = $Location; Wifi1 = $w1; Wifi2 = $w2; Pings = $res; Gateway = $Gateway; Probe = $Probe; WifiRaw = $raw }
 }
 
 # ============================================================================ packet capture (pktmon)
@@ -1405,12 +1410,14 @@ function Invoke-NtToolRouterInfo {
     Write-NtToolLine $Sync ('Address        : {0}' -f $(if ($Gateway) { $Gateway } else { 'unknown (no gateway)' }))
     if ($GwMac) { Write-NtToolLine $Sync ('MAC / maker    : {0}  {1}' -f $GwMac, $GwVendor) }
     $admin = ''
+    if ($IgdLocation -ne '' -and -not (Test-NtWebUrl $IgdLocation -LanOnly)) { Write-NtToolLine $Sync ('UPnP           : ignored an unexpected description address ({0})' -f $IgdLocation); $IgdLocation = '' }
     if ($IgdLocation -ne '') {
         try {
             $wc = New-Object System.Net.WebClient
             $xmlText = $wc.DownloadString($IgdLocation)
             $wc.Dispose()
-            [xml]$x = $xmlText
+            $x = ConvertTo-NtXml $xmlText
+            if ($null -eq $x) { throw 'the description contains a DTD - not read' }
             $d = $x.root.device
             $base = New-Object System.Uri($IgdLocation)
             foreach ($f in @(@('Name', 'friendlyName'), @('Maker', 'manufacturer'), @('Model', 'modelName'), @('Model number', 'modelNumber'), @('Description', 'modelDescription'), @('Serial', 'serialNumber'))) {
@@ -1420,6 +1427,8 @@ function Invoke-NtToolRouterInfo {
             if ([string]$x.root.SelectSingleNode('//*[local-name()="softwareVersion"]').InnerText -ne '') { Write-NtToolLine $Sync ('Firmware       : {0}' -f $x.root.SelectSingleNode('//*[local-name()="softwareVersion"]').InnerText) }
             $pres = [string]$d.presentationURL
             if ($pres -ne '') { try { $admin = (New-Object System.Uri($base, $pres)).ToString() } catch { $admin = $pres } }
+            # a "presentation URL" comes from the device: only a normal web page on the local network
+            if ($admin -ne '' -and -not (Test-NtWebUrl $admin -LanOnly)) { Write-NtToolLine $Sync ('Admin page     : ignored an unsafe address from the device: {0}' -f $admin); $admin = '' }
             $svcs = @($x.SelectNodes('//*[local-name()="serviceType"]') | ForEach-Object { ($_.InnerText -replace '^urn:schemas-upnp-org:service:', '') })
             if ($svcs.Count -gt 0) { Write-NtToolLine $Sync ('UPnP services  : {0}' -f ($svcs -join ', ')) }
         } catch { Write-NtToolLine $Sync ('(UPnP description could not be read: {0})' -f $_.Exception.Message) }
@@ -1472,7 +1481,9 @@ function Invoke-NtToolRouterInfo {
                 $req.Timeout = 3000
                 $req.AllowAutoRedirect = $false
                 $req.Method = 'GET'
-                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+                # routers use self-signed certificates: accepted for THIS request only (it just checks
+                # that a page answers), never for the whole program
+                $req.ServerCertificateValidationCallback = { $true }
                 $resp = $null
                 try { $resp = $req.GetResponse() } catch [System.Net.WebException] { $resp = $_.Exception.Response }
                 if ($null -ne $resp) {
@@ -1481,7 +1492,7 @@ function Invoke-NtToolRouterInfo {
                     $resp.Close()
                     if ($admin -eq '') { $admin = $u }
                 }
-            } catch { } finally { [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null }
+            } catch { }
         }
     }
     if ($admin -ne '') { Write-NtToolLine $Sync ('Open it with the button above: {0}' -f $admin); $Sync.AdminUrl = $admin }

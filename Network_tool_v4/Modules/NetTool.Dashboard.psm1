@@ -16,11 +16,8 @@ $script:DashModules = @(
     (Join-Path $PSScriptRoot 'NetTool.DashServer.psm1')
 )
 
-function New-NtDashKey {
-    $chars = 'abcdefghjkmnpqrstuvwxyz23456789'
-    $rng = New-Object System.Random
-    -join (1..10 | ForEach-Object { $chars[$rng.Next(0, $chars.Length)] })
-}
+# The secret part of the dashboard link: 16 characters from the cryptographic random generator.
+function New-NtDashKey { New-NtSecretKey -Length 16 }
 
 # ---------------------------------------------------------------------------- server (runspace)
 
@@ -193,8 +190,15 @@ function Sync-NtDashboard {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
     $set = $State.Settings
-    if ([string]$set['DashboardKey'] -eq '') { $set['DashboardKey'] = New-NtDashKey; if ($null -ne $State.Hooks -and $null -ne $State.Hooks.SaveSettings) { & $State.Hooks.SaveSettings } }
-    $want = ([bool]$set['DashboardEnabled'] -and -not [bool]$State.MonPaused)     # off while all monitoring is paused
+    # keys made by older versions came from a predictable generator: replace them once
+    if ([string]$set['DashboardKey'] -eq '' -or [int]$set['DashKeyV'] -lt 2) {
+        $hadKey = ([string]$set['DashboardKey'] -ne '')
+        $set['DashboardKey'] = New-NtDashKey; $set['DashKeyV'] = 2
+        if ($null -ne $State.Hooks -and $null -ne $State.Hooks.SaveSettings) { & $State.Hooks.SaveSettings }
+        if ($hadKey -and [bool]$set['DashboardEnabled']) { try { Add-NtAlert -State $State -Level 'info' -Text ('Phone dashboard: new, stronger secret link - open the new one on your phone: {0}' -f (Get-NtDashUrl -State $State)) } catch { } }
+    }
+    # off while all monitoring is paused, and on public Wi-Fi (everyone there is "on the local network")
+    $want = ([bool]$set['DashboardEnabled'] -and -not [bool]$State.MonPaused -and -not [bool]$State.PublicMode)
     $port = [int]$set['DashboardPort']
     $d = $State.Dash
     $running = ($null -ne $d -and $null -ne $d.Worker)

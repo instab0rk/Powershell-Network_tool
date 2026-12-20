@@ -107,7 +107,12 @@ function Install-NtWebView2Sdk {
             $zip.Dispose()
         }
 
-        if ($extracted -lt 3) {
+        $bad = Test-NtWebView2Signatures @(Get-ChildItem -LiteralPath $LibDir -Recurse -Filter '*.dll' | ForEach-Object { $_.FullName })
+        if ($bad -ne '') {
+            Get-ChildItem -LiteralPath $LibDir -Recurse -Filter '*.dll' | Remove-Item -Force -ErrorAction SilentlyContinue
+            $result.Message = ('The downloaded WebView2 files are not signed by Microsoft and were removed: {0}' -f $bad)
+            Write-NtLog -Level Error -Message $result.Message
+        } elseif ($extracted -lt 3) {
             $result.Message = 'The downloaded package did not contain the expected WebView2 files.'
             Write-NtLog -Level Error -Message $result.Message
         } else {
@@ -127,6 +132,20 @@ function Install-NtWebView2Sdk {
 # ---------------------------------------------------------------------------- loading
 
 # Loads the WebView2 assemblies into this process. Returns @{ Success; Message }.
+# The WebView2 DLLs must carry a valid Microsoft signature (they are downloaded, and the Libs
+# folder can be written to by anything running as you). Returns '' or what is wrong.
+function Test-NtWebView2Signatures {
+    param([string[]]$Files)
+    foreach ($f in $Files) {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        try {
+            $sig = Get-AuthenticodeSignature -LiteralPath $f -ErrorAction Stop
+            if ([string]$sig.Status -ne 'Valid' -or [string]$sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { return ('{0}: signature {1} ({2})' -f (Split-Path -Leaf $f), $sig.Status, $sig.SignerCertificate.Subject) }
+        } catch { return ('{0}: signature could not be checked ({1})' -f (Split-Path -Leaf $f), $_.Exception.Message) }
+    }
+    ''
+}
+
 function Initialize-NtWebView2 {
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$LibDir)
@@ -141,6 +160,13 @@ function Initialize-NtWebView2 {
     $wf   = Join-Path $dllDir 'Microsoft.Web.WebView2.WinForms.dll'
     if (-not (Test-Path -LiteralPath $core) -or -not (Test-Path -LiteralPath $wf)) {
         $result.Message = 'WebView2 components are not installed yet.'
+        return $result
+    }
+
+    $bad = Test-NtWebView2Signatures @($core, $wf, (Join-Path (Join-Path $LibDir $arch) 'WebView2Loader.dll'))
+    if ($bad -ne '') {
+        $result.Message = ('The WebView2 components in {0} are not signed by Microsoft and were NOT loaded: {1}. Delete that folder and download them again.' -f $LibDir, $bad)
+        Write-NtLog -Level Error -Message $result.Message
         return $result
     }
 

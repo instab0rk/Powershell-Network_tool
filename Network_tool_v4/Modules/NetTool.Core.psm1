@@ -238,6 +238,120 @@ function Close-NtHttpPool { param([bool]$Paused = $true) try { [NtHttpPoolV2]::C
 # Resets this process's remaining IPv4 TCP connections (administrator only; -1 = not allowed).
 function Reset-NtOwnTcp { try { [NtHttpPoolV2]::ResetTcp($PID) } catch { -1 } }
 
+# Runs a Windows command-line tool (netsh, ...) hidden and returns its output lines, always read
+# with the OEM code page the tools write in. The same text whether the tool runs as the script
+# (console) or as NetworkTool.exe (no console) - so Wi-Fi names with e.g. ae / oe / aa decode the
+# same way everywhere - and no console window flashes up.
+function Invoke-NtNative {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$File, [string]$Arguments = '', [int]$TimeoutMs = 10000)
+    $p = $null
+    try {
+        $si = New-Object System.Diagnostics.ProcessStartInfo
+        $si.FileName = $File
+        $si.Arguments = $Arguments
+        $si.UseShellExecute = $false
+        $si.CreateNoWindow = $true
+        $si.RedirectStandardOutput = $true
+        $si.RedirectStandardError = $true
+        try { $si.StandardOutputEncoding = [System.Text.Encoding]::GetEncoding([System.Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage) } catch { }
+        $p = [System.Diagnostics.Process]::Start($si)
+        $outTask = $p.StandardOutput.ReadToEndAsync()
+        $errTask = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($TimeoutMs)) { try { $p.Kill() } catch { } }
+        $txt = ''
+        try { $txt = [string]$outTask.Result } catch { }
+        try { $e = [string]$errTask.Result; if ($e.Trim() -ne '') { $txt += "`n" + $e } } catch { }
+        @($txt -split "`r?`n")
+    } catch { @() } finally { if ($null -ne $p) { try { $p.Dispose() } catch { } } }
+}
+
+# ---------------------------------------------------------------------------- safety helpers
+
+# A web address that is safe to hand to Windows to open: http or https only (no file:, no
+# programs, no \\server shares), no user:password@ part. -LanOnly: the host must be a local
+# network address (for addresses learned from devices, e.g. a router's UPnP "admin page").
+function Test-NtWebUrl {
+    param([string]$Url, [switch]$LanOnly)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $u = $null
+    if (-not [System.Uri]::TryCreate($Url.Trim(), [System.UriKind]::Absolute, [ref]$u)) { return $false }
+    if ($u.Scheme -ne 'http' -and $u.Scheme -ne 'https') { return $false }
+    if ($u.UserInfo -ne '' -or $u.Host -eq '') { return $false }
+    if ($LanOnly) {
+        $h = $u.Host.Trim('[', ']')
+        if ($h -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|fe80:|f[cd][0-9a-f]{2}:)') { return $false }
+    }
+    $true
+}
+
+# Opens a web address in the browser, only if Test-NtWebUrl accepts it.
+function Open-NtWebUrl {
+    param([string]$Url, [switch]$LanOnly)
+    if (-not (Test-NtWebUrl -Url $Url -LanOnly:$LanOnly)) { Write-NtLog -Level Warn -Message ('Blocked opening an unsafe address: {0}' -f $Url); return $false }
+    Start-Process ([System.Uri]$Url.Trim()).AbsoluteUri
+    $true
+}
+
+# Parses XML from devices without DTDs (no entity tricks, no outside files). $null when refused.
+function ConvertTo-NtXml {
+    param([string]$Text)
+    if ($Text -match '(?i)<!DOCTYPE|<!ENTITY') { return $null }
+    $set = New-Object System.Xml.XmlReaderSettings
+    $set.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $set.XmlResolver = $null
+    $set.MaxCharactersInDocument = 4MB
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.XmlResolver = $null
+    $r = [System.Xml.XmlReader]::Create((New-Object System.IO.StringReader($Text)), $set)
+    try { $doc.Load($r) } finally { $r.Close() }
+    , $doc
+}
+
+# Random secret from the cryptographic generator (dashboard key).
+function New-NtSecretKey {
+    param([int]$Length = 16)
+    $chars = 'abcdefghjkmnpqrstuvwxyz23456789'
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    $b = New-Object byte[] ($Length * 2)
+    $rng.GetBytes($b)
+    $rng.Dispose()
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($x in $b) { if ($sb.Length -ge $Length) { break }; if ($x -lt 248) { [void]$sb.Append($chars[$x % $chars.Length]) } }
+    while ($sb.Length -lt $Length) { [void]$sb.Append('x') }
+    $sb.ToString()
+}
+
+# Secrets in settings.json (webhook, tokens, passwords) are stored encrypted for this Windows user
+# (DPAPI): "dpapi:<base64>". Another user or another PC cannot read them.
+function Protect-NtSecret {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value) -or $Value.StartsWith('dpapi:')) { return $Value }
+    try {
+        Add-Type -AssemblyName System.Security
+        $enc = [System.Security.Cryptography.ProtectedData]::Protect([System.Text.Encoding]::UTF8.GetBytes($Value), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return ('dpapi:' + [Convert]::ToBase64String($enc))
+    } catch { return $Value }
+}
+function Unprotect-NtSecret {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value) -or -not $Value.StartsWith('dpapi:')) { return $Value }
+    try {
+        Add-Type -AssemblyName System.Security
+        $dec = [System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($Value.Substring(6)), $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [System.Text.Encoding]::UTF8.GetString($dec)
+    } catch { return '' }
+}
+
+# A spreadsheet cell that Excel will not run as a formula (device names come from the network).
+function ConvertTo-NtCsvSafe {
+    param($Value)
+    $t = [string]$Value
+    if ($t.Length -gt 0 -and '=+-@'.IndexOf($t[0]) -ge 0 -and $t -notmatch '^-?\d+([.,]\d+)?$') { return ("'" + $t) }
+    if ($t.Length -gt 0 -and ($t[0] -eq "`t" -or $t[0] -eq "`r")) { return ("'" + $t) }
+    $t
+}
+
 function Stop-NtWorker {
     [CmdletBinding()]
     param($Worker)
@@ -413,6 +527,6 @@ function Resolve-NtViewState {
 }
 
 Export-ModuleMember -Function Resolve-NtViewState, Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
-    Close-NtHttpPool, Reset-NtOwnTcp, Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
+    Test-NtWebUrl, Open-NtWebUrl, ConvertTo-NtXml, New-NtSecretKey, Protect-NtSecret, Unprotect-NtSecret, ConvertTo-NtCsvSafe, Invoke-NtNative, Close-NtHttpPool, Reset-NtOwnTcp, Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

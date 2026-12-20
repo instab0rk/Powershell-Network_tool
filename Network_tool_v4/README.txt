@@ -957,3 +957,65 @@ PAUSE CLOSES CONNECTIONS
   idle), sockets of stopped jobs are released, the speed-test web view processes are ended, and -
   when the tool runs as administrator - any TCP connection it still has is reset. The App
   connections tab shows "PAUSED" and no pings while paused.
+
+WI-FI WITHOUT LOCATION PERMISSION (Windows 11 24H2 and newer)
+  Windows now only gives Wi-Fi details (network name, access point, signal) to apps - including
+  netsh, which the tool uses - when Location is allowed. Without it the tool still works:
+    - the Wi-Fi name comes from the Windows network profile (normally the same as the Wi-Fi name),
+      so the network is identified and its data folder / monitoring choice is found
+    - signal and channel come from the WLAN API (not blocked), so the Wi-Fi tab, the walk test
+      and the heat map keep working
+  Not available without Location: the access point (BSSID) and roaming, nearby networks, the
+  evil-twin check and some band details. The tool tells you once per session. To allow it:
+  Settings -> Privacy & security -> Location: turn on Location services and "Let desktop apps
+  access your location" (Ctrl+L -> "location settings" opens the page).
+
+HEAT MAP COLOURS
+  The colours show how good the Wi-Fi really is (Windows' signal % = 2 x (dBm + 100)):
+    green   80 % and up   (about -60 dBm or better)  good: full speed, calls and gaming fine
+    yellow  ~66 %         (about -67 dBm)            OK: fine for streaming and video calls
+    orange  ~50 %         (about -75 dBm)            slow, the odd drop-out
+    red     40 % or less  (-80 dBm and worse)        weak, barely usable
+  Between the spots the colours are estimated. Tick "Compare my spots" to stretch the colours
+  between your own weakest (red) and strongest (green) spot instead - useful to see which room
+  is best, but red then only means "weakest of these", not "bad".
+
+SPLASH SCREEN
+  Starting the tool (script or NetworkTool.exe) shows a small "starting..." window with what is
+  loading; it closes when the main window appears. Not shown with -StartMinimized (Start with
+  Windows).
+
+WI-FI NAMES WITH AE / OE / AA
+  netsh output is now always read the same way (the code page Windows' command-line tools use),
+  whether the tool runs as the script or as NetworkTool.exe, so a Wi-Fi name with special letters
+  is the same network for both - the same data folder and the same monitored / paused choice.
+  If you pressed start or pause before the network was identified, that choice is now kept and
+  applied as soon as the tool knows which network it is.
+
+SECURITY NOTES
+  Hardened (security review):
+  - Web addresses learned from devices (a router's UPnP "admin page", the router bookmark, a
+    captive portal) are only opened when they are plain http(s) pages - never files, programs or
+    \\server shares - and device-supplied admin pages must be on the local network. The router's
+    UPnP description is only read from the router's own address, without DTDs.
+  - Phone dashboard: the secret link uses a cryptographic random key (16 characters; older keys
+    are replaced once - you get an alert with the new link). Switched off on public Wi-Fi.
+  - Router logs: only accepted from the router (and addresses you add in Settings -> ROUTER LOGS);
+    off on public Wi-Fi. Ignored senders are counted in Tools -> Router logs.
+  - Secrets in settings.json (Discord webhook, ntfy URL / token, MQTT password, dashboard key,
+    SNMP community) are encrypted for your Windows user (DPAPI). Another user or PC cannot read
+    them; plain-text values from older versions are encrypted at the next save.
+  - Router check: self-signed router certificates are accepted for that one request only, no
+    longer for the whole program while the check runs.
+  - CSV exports neutralise cells that start with = + - @ so Excel never runs a device name as a
+    formula.
+  - NetworkTool.exe checks its unpacked files against the packed copy at every start; run as
+    administrator it unpacks to a fresh folder only administrators can change.
+  - The WebView2 DLLs must have a valid Microsoft signature, at download and at every load.
+  By design / keep in mind:
+  - Running the SCRIPT as administrator runs code from your own (user-writable) folder; for
+    elevated use prefer NetworkTool.exe.
+  - The phone dashboard is plain HTTP on your LAN (read-only); anyone on the same Wi-Fi who sees
+    the link can read it.
+  - Data\ holds history, device lists, packet captures and the (encrypted) settings: keep it out
+    of git (already in .gitignore) and treat backups / captures as private.

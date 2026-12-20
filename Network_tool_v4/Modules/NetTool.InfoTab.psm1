@@ -275,7 +275,9 @@ function Export-NtInventory {
     $rows = @(Get-NtInventoryRows -State $State)
     $cols = 'Status', 'Label', 'Group', 'Room', 'Name', 'IP', 'MAC', 'Vendor', 'Type', 'OpenPorts', 'Risk', 'Services', 'Model', 'OsHint', 'Ping', 'Loss', 'FirstSeen', 'LastSeen', 'Alerts', 'Note'
     if ($Path -match '\.csv$') {
-        $rows | Select-Object $cols | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+        # device names / notes come from the network: never let Excel run them as formulas
+        $safe = foreach ($r in $rows) { $o = [ordered]@{}; foreach ($c in $cols) { $o[$c] = ConvertTo-NtCsvSafe (Get-NtProp $r $c '') }; [pscustomobject]$o }
+        @($safe) | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
         return $rows.Count
     }
     $E = { param($t) [System.Net.WebUtility]::HtmlEncode([string]$t) }

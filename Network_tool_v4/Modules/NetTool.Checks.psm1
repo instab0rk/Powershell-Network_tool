@@ -181,7 +181,7 @@ function Test-NtProxyVpn {
         if ($null -ne $pu -and $pu.AbsoluteUri -ne $u.AbsoluteUri) { [void]$proxies.Add(('user proxy {0}' -f $pu.Authority)) }
     } catch { }
     try {
-        $w = (@(& netsh.exe winhttp show proxy 2>$null) -join ' ')
+        $w = (@(Invoke-NtNative 'netsh.exe' 'winhttp show proxy') -join ' ')
         if ($w -match '(?i)proxy server\(s\)\s*:\s*(\S+)') { [void]$proxies.Add(('WinHTTP proxy {0}' -f $Matches[1])) }
     } catch { }
     if ($proxies.Count -gt 0) { [void]$out.Add((New-NtCheck 'proxy' 'Proxy' 'info' 'in use' (($proxies.ToArray() -join '; ') + '. Web tests go through it.'))) }
@@ -710,8 +710,9 @@ function Start-NtChecksJob {
         $u = $State.Intel[$ip].Upnp
         if ($null -eq $u) { continue }
         if ([string]$u.Type -match 'InternetGatewayDevice' -or $ip -eq [string]$State.GwIP) {
-            if ([string]$u.Location -ne '') { $loc = [string]$u.Location }
-            if ([string]$u.Type -match 'InternetGatewayDevice') { break }
+            # only the description served by the router itself (any device can claim to be a gateway)
+            $l = [string]$u.Location
+            if ($l -ne '' -and (Test-NtWebUrl $l -LanOnly) -and ([System.Uri]$l).Host -eq [string]$State.GwIP) { $loc = $l; break }
         }
     }
     # MAC of the adapter that has the default gateway (for the DHCP probe)

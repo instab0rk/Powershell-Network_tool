@@ -120,6 +120,7 @@ for ($ti = 0; $ti -lt $script:ToolList.Count; $ti++) {
     [void]$script:RowTool.Add($ti)
 }
 $script:LastRow = -1
+$script:HeaderFont = $null
 
 # Tools that can run on a schedule (key, name, what Target means or '').
 $script:SchedTools = @(
@@ -385,7 +386,9 @@ function Get-NtIgdLocation {
         $u = $st.Intel[$ip].Upnp
         if ($null -eq $u) { continue }
         if ([string]$u.Type -match 'InternetGatewayDevice' -or $ip -eq [string]$st.GwIP) {
-            if ([string]$u.Location -ne '') { $loc = [string]$u.Location }
+            # only the router's own description, on the router's address (any device can claim to be a gateway)
+            $l = [string]$u.Location
+            if ($l -ne '' -and (Test-NtWebUrl $l -LanOnly) -and ([System.Uri]$l).Host -eq [string]$st.GwIP) { $loc = $l }
             if ([string]$u.Type -match 'InternetGatewayDevice') { break }
         }
     }
@@ -869,7 +872,7 @@ function Invoke-NtToolAction {
                 $u = Get-NtRouterAdminUrl -State $st
                 if ($u -eq '') { $u = 'http://' + [string]$st.GwIP + '/' }
                 if ([string]$script:RouterAdmin -ne '' -and (Get-NtRouterBookmark -State $st).Url -eq '') { $u = [string]$script:RouterAdmin }
-                if ([string]$st.GwIP -ne '') { Start-Process $u }
+                if ([string]$st.GwIP -ne '') { if (-not (Open-NtWebUrl $u)) { Add-NtToolOutput 'router' ('Not opened - not a normal web address: ' + $u) } }
                 return
             }
             $ui.Out.Clear()
@@ -1294,6 +1297,18 @@ function Add-NtWalkRow {
     }
     [void]$script:WalkRows.Add($row)
     # place it on the floor plan when a spot was clicked
+    if ([int]$sig -lt 0) {
+        # explain why there is no colour for this spot
+        $why = 'Windows did not report a Wi-Fi signal'
+        $raw = ''
+        try { $raw = [string]$Result.WifiRaw } catch { }
+        if ($raw -match '(?i)location|plassering|posisjon|standort') { $why += ': Windows needs LOCATION permission for Wi-Fi information. Turn on Settings -> Privacy & security -> Location (and "Let desktop apps access your location"), then measure again.' }
+        elseif ($raw -match '(?i)not running|kj.rer ikke|ikke startet') { $why += ': the WLAN AutoConfig service is not running.' }
+        elseif ($b.SSID -eq '' -and $a.SSID -eq '') { $why += ': this PC is not connected to Wi-Fi (on a cable?).' }
+        if ($raw -ne '') { $why += ('  (netsh said: {0})' -f $raw) }
+        Add-NtToolOutput 'walk' ('Spot "{0}" was NOT placed on the map. {1}' -f $Result.Location, $why)
+        $script:Map.LastError = $why
+    }
     if ($null -ne $script:Map.Image) {
         if ([int]$sig -lt 0) {
             $script:Map.Pending = $null
@@ -1301,6 +1316,7 @@ function Add-NtWalkRow {
             [void]$script:Map.Points.Add([pscustomobject]@{ X = [double]$script:Map.Pending.X; Y = [double]$script:Map.Pending.Y; Signal = [double]$sig; Location = [string]$Result.Location; RouterMs = [string]$row.RouterMs; Loss = [string]$row.RouterLossPct })
             $script:Map.Pending = $null
             $script:Map.HeatKey = ''
+            $script:Map.LastError = ''
             Save-NtWalkMap
         } else {
             # measured without clicking first: the next click on the map places it
@@ -1496,7 +1512,21 @@ function Initialize-NtHeat {
     catch { Write-NtLog -Level Error -Message ('Heat map helper: {0}' -f $_.Exception.Message); $false }
 }
 
-$script:Map = @{ Image = $null; ImagePath = ''; Points = (New-Object System.Collections.ArrayList); Pending = $null; Unplaced = $null; Heat = $null; HeatKey = ''; Rect = [System.Drawing.Rectangle]::Empty }
+$script:Map = @{ Image = $null; ImagePath = ''; Points = (New-Object System.Collections.ArrayList); Pending = $null; Unplaced = $null; Heat = $null; HeatKey = ''; Rect = [System.Drawing.Rectangle]::Empty; LastError = ''; Relative = $false }
+
+# Colour position (0 red .. 33 orange .. 66 yellow .. 100 green) for a Windows Wi-Fi signal %.
+# Windows' signal % is 2 x (dBm + 100), so: 80 % = -60 dBm (good) -> green, 66 % = -67 dBm (fine
+# for streaming and calls) -> yellow, 50 % = -75 dBm (slow, drops) -> orange, 40 % = -80 dBm and
+# below (barely usable) -> red.
+function Get-NtSignalColorPos {
+    param([double]$Pct)
+    $pts = @(@(40.0, 0.0), @(50.0, 33.0), @(66.0, 66.0), @(80.0, 100.0))
+    if ($Pct -le $pts[0][0]) { return 0.0 }
+    for ($i = 1; $i -lt $pts.Count; $i++) {
+        if ($Pct -le $pts[$i][0]) { $f = ($Pct - $pts[$i - 1][0]) / ($pts[$i][0] - $pts[$i - 1][0]); return ($pts[$i - 1][1] + $f * ($pts[$i][1] - $pts[$i - 1][1])) }
+    }
+    100.0
+}
 
 function Get-NtMapFile { param([string]$Name) Get-NtDataFile -State $script:TS -Name $Name }
 
@@ -1589,15 +1619,18 @@ function Invoke-NtDrawWalkMap {
         # colour scale: weakest measured spot = red, strongest = green (at least 15 points wide), because
         # Windows reports signal as a 0-100 quality that sits near 100 % in most rooms
         $lo = 0.0; $hi = 100.0
-        if ($pts.Count -gt 0) {
+        $rel = [bool]$mp.Relative
+        if ($pts.Count -gt 0 -and $rel) {
             $vals = @($pts | ForEach-Object { [double]$_.Signal })
             $lo = ($vals | Measure-Object -Minimum).Minimum
             $hi = ($vals | Measure-Object -Maximum).Maximum
             if (($hi - $lo) -lt 15) { $mid = ($hi + $lo) / 2.0; $lo = $mid - 7.5; $hi = $mid + 7.5 }
         }
-        $norm = { param($v) [Math]::Max(0.0, [Math]::Min(100.0, 100.0 * ([double]$v - $lo) / ($hi - $lo))) }
-        if ($pts.Count -ge 1 -and $heatOk) {
-            $key = ('{0}|{1}|{2}' -f $iw, $ih, (@($pts | ForEach-Object { '{0:F3},{1:F3},{2}' -f $_.X, $_.Y, $_.Signal }) -join ';'))
+        # colours: by real signal quality (default), or stretched between the weakest and strongest spot
+        $norm = $(if ($rel) { { param($v) [Math]::Max(0.0, [Math]::Min(100.0, 100.0 * ([double]$v - $lo) / ($hi - $lo))) } } else { { param($v) Get-NtSignalColorPos ([double]$v) } })
+        $heatErr = ''
+        if ($pts.Count -ge 1 -and $heatOk) { try {
+            $key = ('{0}|{1}|{2}|{3}' -f $iw, $ih, $rel, (@($pts | ForEach-Object { '{0:F3},{1:F3},{2}' -f $_.X, $_.Y, $_.Signal }) -join ';'))
             if ($key -ne $mp.HeatKey -or $null -eq $mp.Heat) {
                 if ($null -ne $mp.Heat) { $mp.Heat.Dispose(); $mp.Heat = $null }
                 $cw = [Math]::Max(8, [int]($iw / 6)); $ch = [Math]::Max(8, [int]($ih / 6))
@@ -1606,14 +1639,29 @@ function Invoke-NtDrawWalkMap {
             }
             $G.DrawImage($mp.Heat, $mp.Rect)
             # legend
-            $lw = [Math]::Min(260, $iw); $lx = $rx; $ly = $ry + $ih + 6
-            for ($i = 0; $i -lt $lw; $i += 2) {
-                $lb = New-Object System.Drawing.SolidBrush([NtHeatV2]::ColorFor(100.0 * $i / $lw))
-                try { $G.FillRectangle($lb, ($lx + $i), $ly, 2, 8) } finally { $lb.Dispose() }
+            $lw = [Math]::Min(320, $iw); $lx = $rx; $ly = $ry + $ih + 6
+            if ($rel) {
+                for ($i = 0; $i -lt $lw; $i += 2) {
+                    $lb = New-Object System.Drawing.SolidBrush([NtHeatV2]::ColorFor(100.0 * $i / $lw))
+                    try { $G.FillRectangle($lb, ($lx + $i), $ly, 2, 8) } finally { $lb.Dispose() }
+                }
+                $G.DrawString(('{0:N0} %' -f $lo), $small, $sub, [single]$lx, [single]($ly + 9))
+                $G.DrawString(('{0:N0} % signal (your spots compared)' -f $hi), $small, $sub, [single]($lx + $lw - 190), [single]($ly + 9))
+            } else {
+                # fixed scale 30 .. 100 % with the meaning of each colour
+                for ($i = 0; $i -lt $lw; $i += 2) {
+                    $pct = 30.0 + 70.0 * $i / $lw
+                    $lb = New-Object System.Drawing.SolidBrush([NtHeatV2]::ColorFor((Get-NtSignalColorPos $pct)))
+                    try { $G.FillRectangle($lb, ($lx + $i), $ly, 2, 8) } finally { $lb.Dispose() }
+                }
+                foreach ($tk in @(@(40, 'weak'), @(50, ''), @(66, 'OK'), @(80, 'good'), @(100, ''))) {
+                    $tx = $lx + ($tk[0] - 30) / 70.0 * $lw
+                    $G.FillRectangle($sub, [single]$tx, [single]($ly + 8), 1, 3)
+                    $G.DrawString(('{0}%{1}' -f $tk[0], $(if ($tk[1] -ne '') { ' ' + $tk[1] } else { '' })), $small, $sub, [single]([Math]::Min($tx - 6, $lx + $lw - 36)), [single]($ly + 10))
+                }
             }
-            $G.DrawString(('{0:N0} %' -f $lo), $small, $sub, [single]$lx, [single]($ly + 9))
-            $G.DrawString(('{0:N0} % signal' -f $hi), $small, $sub, [single]($lx + $lw - 70), [single]($ly + 9))
-        }
+        } catch { $heatErr = $_.Exception.Message; $mp.HeatKey = ''; Write-NtLog -Level Error -Message ('Heat map colours: {0}' -f $heatErr) } }
+        elseif ($pts.Count -ge 1 -and -not $heatOk) { $heatErr = 'the colour helper could not be loaded (see the Log tab)' }
         $G.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
         foreach ($p in $pts) {
             $x = $rx + $p.X * $iw; $y = $ry + $p.Y * $ih
@@ -1641,7 +1689,10 @@ function Invoke-NtDrawWalkMap {
         $hint = 'Click on the map where you are, then "Measure here" (or measure first and click afterwards).'
         if ($null -ne $mp.Unplaced) { $hint = ('Click on the map where you measured "{0}" ({1:N0} %) to place it.' -f $mp.Unplaced.Location, $mp.Unplaced.Signal) }
         elseif ($null -ne $mp.Pending) { $hint = 'Spot marked. Now press "Measure here".' }
-        elseif ($pts.Count -ge 2) { $hint = ('{0} spots. Red = weakest, green = strongest measured; colours are estimated between spots.' -f $pts.Count) }
+        elseif ($pts.Count -ge 2 -and $rel) { $hint = ('{0} spots compared: red = your weakest, green = your strongest spot (not how good they are).' -f $pts.Count) }
+        elseif ($pts.Count -ge 1) { $hint = ('{0} spot(s). Green = good (80 %+ / about -60 dBm), yellow = OK (~66 %), orange = slow (~50 %), red = weak (40 % or less). Colours between spots are estimated.' -f $pts.Count) }
+        if ($heatErr -ne '') { $hint = ('No colours: ' + $heatErr) }
+        elseif ([string]$mp.LastError -ne '') { $hint = ('Last spot was not placed - ' + [string]$mp.LastError) }
         $G.DrawString($hint, $small, $sub, 10, 8)
     } finally { $sub.Dispose(); $txt.Dispose(); $font.Dispose(); $small.Dispose(); $labBg.Dispose() }
 }
@@ -1691,7 +1742,8 @@ function New-NtToolsTab {
                 try { $e.Graphics.FillRectangle($hb, $e.Bounds) } finally { $hb.Dispose() }
                 $lp = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
                 try { $e.Graphics.DrawLine($lp, $e.Bounds.Left, ($e.Bounds.Bottom - 2), $e.Bounds.Right, ($e.Bounds.Bottom - 2)) } finally { $lp.Dispose() }
-                $hf = New-NtThemeFont 8 $true
+                if ($null -eq $script:HeaderFont) { $script:HeaderFont = New-NtThemeFont 8 $true }
+                $hf = $script:HeaderFont
                 [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, (' ' + [string]$sender.Items[$e.Index]), $hf, $e.Bounds, (Get-NtColor 'Sub'),
                     ([System.Windows.Forms.TextFormatFlags]::Bottom -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
                 return
@@ -1786,7 +1838,12 @@ function New-NtToolsTab {
     # ---- Wi-Fi walk test
     $u = New-NtToolPanel 'walk' 'Wi-Fi walk test + heat map' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
     $u.Location = New-NtTBox '' 220
-    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv'), (New-NtTButton 'Load floor plan...' 'walk' 'loadmap'), (New-NtTButton 'Clear map spots' 'walk' 'clearmap'), (New-NtTButton 'Save heat map PNG' 'walk' 'savemap')))
+    $u.Relative = New-Object System.Windows.Forms.CheckBox
+    $u.Relative.Text = 'Compare my spots (weakest red, strongest green)'
+    $u.Relative.AutoSize = $true
+    $u.Relative.Margin = New-Object System.Windows.Forms.Padding(10, 6, 0, 0)
+    $u.Relative.Add_CheckedChanged({ param($sender, $e) try { $script:Map.Relative = [bool]$sender.Checked; $script:Map.HeatKey = ''; $script:UI['walk'].Map.Invalidate() } catch { } })
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv'), (New-NtTButton 'Load floor plan...' 'walk' 'loadmap'), (New-NtTButton 'Clear map spots' 'walk' 'clearmap'), (New-NtTButton 'Save heat map PNG' 'walk' 'savemap'), $u.Relative))
     # floor-plan heat map, right half of the walk-test panel
     $map = New-Object System.Windows.Forms.Panel
     $map.Dock = [System.Windows.Forms.DockStyle]::Right
@@ -2206,14 +2263,14 @@ function Update-NtToolsTab {
             }
             if ($k -eq 'walk') { try { Add-NtWalkRow $res } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } }
             try { $j.Runspace.Dispose() } catch { }
-            if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '') { $script:RouterAdmin = [string]$j.Sync.AdminUrl; try { Set-NtRouterBookmark -State $script:TS -Url ([string]$j.Sync.AdminUrl) } catch { } }
+            if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '' -and (Test-NtWebUrl ([string]$j.Sync.AdminUrl) -LanOnly)) { $script:RouterAdmin = [string]$j.Sync.AdminUrl; try { Set-NtRouterBookmark -State $script:TS -Url ([string]$j.Sync.AdminUrl) } catch { } }
             if ($k -eq 'capture' -and [string]$j.Sync.Result -match '\.pcap' -and [bool]$script:UI['capture'].AutoSum.Checked) {
                 try {
                     Add-NtToolOutput 'capture' ''
                     Start-NtToolJob 'pcapview' 'capture' 'Invoke-NtToolPcapView' @{ Path = [string]$j.Sync.Result }
                 } catch { }
             }
-            if ($k -eq 'hotspot' -and [string]$j.Sync.Result -match '^https?://') { try { Start-Process ([string]$j.Sync.Result) } catch { } }
+            if ($k -eq 'hotspot' -and [string]$j.Sync.Result -match '^https?://') { try { [void](Open-NtWebUrl ([string]$j.Sync.Result)) } catch { } }
             if ($script:SchedRunning.ContainsKey($k)) { try { Complete-NtScheduled $k $j } catch { } }
             $script:Jobs.Remove($k)
         }

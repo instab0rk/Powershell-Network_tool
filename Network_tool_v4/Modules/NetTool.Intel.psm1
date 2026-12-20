@@ -328,23 +328,107 @@ function Get-NtNetInfo {
     $list.ToArray()
 }
 
+if (-not ('NtWlanV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+// Wi-Fi signal and channel straight from the WLAN API. Since Windows 11 24H2, netsh and the
+// "current connection" query need location permission; the signal (RSSI) and channel queries do
+// not, so the tool can still show how good the Wi-Fi is. Returns null when not on Wi-Fi.
+public static class NtWlanV1 {
+    [DllImport("wlanapi.dll")] static extern uint WlanOpenHandle(uint ver, IntPtr res, out uint neg, out IntPtr h);
+    [DllImport("wlanapi.dll")] static extern uint WlanCloseHandle(IntPtr h, IntPtr res);
+    [DllImport("wlanapi.dll")] static extern uint WlanEnumInterfaces(IntPtr h, IntPtr res, out IntPtr list);
+    [DllImport("wlanapi.dll")] static extern uint WlanQueryInterface(IntPtr h, ref Guid iface, int op, IntPtr res, out int size, out IntPtr data, out int type);
+    [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
+
+    // { description, rssi dBm, signal 0-100, channel } of the first connected Wi-Fi adapter
+    public static object[] Current() {
+        IntPtr h = IntPtr.Zero, list = IntPtr.Zero;
+        try {
+            uint neg;
+            if (WlanOpenHandle(2, IntPtr.Zero, out neg, out h) != 0) return null;
+            if (WlanEnumInterfaces(h, IntPtr.Zero, out list) != 0) return null;
+            int n = Marshal.ReadInt32(list);
+            for (int i = 0; i < n; i++) {
+                IntPtr item = new IntPtr(list.ToInt64() + 8 + (long)i * 532);
+                byte[] g = new byte[16];
+                Marshal.Copy(item, g, 0, 16);
+                Guid id = new Guid(g);
+                string desc = Marshal.PtrToStringUni(new IntPtr(item.ToInt64() + 16));
+                int state = Marshal.ReadInt32(item, 16 + 512);
+                if (state != 1) continue;                                  // wlan_interface_state_connected
+                int rssi = 0, ch = 0, size, type;
+                IntPtr data;
+                if (WlanQueryInterface(h, ref id, 0x10000102, IntPtr.Zero, out size, out data, out type) == 0) { rssi = Marshal.ReadInt32(data); WlanFreeMemory(data); }
+                if (WlanQueryInterface(h, ref id, 8, IntPtr.Zero, out size, out data, out type) == 0) { ch = Marshal.ReadInt32(data); WlanFreeMemory(data); }
+                int q = -1;
+                if (rssi < 0) q = Math.Max(0, Math.Min(100, 2 * (rssi + 100)));
+                return new object[] { desc, rssi, q, ch };
+            }
+            return null;
+        } catch { return null; }
+        finally {
+            if (list != IntPtr.Zero) WlanFreeMemory(list);
+            if (h != IntPtr.Zero) WlanCloseHandle(h, IntPtr.Zero);
+        }
+    }
+}
+'@
+}
+
+$script:WifiProfileCache = @{ At = [DateTime]::MinValue; Name = '' }
+
+# Name of the Windows network profile of the Wi-Fi adapter (normally the Wi-Fi name); cached 30 s.
+function Get-NtWifiProfileName {
+    param([string[]]$Aliases)
+    $c = $script:WifiProfileCache
+    if (((Get-Date) - [DateTime]$c.At).TotalSeconds -lt 30) { return [string]$c.Name }
+    $c.At = Get-Date
+    $c.Name = ''
+    try {
+        foreach ($p in @(Get-NetConnectionProfile -ErrorAction Stop)) {
+            if ($Aliases -contains [string]$p.InterfaceAlias) { $c.Name = [string]$p.Name; break }
+        }
+    } catch { }
+    [string]$c.Name
+}
+
 # Current Wi-Fi connection via netsh. Returns a hashtable (empty when not on Wi-Fi).
+# Windows 11 24H2 and newer only give netsh the Wi-Fi details when Location is allowed. Without
+# it the signal and channel come from the WLAN API and the Wi-Fi name from the Windows network
+# profile; BSSID (access point), band details and nearby networks are then not available, and the
+# key LocationBlocked = 'yes' is set.
 function Get-NtWifiInfo {
     [CmdletBinding()]
     param()
     $wifi = @{}
     try {
-        $has = $false
+        $aliases = @()
         foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-            if ([string]$nic.NetworkInterfaceType -eq 'Wireless80211' -and [string]$nic.OperationalStatus -eq 'Up') { $has = $true }
+            if ([string]$nic.NetworkInterfaceType -eq 'Wireless80211' -and [string]$nic.OperationalStatus -eq 'Up') { $aliases += [string]$nic.Name }
         }
-        if (-not $has) { return $wifi }
-        $lines = @(& netsh.exe wlan show interfaces 2>$null)
+        if ($aliases.Count -eq 0) { return $wifi }
+        $lines = @(Invoke-NtNative 'netsh.exe' 'wlan show interfaces')
         foreach ($line in $lines) {
             if ($line -match '^\s+([A-Za-z][A-Za-z0-9 \(\)/\-]*?)\s*:\s*(\S.*)$') {
                 $key = $Matches[1].Trim()
                 if (-not $wifi.ContainsKey($key)) { $wifi[$key] = $Matches[2].Trim() }
             }
+        }
+        $hasSignal = (@($wifi.Values | Where-Object { [string]$_ -match '^\d{1,3}%$' }).Count -gt 0)
+        $hasSsid = ($wifi.ContainsKey('SSID') -and [string]$wifi['SSID'] -ne '')
+        if (-not $hasSignal -or -not $hasSsid) {
+            $blocked = ((@($lines) -join ' ') -match '(?i)location|plassering|posisjon|standort|ubicaci|emplacement')
+            $cur = $null
+            try { $cur = [NtWlanV1]::Current() } catch { }
+            if ($null -ne $cur) {
+                if (-not $hasSignal -and [int]$cur[2] -ge 0) { $wifi['Signal'] = ('{0}%' -f [int]$cur[2]); $wifi['Rssi'] = ('{0} dBm' -f [int]$cur[1]) }
+                if (-not $wifi.ContainsKey('Channel') -and [int]$cur[3] -gt 0) { $wifi['Channel'] = [string][int]$cur[3] }
+                if (-not $wifi.ContainsKey('State')) { $wifi['State'] = 'connected' }
+            }
+            if (-not $hasSsid) { $n = Get-NtWifiProfileName $aliases; if ($n -ne '') { $wifi['SSID'] = $n; $wifi['SsidFrom'] = 'network profile' } }
+            if ($blocked -or ($null -ne $cur -and -not $hasSsid)) { $wifi['LocationBlocked'] = 'yes' }
         }
     } catch { }
     $wifi

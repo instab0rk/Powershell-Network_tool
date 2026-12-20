@@ -26,7 +26,7 @@ function Update-NtSyslog {
     param([Parameter(Mandatory)]$State)
     if ($null -eq $State.Syslog) { $State.Syslog = @{ Worker = $null; Rs = $null; Sync = $null; Port = 0; Lines = (New-Object System.Collections.ArrayList); Told = @{}; Count = 0; Ver = 0 } }
     $sl = $State.Syslog
-    $want = ([bool]$State.Settings['SyslogEnabled'] -and -not [bool]$State.MonPaused)     # off while all monitoring is paused
+    $want = ([bool]$State.Settings['SyslogEnabled'] -and -not [bool]$State.MonPaused -and -not [bool]$State.PublicMode)     # off while paused and on public Wi-Fi
     $port = 514
     try { $port = [int]$State.Settings['SyslogPort'] } catch { }
     if ($null -ne $sl.Worker -and (-not $want -or $port -ne [int]$sl.Port)) { Stop-NtSyslog -State $State }
@@ -48,8 +48,10 @@ function Update-NtSyslog {
     foreach ($it in $items) {
         $p = ([string]$it).Split('|', 2)
         $src = $p[0]; $raw = $p[1]
-        # only from the local network
-        if ($src -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|f[cd]|fe80)') { continue }
+        # only from the router (anyone on the network could otherwise send fake log lines and
+        # alerts), plus the addresses in Settings -> ROUTER LOGS -> also accept from
+        $allow = @([string]$State.GwIP) + @((([string]$State.Settings['SyslogAllowFrom']) -split '[,; ]+') | Where-Object { $_ -ne '' })
+        if ($allow -notcontains $src) { $sl.Rejected = [int]$sl.Rejected + 1; $sl.LastRejected = $src; continue }
         $sev = 6; $msg = $raw.Trim()
         $m = [regex]::Match($msg, '^<(\d{1,3})>(.*)$', 'Singleline')
         if ($m.Success) { $sev = [int]$m.Groups[1].Value % 8; $msg = $m.Groups[2].Value.Trim() }
@@ -95,7 +97,7 @@ function Get-NtSyslogStatus {
     $sl = $State.Syslog
     if ($null -eq $sl -or $null -eq $sl.Sync) { return 'off (Settings -> ROUTER LOGS)' }
     if ($null -eq $sl.Worker) { return 'off' }
-    ('{0}, {1} message(s) this session' -f $sl.Sync.Status, $sl.Count)
+    ('{0}, {1} message(s) this session{2}' -f $sl.Sync.Status, $sl.Count, $(if ([int]$sl.Rejected -gt 0) { (', {0} ignored from other senders (last {1}; allow it in Settings -> ROUTER LOGS if it is yours)' -f [int]$sl.Rejected, $sl.LastRejected) } else { '' }))
 }
 
 # ============================================================================ latency spike hunter
@@ -240,6 +242,7 @@ function Set-NtRouterBookmark {
     param([Parameter(Mandatory)]$State, [string]$Url = '', [string]$Model = '', [string]$Note = $null)
     $r = Get-NtRouterBookmark -State $State
     $changed = $false
+    if ($Url -ne '' -and -not (Test-NtWebUrl $Url)) { $Url = '' }          # http(s) only
     if ($Url -ne '' -and $Url -ne $r.Url) { $r.Url = $Url; $changed = $true }
     if ($Model -ne '' -and $Model -ne $r.Model) { $r.Model = $Model; $changed = $true }
     if ($null -ne $Note -and $Note -ne $r.Note) { $r.Note = $Note; $changed = $true }
@@ -255,7 +258,7 @@ function Get-NtRouterAdminUrl {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
     $b = Get-NtRouterBookmark -State $State
-    if ($b.Url -ne '') { return $b.Url }
+    if ($b.Url -ne '' -and (Test-NtWebUrl $b.Url)) { return $b.Url }
     if ([string]$State.GwIP -ne '') { return ('http://{0}/' -f $State.GwIP) }
     ''
 }

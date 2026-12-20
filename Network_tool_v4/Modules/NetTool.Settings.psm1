@@ -87,6 +87,8 @@ function Get-NtDefaultSettings {
         DashboardEnabled = $false
         DashboardPort    = 8787
         DashboardKey     = ''
+        DashKeyV         = 0
+        SyslogAllowFrom  = ''
     }
 }
 
@@ -96,6 +98,9 @@ function Get-NtSettingsPath {
     if ($dir -eq '') { return '' }
     Join-Path $dir 'settings.json'
 }
+
+# Settings that are secrets: stored encrypted for this Windows user (DPAPI) in settings.json.
+$script:SecretKeys = @('DiscordWebhook', 'NtfyUrl', 'NtfyToken', 'MqttPassword', 'DashboardKey', 'PoeCommunity')
 
 # Loads settings.json over the defaults into $State.Settings. $Overrides: launch parameters.
 function Initialize-NtAppSettings {
@@ -123,6 +128,8 @@ function Initialize-NtAppSettings {
     if ($null -ne $o -and $null -eq $o.PSObject.Properties['ThemeV'] -and [string]$s['Theme'] -eq 'green') { $s['Theme'] = 'amber' }
     $s['ThemeV'] = 2
     foreach ($k in @($Overrides.Keys)) { $s[$k] = $Overrides[$k] }
+    # secrets: decrypt; older plain-text ones are encrypted at the next save
+    foreach ($k in $script:SecretKeys) { if ($s.Contains($k)) { $s[$k] = Unprotect-NtSecret ([string]$s[$k]) } }
     $State.Settings = $s
     $s
 }
@@ -135,7 +142,10 @@ function Save-NtAppSettings {
     try {
         $dir = Split-Path -Parent $f
         if (-not (Test-Path -LiteralPath $dir)) { [void](New-Item -ItemType Directory -Path $dir -Force) }
-        [System.IO.File]::WriteAllText($f, ([pscustomobject]$State.Settings | ConvertTo-Json -Depth 3))
+        $out = [ordered]@{}
+        foreach ($k in @($State.Settings.Keys)) { $out[$k] = $State.Settings[$k] }
+        foreach ($k in $script:SecretKeys) { if ($out.Contains($k)) { $out[$k] = Protect-NtSecret ([string]$out[$k]) } }
+        [System.IO.File]::WriteAllText($f, ([pscustomobject]$out | ConvertTo-Json -Depth 3))
     } catch { Write-NtLog -Level Error -Message ('Could not save settings: {0}' -f $_.Exception.Message) }
 }
 
@@ -217,6 +227,7 @@ $script:Spec = @(
     @{ Key = 'SyslogEnabled'; Label = 'Receive router logs (Windows may ask to allow it through the firewall)'; Type = 'bool' },
     @{ Key = 'SyslogPort'; Label = 'UDP port (514 is the standard)'; Type = 'int'; Min = 1; Max = 65535 },
     @{ Key = 'SyslogAlertLevel'; Label = 'Alert from level (0 emergency ... 3 error, 4 warning, 7 debug)'; Type = 'int'; Min = 0; Max = 7 },
+    @{ Key = 'SyslogAllowFrom'; Label = 'Accept logs from the router and also from (IP addresses, comma separated; others are ignored)'; Type = 'text'; Width = 260 },
     @{ Section = 'DEVICE GROUPS / LAG SPIKES' },
     @{ Key = 'MutedGroups'; Label = 'No join / leave alerts for these groups (comma separated, e.g. Guests, IoT)'; Type = 'text'; Width = 300 },
     @{ Key = 'SpikeAlerts'; Label = 'Alert when there are 5+ lag spikes within 10 minutes'; Type = 'bool' },

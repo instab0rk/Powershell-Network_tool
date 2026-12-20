@@ -109,9 +109,10 @@ try {
     $script:ShowEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\NetworkTool.LanTerminal.Show')
     # run as NetworkTool.exe: older unpacked versions are not needed any more (only one copy runs)
     $cacheNow = [string]$env:NETTOOL_APPCACHE
-    if ($script:ExePath -ne '' -and $cacheNow -ne '' -and (Test-Path -LiteralPath $cacheNow)) {
+    # (only inside the tool's own cache folder ...\NetworkTool\app - never anywhere else)
+    if ($script:ExePath -ne '' -and $cacheNow -ne '' -and (Test-Path -LiteralPath $cacheNow) -and (Split-Path -Parent $cacheNow) -match '\\NetworkTool\\app$') {
         foreach ($old in @(Get-ChildItem -LiteralPath (Split-Path -Parent $cacheNow) -Directory -ErrorAction SilentlyContinue)) {
-            if ($old.FullName -ne $cacheNow -and ((Get-Date) - $old.LastWriteTime).TotalMinutes -ge 2) { try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch { } }
+            if ($old.FullName -ne $cacheNow -and $old.Name -match '^[0-9a-f]{16}(\.tmp\d+)?$' -and ((Get-Date) - $old.LastWriteTime).TotalMinutes -ge 2) { try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch { } }
         }
     }
 } catch [System.UnauthorizedAccessException] {
@@ -122,14 +123,79 @@ try {
     }
 } catch { }
 
+# ------------------------------------------------------------------ splash
+# A small "starting..." window while the modules load (they take a few seconds); closed when the
+# main window is shown. NetworkTool.exe shows its own splash even earlier and this script only
+# updates and closes it.
+$script:Splash = $null
+$script:SplashExe = ('NetworkToolHost' -as [type])
+function Set-SplashText {
+    param([string]$Text)
+    try {
+        if ($null -ne $script:SplashExe) { [NetworkToolHost]::SetSplashText($Text); return }
+        if ($null -ne $script:Splash) { $script:Splash.Label.Text = $Text; $script:Splash.Form.Refresh(); [System.Windows.Forms.Application]::DoEvents() }
+    } catch { }
+}
+function Close-Splash {
+    try {
+        if ($null -ne $script:SplashExe) { [NetworkToolHost]::CloseSplash() }
+        if ($null -ne $script:Splash) { $script:Splash.Form.Close(); $script:Splash.Form.Dispose(); $script:Splash = $null }
+    } catch { }
+}
+if (-not $StartMinimized -and $null -eq $script:SplashExe) {
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        $spBack = [System.Drawing.Color]::FromArgb(12, 7, 0); $spText = [System.Drawing.Color]::FromArgb(255, 176, 0); $spSub = [System.Drawing.Color]::FromArgb(194, 127, 0)
+        $spForm = New-Object System.Windows.Forms.Form
+        $spForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $spForm.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $spForm.Size = New-Object System.Drawing.Size(460, 150)
+        $spForm.BackColor = $spBack
+        $spForm.ShowInTaskbar = $false
+        $spForm.TopMost = $true
+        $spForm.Add_Paint({ param($sender, $e) try { $pn = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 176, 0), 2); $e.Graphics.DrawRectangle($pn, 1, 1, ($sender.ClientSize.Width - 3), ($sender.ClientSize.Height - 3)); $pn.Dispose() } catch { } })
+        $spIcon = @(Get-ChildItem -LiteralPath (Join-Path $root 'Data') -Filter 'icon-*.ico' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)[0]
+        if ($null -ne $spIcon) {
+            try {
+                $pb = New-Object System.Windows.Forms.PictureBox
+                $pb.Image = (New-Object System.Drawing.Icon($spIcon.FullName, 64, 64)).ToBitmap()
+                $pb.SizeMode = [System.Windows.Forms.PictureBoxSizeMode]::Zoom
+                $pb.SetBounds(22, 40, 64, 64)
+                $spForm.Controls.Add($pb)
+            } catch { }
+        }
+        $spTitle = New-Object System.Windows.Forms.Label
+        $spTitle.Text = '> NETWORK_TOOL'
+        $spTitle.Font = New-Object System.Drawing.Font('Consolas', 16, [System.Drawing.FontStyle]::Bold)
+        $spTitle.ForeColor = $spText
+        $spTitle.AutoSize = $true
+        $spTitle.Location = New-Object System.Drawing.Point(104, 38)
+        $spLabel = New-Object System.Windows.Forms.Label
+        $spLabel.Text = 'starting...'
+        $spLabel.Font = New-Object System.Drawing.Font('Consolas', 9.5)
+        $spLabel.ForeColor = $spSub
+        $spLabel.AutoSize = $false
+        $spLabel.SetBounds(106, 76, 340, 40)
+        $spForm.Controls.AddRange(@($spTitle, $spLabel))
+        $spForm.Show()
+        $spForm.Refresh()
+        $script:Splash = @{ Form = $spForm; Label = $spLabel }
+    } catch { $script:Splash = $null }
+}
+
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
+$modNo = 0
 foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
-    if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
+    $modNo++
+    Set-SplashText ('loading {0} ({1} of 35)...' -f $m.ToLower(), $modNo)
+    if (-not (Test-Path -LiteralPath $p)) { Close-Splash; throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
     } catch {
+        Close-Splash
         throw ("Could not load {0}: {1}`nIf the files came from a download, run:  Get-ChildItem -Recurse '{2}' | Unblock-File" -f $p, $_.Exception.Message, $appDir)
     }
 }
@@ -157,6 +223,7 @@ try { $gfx = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:DpiSca
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 # ------------------------------------------------------------------ state
+Set-SplashText 'reading settings and history...'
 $State = New-NtState -Interval $Interval -ProbeHost $ProbeHost
 $State.Runspaces = @{
     Scan    = (New-NtRunspace)
@@ -209,6 +276,7 @@ $script:NextBt = (Get-Date).AddMinutes(1)
 $script:NextPoe = (Get-Date).AddMinutes(1)
 $script:PoeJob = $null
 $script:LastArpGuard = [DateTime]::MinValue
+$script:LocTold = $false
 $script:NetIdNext = (Get-Date).AddSeconds(20)
 $script:NetIdForce = $false
 $script:NetIdPending = $false
@@ -253,6 +321,7 @@ $script:OuiTried = $false
 Write-NtLog ('Network tool started (PowerShell {0}, root {1})' -f $PSVersionTable.PSVersion, $root)
 
 # ------------------------------------------------------------------ form
+Set-SplashText 'building the window...'
 $cBack = Get-NtColor 'Back'
 $cNode = Get-NtColor 'Node'
 $cText = Get-NtColor 'Text'
@@ -1000,8 +1069,10 @@ function Set-PublicMode {
     if ($On -eq $script:PublicMode -and $Why -eq $script:PublicWhy) { return }
     $was = $script:PublicMode
     $script:PublicMode = $On
+    $State.PublicMode = $On
     $script:PublicWhy = $Why
     Sync-Paused
+    try { Sync-NtDashboard -State $State } catch { }
     if ($On -and -not $was) {
         Add-NtAlert -State $State -Level 'info' -Text ('Public Wi-Fi mode on ({0}): no scanning of other devices here. Ctrl+L -> "public" switches it off for this network.' -f $Why)
         try { Set-NtAssistantSay -State $State -Text ('Public Wi-Fi ({0})! I will keep my scanners to myself here and only watch our own connection.' -f $Why) -Mood 'normal' } catch { }
@@ -1223,6 +1294,7 @@ function Invoke-PauseSweep {
 # (Settings: MonitoredNetworks, kept between sessions). Networks that already had data from
 # earlier versions count as started.
 $script:GateKey = $null
+$script:PendingIntent = ''
 function Get-NetKeyList {
     param([string]$Name)
     $raw = [string]$State.Settings[$Name]
@@ -1261,7 +1333,11 @@ function Get-CurrentNetKey {
 function Set-NetworkPauseMemory {
     param([bool]$Paused)
     $k = Get-CurrentNetKey
-    if ($k -eq '') { return }
+    if ($k -eq '') {
+        # network not identified yet: remember what you chose and apply it as soon as it is
+        $script:PendingIntent = $(if ($Paused) { 'pause' } else { 'start' })
+        return
+    }
     $pausedList = @(Get-NetKeyList 'PausedNetworks')
     if ($Paused) {
         if ($pausedList -notcontains $k) { Set-NetKeyList 'PausedNetworks' (@($pausedList) + $k); Write-NtLog ('Monitoring paused for {0} (remembered)' -f $k) }
@@ -1307,6 +1383,15 @@ function Update-MonitorGate {
     if ($k -eq '' -or $k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|' -or $k -eq [string]$script:GateKey) { return }
     $script:GateKey = $k
     $nm = Get-GateNetName $Id
+    if ($script:PendingIntent -ne '') {
+        # you pressed start / pause before the network was identified: that choice counts
+        $want = $script:PendingIntent
+        $script:PendingIntent = ''
+        Set-NetworkPauseMemory -Paused ($want -eq 'pause')
+        if (($want -eq 'pause') -ne [bool]$script:UserPaused) { Set-MonitoringPaused ($want -eq 'pause') -ByUser $false }
+        Write-NtLog ('{0}: your {1} from before the network was identified is remembered' -f $nm, $want)
+        return
+    }
     if (@(Get-NetKeyList 'PausedNetworks') -contains $k) {
         if (-not $script:UserPaused) { Set-MonitoringPaused $true -Reason ('{0}: monitoring stays paused here, as you left it. Press start in APP USAGE to monitor this network.' -f $nm) -ByUser $false }
         else { Add-NtAlert -State $State -Level 'info' -Text ('{0}: monitoring is paused here, as you left it' -f $nm) }
@@ -1880,7 +1965,7 @@ $miRouter = $trayMenu.Items.Add('Router admin page')
 $miPinned = New-Object System.Windows.Forms.ToolStripMenuItem('Pinned')
 [void]$trayMenu.Items.Add($miPinned)
 [void]$trayMenu.Items.Add('-')
-$miRouter.Add_Click({ try { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } } catch { Write-GuiError 'Router admin page' $_ } })
+$miRouter.Add_Click({ try { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { [void](Open-NtWebUrl $u) } } catch { Write-GuiError 'Router admin page' $_ } })
 $trayMenu.Add_Opening({
     try {
         $miPinned.DropDownItems.Clear()
@@ -2529,7 +2614,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2576,11 +2661,12 @@ function Invoke-PaletteEntry {
                 'folder' { $mon.Health.Folder.PerformClick() }
                 'tray'   { Hide-ToTray }
                 'admin'  { & $State.Tools.OnRestartAdmin }
-                'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } }
+                'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { [void](Open-NtWebUrl $u) } }
                 'pausemon' { Set-MonitoringPaused (-not $script:UserPaused) }
                 'public' { Switch-PublicModeHere }
                 'forgetnet' { Remove-KnownMonitorNetwork }
                 'knownnets' { Show-KnownNetworks }
+                'location' { Start-Process 'ms-settings:privacy-location' }
             }
         }
     }
@@ -3258,6 +3344,16 @@ $timer.Add_Tick({
         try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
         try { Invoke-PauseSweep } catch { }
+        if (-not $script:LocTold) {
+            try {
+                $wi = $State.Mon.Wifi.Info
+                if ($null -ne $wi -and $wi -is [hashtable] -and [string]$wi['LocationBlocked'] -eq 'yes') {
+                    $script:LocTold = $true
+                    Add-NtAlert -State $State -Level 'warn' -Text ('Windows hides Wi-Fi details from apps without Location permission. The tool uses the signal from the WLAN API and the Wi-Fi name from the network profile ("{0}"); access point (BSSID), roaming, nearby networks and the evil-twin check need Location. Ctrl+L -> "location settings" to allow it.' -f [string]$wi['SSID'])
+                    try { Set-NtAssistantSay -State $State -Text 'Windows is hiding the Wi-Fi details from me. Turn on Location (Settings -> Privacy & security -> Location, also for desktop apps) and I can see the access points again.' -Mood 'normal' -HoldMs 15000 } catch { }
+                }
+            } catch { }
+        }
         try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
         try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
         try { Test-RebuildNeeded } catch { }
@@ -3461,6 +3557,8 @@ $timer.Add_Tick({
 })
 
 $form.Add_Shown({
+    Close-Splash
+    try { $form.Activate() } catch { }
     # The timer drives everything (it also collects the scan result), so it starts first and every
     # other startup step runs on its own: one failing step can no longer freeze the tool.
     try { $timer.Start() } catch { Write-GuiError 'Startup: timer' $_ }

@@ -1396,7 +1396,7 @@ function Invoke-NtWifiSample {
     } catch { }
     $nets = @()
     if ($Networks) {
-        try { $nets = @(ConvertFrom-NtNetshNetworks -Lines @(& netsh.exe wlan show networks mode=bssid 2>$null)) } catch { }
+        try { $nets = @(ConvertFrom-NtNetshNetworks -Lines @(Invoke-NtNative 'netsh.exe' 'wlan show networks mode=bssid')) } catch { }
     }
     [pscustomobject]@{ Info = $info; Networks = $nets; Scanned = $Networks; Time = (Get-Date); Links = $links; Radio = $radio }
 }
@@ -1426,7 +1426,7 @@ function Get-NtLinkStatus {
     $radio = $RadioState
     if (-not $Quick) {
         $wlanLines = @()
-        try { $wlanLines = @(& netsh.exe wlan show interfaces 2>$null) } catch { }
+        try { $wlanLines = @(Invoke-NtNative 'netsh.exe' 'wlan show interfaces') } catch { }
         $radio = Get-NtWifiRadio -Lines $wlanLines
     }
 

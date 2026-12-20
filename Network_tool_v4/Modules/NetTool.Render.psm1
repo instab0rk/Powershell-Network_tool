@@ -842,6 +842,7 @@ public class NtSelfStatsV4 {
 }
 
 $script:AppUse = $null
+$script:AppUseFonts = $null
 $script:AppUsePaused = $false
 $script:AppUseToggle = $null
 $script:AppUseBtn = New-Object System.Drawing.Rectangle(158, 8, 22, 18)    # pause / resume button, design coordinates
@@ -908,8 +909,9 @@ function Invoke-NtDrawAppUsage {
     $bN = New-Object System.Drawing.SolidBrush((Get-NtColor 'Node'))
     $bUp = New-Object System.Drawing.SolidBrush((Get-NtColor 'Gw'))
     $bBad = New-Object System.Drawing.SolidBrush((Get-NtColor 'Bad'))
-    $f = New-NtThemeFont 8.5
-    $fb = New-NtThemeFont 8 $true
+    if ($null -eq $script:AppUseFonts -or [string]$script:AppUseFonts.Name -ne [string](Get-NtFontName)) { $script:AppUseFonts = @{ Name = [string](Get-NtFontName); F = (New-NtThemeFont 8.5); B = (New-NtThemeFont 8 $true) } }
+    $f = $script:AppUseFonts.F
+    $fb = $script:AppUseFonts.B
     try {
         $g.FillRectangle($bN, 4, 6, ($Width - 10), ($Height - 14))
         $g.DrawRectangle($pen, 4, 6, ($Width - 10), ($Height - 14))

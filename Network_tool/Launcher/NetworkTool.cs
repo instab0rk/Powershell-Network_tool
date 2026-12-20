@@ -1,11 +1,11 @@
-// NetworkTool.exe - the Network tool as one program. Build it with Build-Exe.ps1, which packs
+// NETWORK_TOOL.exe - the Network tool as one program. Build it with Build-Exe.ps1, which packs
 // Network_tool.ps1, the Modules folder and speed-servers.json into the exe.
 //
 // At start the packed files are unpacked once to %LOCALAPPDATA%\NetworkTool\app\<version> and the
 // script runs inside this process (Windows PowerShell 5.1 engine, no powershell.exe, no console).
 // Data, Libs and settings are read from the folder the exe is in, so with the exe next to
 // Network_tool.ps1 the exe and the script share the same Data folder. Arguments are passed on,
-// e.g.  NetworkTool.exe -StartMinimized   or   NetworkTool.exe -Interval 15
+// e.g.  NETWORK_TOOL.exe -StartMinimized   or   NETWORK_TOOL.exe -Interval 15
 // ASCII only.
 using System;
 using System.Collections.Generic;

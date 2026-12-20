@@ -3,7 +3,7 @@
 A Windows tool, written in PowerShell with a WinForms interface, that gives you an overview of the network your PC is connected to: which devices are on it, how healthy the connection is, and where the weak spots are.
 
 > [!WARNING]
-> **Running `NetworkTool.exe` bypasses PowerShell's execution policy for that process.** The exe hosts the PowerShell engine itself and runs the script code directly, so execution policy settings (for example `AllSigned` or `RemoteSigned`) are not applied to it. Only run the exe if you have read and trust the code it is built from.
+> **Running `NETWORK_TOOL.exe` bypasses PowerShell's execution policy for that process.** The exe hosts the PowerShell engine itself and runs the script code directly, so execution policy settings (for example `AllSigned` or `RemoteSigned`) are not applied to it. Only run the exe if you have read and trust the code it is built from.
 
 ## Please read first
 
@@ -36,6 +36,9 @@ Mostly built on standard Windows and PowerShell commands:
 <img width="2025" height="1066" alt="Network tool screenshot" src="https://github.com/user-attachments/assets/622216a7-9765-423e-96d8-e129caeee788" />
 
 ### Navigation
+
+- The tabs are grouped in framed boxes: NETWORK (Topology, LAN details, Device timeline), MONITORING (Health, Events, Ping graph, Path, Wi-Fi), TESTS AND SECURITY (Speed + loss test, Security), TOOLS (Tools, Quick commands, Terminal, Browser) and THIS APP (App connections, Settings, Log).
+- Settings are sorted into categories on the left: General, Window and look, Notifications, Security, Monitoring, Integrations and Updates. Ctrl+L finds any setting and opens its category.
 
 - **Ctrl+L** opens a Spotlight-style search for tabs, tools, settings and actions.
 - Browser-like back and forward navigation between views.
@@ -127,6 +130,27 @@ On smaller screens, under about 1700 × 1000 logical pixels, the layout turns co
 
 On the first start the tool asks once whether to show Windows notifications (pop-ups) for alerts, and remembers the answer. Everything about notifications is in Settings → NOTIFICATIONS: pop-ups and their minimum level, quiet hours, which kinds of alerts you get, port-watch, lag-spike and VPN alerts, and the weekly and daily summaries. Phone notifications (Discord, ntfy) are under NOTIFICATIONS: PHONE.
 
+## Folder structure
+
+```
+Network_tool.ps1        start of the program: start-up, single instance, splash, loading the modules
+Build-Exe.ps1           builds NETWORK_TOOL.exe
+Launcher\               the C# source of NETWORK_TOOL.exe
+speed-servers.json      speed test servers
+Modules\
+  App\                  the main program, in parts (01-State ... 14-Lifecycle), run in order
+  Core\                 basics: helpers, data models, theme, drawing, layout, settings, app icon
+  Network\              discovery, names, live pings, device info, monitoring, checks, speed, watches
+  Security\             security audit, intel lists and the Security tab
+  Tools\                Tools tab and its engines, terminal, browser, web views, updates
+  Tabs\                 LAN details, speed, monitoring, events, connections, ping graph, AIKO
+  Services\             notifications, phone dashboard, MQTT
+Data\                   your settings, history and lists (never in Git)
+Libs\                   downloaded WebView2 components (never in Git)
+```
+
+The parts in `Modules\App` are dot-sourced by `Network_tool.ps1`, so they share one scope, like a single script. The modules in the other folders are normal PowerShell modules.
+
 ## Requirements
 
 - Windows 10 or 11 with Windows PowerShell 5.1 (built into Windows). PowerShell 7 and macOS/Linux are not supported.
@@ -154,7 +178,7 @@ Depending on your execution policy, you may need to allow the script to run.
 .\Build-Exe.ps1
 ```
 
-This builds `NetworkTool.exe`, which you can pin to the taskbar. See the warning at the top about execution policy. The exe unpacks the code to `%LOCALAPPDATA%\NetworkTool\app` and checks those files every time it starts.
+This builds `NETWORK_TOOL.exe`, which you can pin to the taskbar. See the warning at the top about execution policy. The exe unpacks the code to `%LOCALAPPDATA%\NetworkTool\app` and checks those files every time it starts.
 
 The tool's built-in C# helpers are compiled once and kept in `%LOCALAPPDATA%\NetworkTool\typecache`, so later starts are faster. A changed helper gets a new file. When the tool runs as administrator it compiles them in memory instead, because an elevated process should not load DLLs from a folder the user can write to. The file can be deleted at any time.
 
@@ -162,11 +186,11 @@ The exe is built on your own PC; no prebuilt exe is published.
 
 ### Code signing (your own certificate)
 
-`Build-Exe.ps1` signs `NetworkTool.exe` with a self-signed code-signing certificate that it creates for your Windows user on that PC.
+`Build-Exe.ps1` signs `NETWORK_TOOL.exe` with a self-signed code-signing certificate that it creates for your Windows user on that PC.
 
 - **First build:** the certificate "Network tool local build (user@PC)" is created, valid for 5 years, with a private key that cannot be exported. Windows asks once whether to install (trust) it, for your user only. Answer **Yes**.
 - **Later builds,** including the automatic rebuild after an update, reuse the same certificate. The automatic rebuild never creates a certificate or asks anything; on a PC without one, the exe is built unsigned and still works.
-- **Check it:** right-click `NetworkTool.exe` → Properties → Digital Signatures, or run `Get-AuthenticodeSignature .\NetworkTool.exe`.
+- **Check it:** right-click `NETWORK_TOOL.exe` → Properties → Digital Signatures, or run `Get-AuthenticodeSignature .\NETWORK_TOOL.exe`.
 - **Build without signing:** `.\Build-Exe.ps1 -NoSign`
 
 What signing does and does not mean:

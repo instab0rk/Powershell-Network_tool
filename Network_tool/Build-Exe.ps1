@@ -1,7 +1,7 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds NetworkTool.exe: the Network tool as one program (Network_tool.ps1, Modules and
+    Builds NETWORK_TOOL.exe: the Network tool as one program (Network_tool.ps1, Modules and
     speed-servers.json packed inside), with the tool's own icon.
 
 .DESCRIPTION
@@ -9,9 +9,9 @@
     - draws the icon in the tool's current colour theme
     - compiles Launcher\NetworkTool.cs with the C# compiler that comes with Windows (.NET 4)
       against this machine's Windows PowerShell 5.1 engine
-    - writes NetworkTool.exe to -OutDir (default: this folder, next to Network_tool.ps1)
+    - writes NETWORK_TOOL.exe to -OutDir (default: this folder, next to Network_tool.ps1)
     - adds "Network tool" to the Start menu (skip with -NoStartMenu)
-    - signs NetworkTool.exe with a code-signing certificate of your own (skip with -NoSign):
+    - signs NETWORK_TOOL.exe with a code-signing certificate of your own (skip with -NoSign):
       the first build creates one for your Windows user on this PC ("Network tool local build",
       private key not exportable) and trusts it for your user only - Windows asks once whether
       to install it; answer Yes. Later builds (also the ones after an update) reuse it.
@@ -41,7 +41,7 @@ $root = $PSScriptRoot
 if ($OutDir -eq '') { $OutDir = $root }
 if (-not (Test-Path -LiteralPath $OutDir)) { [void](New-Item -ItemType Directory -Path $OutDir -Force) }
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
-$exe = Join-Path $OutDir 'NetworkTool.exe'
+$exe = Join-Path $OutDir 'NETWORK_TOOL.exe'
 $src = Join-Path $root 'Launcher\NetworkTool.cs'
 if (-not (Test-Path -LiteralPath $src)) { throw "Missing $src" }
 
@@ -120,8 +120,8 @@ try {
     Write-Host ('Packed:   {0} files ({1:N0} KB)' -f $nFiles, ((Get-Item -LiteralPath $zip).Length / 1KB))
 
     # 2. icon in the current theme
-    Import-Module (Join-Path $root 'Modules\NetTool.Theme.psm1') -DisableNameChecking
-    Import-Module (Join-Path $root 'Modules\NetTool.AppIcon.psm1') -DisableNameChecking
+    Import-Module (Join-Path $root 'Modules\Core\NetTool.Theme.psm1') -DisableNameChecking
+    Import-Module (Join-Path $root 'Modules\Core\NetTool.AppIcon.psm1') -DisableNameChecking
     $pal = Get-NtPalette
     $ico = Join-Path $build 'NetworkTool.ico'
     [void](New-NtAppIconFile -Path $ico -Back $pal['Back'] -Line $pal['Line'] -Text $pal['Text'] -Hi $pal['Hi'])
@@ -132,10 +132,10 @@ try {
     if (-not (Test-Path -LiteralPath $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
     if (-not (Test-Path -LiteralPath $csc)) { throw 'The .NET Framework 4 C# compiler (csc.exe) was not found.' }
     $sma = [System.Management.Automation.PSObject].Assembly.Location
-    $tmpExe = Join-Path $build 'NetworkTool.exe'
+    $tmpExe = Join-Path $build 'NETWORK_TOOL.exe'
     $out = & $csc /nologo /target:winexe /optimize+ /platform:anycpu ('/win32icon:' + $ico) ('/resource:' + $zip + ',NetworkTool.payload.zip') `
         ('/reference:' + $sma) /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /reference:System.IO.Compression.dll /reference:System.Core.dll ('/out:' + $tmpExe) $src 2>&1
-    if ($LASTEXITCODE -ne 0) { $out | ForEach-Object { Write-Host $_ }; throw 'Compiling NetworkTool.exe failed.' }
+    if ($LASTEXITCODE -ne 0) { $out | ForEach-Object { Write-Host $_ }; throw 'Compiling NETWORK_TOOL.exe failed.' }
 
     # 3b. sign with this user's own code-signing certificate
     if (-not $NoSign) {
@@ -161,5 +161,11 @@ try {
 }
 
 Write-Host ''
-Write-Host 'Done. Start NetworkTool.exe (or "Network tool" in the Start menu), then right-click its taskbar'
+# the exe used to be called NetworkTool.exe: remove that old copy when it is not running
+$oldExe = Join-Path $OutDir 'NetworkTool.exe'
+if (Test-Path -LiteralPath $oldExe) {
+    try { Remove-Item -LiteralPath $oldExe -Force -ErrorAction Stop; Write-Host 'Removed:  the old NetworkTool.exe (the exe is now called NETWORK_TOOL.exe)' }
+    catch { Write-Host 'Note:     the old NetworkTool.exe is still running or locked; delete it later (the exe is now called NETWORK_TOOL.exe)' }
+}
+Write-Host 'Done. Start NETWORK_TOOL.exe (or "Network tool" in the Start menu), then right-click its taskbar'
 Write-Host 'button -> Pin to taskbar. .\Network_tool.ps1 still works and is the same tool with the same data.'

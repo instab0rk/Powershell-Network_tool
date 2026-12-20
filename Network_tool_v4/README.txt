@@ -921,10 +921,12 @@ NEW NETWORKS START PAUSED
   starts paused: nothing is scanned, pinged or looked up there. AIKO and an alert tell you; press
   the start button in APP USAGE (top right) to monitor that network. From then on it is
   remembered between sessions (Data\settings.json, MonitoredNetworks) and monitoring starts by
-  itself whenever you are on it again. Moving from a new network back to a known one starts
-  monitoring again; a pause you made yourself stays until you press start.
+  itself whenever you are on it again.
+  Pause and start are remembered per network (also between sessions): pause on network A, move
+  to network B where monitoring was started -> it runs there; come back to A -> it is paused
+  again, until you press start on A. (Data\settings.json: MonitoredNetworks, PausedNetworks)
   Networks that already had data from earlier versions count as known. Ctrl+L -> "forget this
-  network" makes it start paused again next time. Switch the whole thing off in Settings ->
+  network" makes it count as new again (starts paused, nothing remembered). Switch the whole thing off in Settings ->
   NEW NETWORKS.
   This is checked the moment the network changes, before anything is scanned: switching from a
   monitored network to a new one pauses at once (running scans are stopped) and nothing is

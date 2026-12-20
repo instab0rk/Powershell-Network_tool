@@ -83,6 +83,7 @@ function Get-NtDefaultSettings {
         RebuildReminder  = $true
         AskOnNewNetwork  = $true
         MonitoredNetworks = ''
+        PausedNetworks   = ''
         DashboardEnabled = $false
         DashboardPort    = 8787
         DashboardKey     = ''
@@ -200,7 +201,7 @@ $script:Spec = @(
     @{ Key = 'PortWatchAlerts'; Label = 'Alert when a known device opens a new port (e.g. a camera suddenly offers Telnet)'; Type = 'bool' },
     @{ Key = 'VpnWatch'; Label = 'Show VPN status and country in the status bar, alert when the VPN connects / drops'; Type = 'bool' },
     @{ Section = 'NEW NETWORKS' },
-    @{ Key = 'AskOnNewNetwork'; Label = 'Start paused on networks the tool has not monitored before (press start once to remember a network)'; Type = 'bool' },
+    @{ Key = 'AskOnNewNetwork'; Label = 'Start paused on networks the tool has not monitored before (press start once to remember a network; a pause is remembered per network too)'; Type = 'bool' },
     @{ Section = 'NETWORKTOOL.EXE' },
     @{ Key = 'RebuildReminder'; Label = 'Remind me to run Build-Exe.ps1 when the code is newer than NetworkTool.exe'; Type = 'bool' },
     @{ Section = 'PUBLIC WI-FI MODE (hotel, cafe, airport: no scanning of other people''s devices)' },

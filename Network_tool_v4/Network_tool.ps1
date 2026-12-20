@@ -1155,10 +1155,11 @@ function Close-AppConnections {
 }
 function Set-MonitoringPaused {
     param([bool]$Paused, [string]$Reason = '', [bool]$ByUser = $true, [bool]$Quiet = $false)
-    if ($Paused -eq $script:UserPaused) { if ($Paused -and $ByUser) { $script:ManualPause = $true }; return }
+    # pressed by you: remembered for this network (paused here / monitored here), also next session
+    if ($ByUser) { if ($Paused) { Set-NetworkPauseMemory -Paused $true } else { Set-NetworkPauseMemory -Paused $false } }
+    if ($Paused -eq $script:UserPaused) { return }
     $script:UserPaused = $Paused
     $State.MonPaused = $Paused
-    $script:ManualPause = ($Paused -and $ByUser)
     if ($Paused) {
         $script:UserPausedAt = Get-Date
         $script:PauseSweepAt = (Get-Date).AddSeconds(5)
@@ -1173,9 +1174,6 @@ function Set-MonitoringPaused {
         try { if (($to - $from).TotalSeconds -ge 60) { Register-NtSleep -State $State -From $from -To $to } } catch { }
         [void](Close-NtHttpPool -Paused $false)            # normal keep-alive again
         if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) } else { try { Start-Scan $true } catch { } }
-        # started by you on this network: remember it, next time monitoring starts by itself here
-        if ($ByUser) { Add-KnownMonitorNetwork }
-        $script:GatePaused = $false
         Add-NtAlert -State $State -Level 'info' -Text $(if ($Reason -ne '') { $Reason } else { ('Monitoring {0}' -f $(if (($to - $from).TotalSeconds -ge 60) { 'resumed after ' + (Format-NtDuration ([int]($to - $from).TotalSeconds)) } else { 'started' })) })
     }
     # web test tabs keep loading (ads, live widgets): closed while paused
@@ -1213,13 +1211,22 @@ function Invoke-PauseSweep {
 # paused (nothing is scanned or pinged) until you press start; that network is then remembered
 # (Settings: MonitoredNetworks, kept between sessions). Networks that already had data from
 # earlier versions count as started.
-$script:GatePaused = $false
 $script:GateKey = $null
-$script:ManualPause = $false
+function Get-NetKeyList {
+    param([string]$Name)
+    $raw = [string]$State.Settings[$Name]
+    if ($raw -eq '') { return @() }
+    # (Windows PowerShell 5.1 returns a JSON array as one object: unroll it)
+    try { return @(($raw | ConvertFrom-Json) | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' }) } catch { return @() }
+}
+function Set-NetKeyList {
+    param([string]$Name, [string[]]$Keys)
+    $State.Settings[$Name] = (ConvertTo-Json -InputObject @($Keys | Where-Object { $_ -ne '' } | Select-Object -Unique) -Compress)
+    try { Save-NtAppSettings -State $State } catch { }
+}
 function Get-KnownMonitorNetworks {
-    $raw = [string]$State.Settings['MonitoredNetworks']
-    if ($raw -eq '') {
-        # first run of this version: every network that already has a data folder was monitored
+    if ([string]$State.Settings['MonitoredNetworks'] -eq '') {
+        # first run of this version: every network that already has a device list was monitored
         $keys = @()
         try {
             foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path ([string]$State.Mon.RootDir) 'Networks') -Directory -ErrorAction SilentlyContinue)) {
@@ -1227,29 +1234,38 @@ function Get-KnownMonitorNetworks {
                 try { $o = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'network.json')) | ConvertFrom-Json; $k = Get-NtNetworkKey @{ Kind = [string]$o.Kind; Ssid = [string]$o.Ssid; GwMac = [string]$o.GwMac }; if ($k -ne '' -and $k -ne 'Wi-Fi|' -and $k -ne 'Ethernet|') { $keys += $k } } catch { }
             }
         } catch { }
-        $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @($keys) -Compress)
-        try { Save-NtAppSettings -State $State } catch { }
+        Set-NetKeyList 'MonitoredNetworks' $keys
         return @($keys)
     }
-    # (Windows PowerShell 5.1 returns a JSON array as one object: unroll it)
-    try { return @(($raw | ConvertFrom-Json) | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' }) } catch { return @() }
+    @(Get-NetKeyList 'MonitoredNetworks')
 }
-function Add-KnownMonitorNetwork {
+function Get-CurrentNetKey {
     $k = [string]$script:GateKey
-    if ($k -eq '') { try { $k = Get-NtNetworkKey $State.Mon.Network } catch { } }
-    if ($k -eq '' -or $k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|') { return }
-    $list = @(Get-KnownMonitorNetworks)
-    if ($list -contains $k) { return }
-    $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @($list + $k) -Compress)
-    try { Save-NtAppSettings -State $State } catch { }
-    Write-NtLog ('Monitoring remembered for {0}' -f $k)
+    if ($k -eq '') { try { $k = [string](Get-NtNetworkKey $State.Mon.Network) } catch { } }
+    if ($k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|') { $k = '' }
+    $k
+}
+# Remembers your start / pause for the current network: start -> monitored here (and not paused);
+# pause -> paused here (stays paused whenever you come back, until you press start here).
+function Set-NetworkPauseMemory {
+    param([bool]$Paused)
+    $k = Get-CurrentNetKey
+    if ($k -eq '') { return }
+    $pausedList = @(Get-NetKeyList 'PausedNetworks')
+    if ($Paused) {
+        if ($pausedList -notcontains $k) { Set-NetKeyList 'PausedNetworks' (@($pausedList) + $k); Write-NtLog ('Monitoring paused for {0} (remembered)' -f $k) }
+    } else {
+        if ($pausedList -contains $k) { Set-NetKeyList 'PausedNetworks' @($pausedList | Where-Object { $_ -ne $k }) }
+        $known = @(Get-KnownMonitorNetworks)
+        if ($known -notcontains $k) { Set-NetKeyList 'MonitoredNetworks' (@($known) + $k); Write-NtLog ('Monitoring remembered for {0}' -f $k) }
+    }
 }
 function Remove-KnownMonitorNetwork {
-    $k = [string]$script:GateKey
+    $k = Get-CurrentNetKey
     if ($k -eq '') { return }
-    $State.Settings['MonitoredNetworks'] = (ConvertTo-Json -InputObject @(@(Get-KnownMonitorNetworks) | Where-Object { $_ -ne $k }) -Compress)
-    try { Save-NtAppSettings -State $State } catch { }
-    Add-NtAlert -State $State -Level 'info' -Text ('This network is forgotten: next time on it, monitoring starts paused ({0})' -f $k)
+    Set-NetKeyList 'MonitoredNetworks' @(Get-KnownMonitorNetworks | Where-Object { $_ -ne $k })
+    Set-NetKeyList 'PausedNetworks' @(Get-NetKeyList 'PausedNetworks' | Where-Object { $_ -ne $k })
+    Add-NtAlert -State $State -Level 'info' -Text ('This network is forgotten: next time on it, monitoring starts paused as on a new network ({0})' -f $k)
 }
 function Get-GateNetName {
     param($Id)
@@ -1257,39 +1273,43 @@ function Get-GateNetName {
     if ([string]$Id.Kind -eq 'Wi-Fi') { return ('Wi-Fi "{0}"' -f $Id.Ssid) }
     ('the wired network (router {0})' -f $Id.GwIP)
 }
-# At start: is this a network where monitoring was started before? If the network cannot be told
-# yet (Wi-Fi name not known), the tool waits paused and decides as soon as it knows.
+# At start: what did you choose on this network last time? If the network cannot be told yet
+# (Wi-Fi name not known), the tool waits paused and decides as soon as it knows.
 function Initialize-MonitorGate {
-    if (-not [bool]$State.Settings['AskOnNewNetwork']) { return }
     $id = $null
     try { $id = Get-NtNetworkIdentity } catch { }
     if ($null -ne $id -and -not [bool]$id.Pending) { Update-MonitorGate $id; return }
-    $script:GatePaused = $true
+    if ($null -eq $id) { return }
     $script:UserPaused = $true; $State.MonPaused = $true; $script:UserPausedAt = Get-Date
     Sync-Paused; Set-NtAppUsageToggle -Paused $true
     $script:NetIdForce = $true
     Write-NtLog 'Start: network not identified yet - monitoring waits until it is'
 }
 
-# Called whenever the current network is identified. $Id: from Get-NtNetworkIdentity, or $null.
+# Called whenever the current network is identified ($Id from Get-NtNetworkIdentity). Monitoring
+# follows the network: paused where you paused it, running where you started it, and paused on
+# networks you never started it on (Settings -> NEW NETWORKS).
 function Update-MonitorGate {
     param($Id)
-    if (-not [bool]$State.Settings['AskOnNewNetwork']) {
-        if ($script:GatePaused) { $script:GatePaused = $false; Set-MonitoringPaused $false -Reason 'Monitoring started' -ByUser $false }
-        return
-    }
     if ($null -eq $Id -or [bool]$Id.Pending) { return }
     $k = Get-NtNetworkKey $Id
-    if ($k -eq '' -or $k -eq [string]$script:GateKey) { return }
+    if ($k -eq '' -or $k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|' -or $k -eq [string]$script:GateKey) { return }
     $script:GateKey = $k
-    if (@(Get-KnownMonitorNetworks) -contains $k) {
-        if ($script:GatePaused -and -not $script:ManualPause) { $script:GatePaused = $false; Set-MonitoringPaused $false -Reason ('Known network ({0}): monitoring started' -f (Get-GateNetName $Id)) -ByUser $false }
+    $nm = Get-GateNetName $Id
+    if (@(Get-NetKeyList 'PausedNetworks') -contains $k) {
+        if (-not $script:UserPaused) { Set-MonitoringPaused $true -Reason ('{0}: monitoring stays paused here, as you left it. Press start in APP USAGE to monitor this network.' -f $nm) -ByUser $false }
+        else { Add-NtAlert -State $State -Level 'info' -Text ('{0}: monitoring is paused here, as you left it' -f $nm) }
         return
     }
-    $nm = Get-GateNetName $Id
-    if ($script:UserPaused) { if (-not $script:ManualPause) { $script:GatePaused = $true }; return }
-    $script:GatePaused = $true
-    Set-MonitoringPaused $true -Reason ('New network ({0}): monitoring is not started here yet. Press the start button in APP USAGE (top right) to monitor it - the tool then remembers this network.' -f $nm) -ByUser $false
+    if ((@(Get-KnownMonitorNetworks) -contains $k) -or -not [bool]$State.Settings['AskOnNewNetwork']) {
+        if ($script:UserPaused) { Set-MonitoringPaused $false -Reason ('{0}: monitoring continues (you started it on this network)' -f $nm) -ByUser $false }
+        return
+    }
+    if (-not $script:UserPaused) {
+        Set-MonitoringPaused $true -Reason ('New network ({0}): monitoring is not started here yet. Press the start button in APP USAGE (top right) to monitor it - the tool then remembers this network.' -f $nm) -ByUser $false
+    } else {
+        Add-NtAlert -State $State -Level 'info' -Text ('New network ({0}): monitoring is not started here. Press start in APP USAGE to monitor it.' -f $nm)
+    }
     try { Set-NtAssistantSay -State $State -Text ('New network: {0}! I am not scanning anything here until you press start (top right). After that I will remember it.' -f $nm) -Mood 'normal' -HoldMs 15000 } catch { }
 }
 
@@ -1397,16 +1417,13 @@ function Invoke-NetworkChanged {
 # new -> pause before the first scan; not identifiable yet (Wi-Fi name still unknown) -> pause
 # quietly and let Update-DataNetwork decide as soon as it knows.
 function Enter-NetworkGate {
-    if (-not [bool]$State.Settings['AskOnNewNetwork']) { return }
     $script:GateKey = $null
     $id = $null
     try { $id = Get-NtNetworkIdentity } catch { }
     if ($null -eq $id) { return }                        # no network at all (cable out, Wi-Fi off): nothing to scan anyway
     if (-not [bool]$id.Pending) { Update-MonitorGate $id; return }
     $script:NetIdForce = $true
-    if ($script:UserPaused) { if (-not $script:ManualPause) { $script:GatePaused = $true }; return }
-    $script:GatePaused = $true
-    Set-MonitoringPaused $true -Reason 'Network changed - checking which network this is' -ByUser $false -Quiet $true
+    if (-not $script:UserPaused) { Set-MonitoringPaused $true -Reason 'Network changed - checking which network this is' -ByUser $false -Quiet $true }
 }
 
 # Called from the timer; cheap (reads adapter info, no network traffic). Waits 3 s for the

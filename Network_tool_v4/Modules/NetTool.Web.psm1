@@ -461,6 +461,38 @@ function Update-NtWebTabs {
     }
 }
 
+# Pause: every loaded web tab goes to a blank page (stops its traffic); the address is kept.
+function Suspend-NtWebTabs {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Keep = $null)
+    foreach ($p in @($State.Web.Pages)) {
+        if ($null -ne $Keep -and [object]::ReferenceEquals($p, $Keep)) { continue }
+        $info = $p.Tag
+        if ($null -eq $info -or $null -eq $info.View) { continue }
+        try {
+            $cur = [string]$info.View.Source
+            if ($cur -ne '' -and $cur -notlike 'about:*') { $info.PausedUrl = $cur }
+            elseif ([string]$info.PausedUrl -eq '') { $info.PausedUrl = [string]$info.Url }
+            $info.View.Source = [Uri]'about:blank'
+        } catch { }
+    }
+}
+
+# Resume (all, or just one tab that was opened while paused): back to the address it had.
+function Resume-NtWebTabs {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Only = $null)
+    foreach ($p in @($State.Web.Pages)) {
+        if ($null -ne $Only -and -not [object]::ReferenceEquals($p, $Only)) { continue }
+        $info = $p.Tag
+        if ($null -eq $info -or $null -eq $info.View) { continue }
+        $u = [string]$info.PausedUrl
+        if ($u -eq '') { continue }
+        $info.PausedUrl = ''
+        try { $info.View.Source = [Uri]$u } catch { }
+    }
+}
+
 function Remove-NtWebTabs {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
@@ -470,6 +502,6 @@ function Remove-NtWebTabs {
     }
 }
 
-Export-ModuleMember -Function Get-NtWebView2RuntimeVersion, Test-NtWebView2Files, Install-NtWebView2Sdk,
+Export-ModuleMember -Function Suspend-NtWebTabs, Resume-NtWebTabs, Get-NtWebView2RuntimeVersion, Test-NtWebView2Files, Install-NtWebView2Sdk,
     Initialize-NtWebView2, New-NtWebState, Open-NtExternalEdge, Test-NtWebTabPage, Set-NtWebPlaceholder,
     New-NtWebTab, New-NtWebView, Enable-NtWebTab, Start-NtWebInstall, Update-NtWebTabs, Remove-NtWebTabs

@@ -810,8 +810,10 @@ APP USAGE BOX (top right, left of AIKO)
   the process's socket I/O. Run as administrator for an exact download / upload split (TCP
   measured per connection); without it the split follows the PC's current traffic and is
   marked with ~.
-  The button in the top right corner of the box pauses / resumes ALL monitoring: no pings,
-  scans, name lookups, port probes, health / Wi-Fi checks, watches (PoE, Bluetooth, route),
-  scheduled speed tests or scheduled tasks. Tools and tests you start yourself still work. The
+  The button in the top right corner of the box pauses / resumes ALL monitoring: no pings
+  (live map, Ping graph), path traces, scans, name lookups, port probes, health / Wi-Fi checks,
+  watches (PoE, Bluetooth, route), MQTT publishing, scheduled speed tests or scheduled tasks,
+  and the web test tabs are parked on a blank page (they come back on resume, or when you open
+  one). Tools and tests you start yourself still work. The
   paused time is treated like sleep: not counted as an outage or as devices being offline.
   Also in the tray menu and the Ctrl+L search ("pause").

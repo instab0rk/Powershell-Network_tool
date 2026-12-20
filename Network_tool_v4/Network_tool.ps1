@@ -1012,6 +1012,8 @@ function Set-MonitoringPaused {
         if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) }
         Add-NtAlert -State $State -Level 'info' -Text ('Monitoring resumed after {0}' -f (Format-NtDuration ([int]($to - $from).TotalSeconds)))
     }
+    # web test tabs keep loading (ads, live widgets): park them on a blank page while paused
+    try { if ($Paused) { Suspend-NtWebTabs -State $State -Keep $null } else { Resume-NtWebTabs -State $State } } catch { Write-GuiError 'Pause web tabs' $_ }
     Sync-Paused
     Set-NtAppUsageToggle -Paused $Paused
     try { $miPauseMon.Checked = $Paused } catch { }
@@ -1183,6 +1185,7 @@ function Update-DataNetwork {
 function Start-Intel {
     param([bool]$Force)
     if ($null -ne $script:IntelJob -or -not $State.HasData) { return }
+    if ($script:UserPaused -and -not $Force) { return }
     if (-not $Force -and (((Get-Date) - $script:LastIntel).TotalSeconds -lt 150)) { return }
     $script:LastIntel = Get-Date
     $script:IntelJob = Start-NtIntelJob -State $State -Runspace $State.Runspaces.Intel
@@ -1224,7 +1227,7 @@ function Start-Wifi {
 }
 
 function Start-Resolve {
-    if ($null -ne $script:ResJob) { return }
+    if ($null -ne $script:ResJob -or $script:UserPaused) { return }
     $script:ResJob = Start-NtResolveJob -State $State -Runspace $State.Runspaces.Resolve
 }
 
@@ -2423,7 +2426,7 @@ $tabs.Add_SelectedIndexChanged({
     try {
         $sel = $tabs.SelectedTab
         Sync-Paused
-        if (Test-NtWebTabPage $sel) { Enable-NtWebTab -State $State -Page $sel }
+        if (Test-NtWebTabPage $sel) { Enable-NtWebTab -State $State -Page $sel; try { Resume-NtWebTabs -State $State -Only $sel } catch { } }
         Update-ExportButton
         if ($sel -eq $pageTopo -and $State.HasData) { $canvas.Invalidate(); $statsPanel.Invalidate() }
     } catch { Write-GuiError 'Tab change' $_ }
@@ -2698,7 +2701,7 @@ $timer.Add_Tick({
                     if ($State.HasData) { Update-Canvas }
                 } else { Write-NtLog -Level Warn -Message 'Vendor database download failed; using the built-in list (will retry next start)' }
             }
-        } elseif (-not $script:OuiTried -and $State.HasData -and $script:FirstDataAt -ne [DateTime]::MinValue -and ((Get-Date) - $script:FirstDataAt).TotalSeconds -ge 30) {
+        } elseif (-not $script:UserPaused -and -not $script:OuiTried -and $State.HasData -and $script:FirstDataAt -ne [DateTime]::MinValue -and ((Get-Date) - $script:FirstDataAt).TotalSeconds -ge 30) {
             $script:OuiTried = $true
             $stale = $true
             if (Test-Path -LiteralPath $ouiTsv) { $stale = (((Get-Date) - (Get-Item -LiteralPath $ouiTsv).LastWriteTime).TotalDays -gt 60) }
@@ -2780,7 +2783,8 @@ $timer.Add_Tick({
     } catch { Write-GuiError ('Timer ({0})' -f 'graph/alerts') $_ }
     try {
         # ---- ping graph, change log, phone alerts, daily summary
-        $pgChanged = Update-NtPingGraph -State $State
+        $pgChanged = $false
+        if (-not $script:UserPaused) { $pgChanged = Update-NtPingGraph -State $State }
         if ($pgChanged -and $tabs.SelectedTab -eq $pagePing) { $State.PGUi.Canvas.Invalidate() }
         Update-NtChangeLog -State $State
         Update-NtRemote -State $State
@@ -2830,7 +2834,7 @@ $timer.Add_Tick({
         }
         try { Update-NtEventsTab -State $State -Visible ($tabs.SelectedTab -eq $pageEvents) } catch { Write-GuiError 'Events' $_ }
         try { Update-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
-        try { Update-NtMqtt -State $State } catch { Write-GuiError 'MQTT' $_ }
+        if (-not $script:UserPaused) { try { Update-NtMqtt -State $State } catch { Write-GuiError 'MQTT' $_ } }
         if (-not $script:UserPaused) { Update-NtOutages -State $State }
         Update-NtNicStats -State $State
         if ($null -ne $script:HealthJob) {
@@ -2896,7 +2900,8 @@ $timer.Add_Tick({
                 if ($tabs.SelectedTab -eq $pageTopo) { $canvas.Invalidate() }
             }
         } else { Start-Wifi $false }
-        $pathChanged = Update-NtPath -State $State
+        $pathChanged = $false
+        if (-not $script:UserPaused) { $pathChanged = Update-NtPath -State $State }
         $pathRunning = ($null -ne $State.Mon.Path -and [bool]$State.Mon.Path.Running)
         # Start stays clickable: with a trace running it restarts with whatever target is in the box
         $mon.Path.Start.Enabled = $true

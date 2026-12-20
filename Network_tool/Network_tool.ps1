@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.4'
+$script:AppVersion = '1.0.5'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -344,7 +344,8 @@ try {
 } catch { Write-NtLog -Level Warn -Message ('App icon: {0}' -f $_.Exception.Message); $script:AppIconPath = '' }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'NETWORK TOOL // root@lan'
+$script:TitleBase = ('NETWORK TOOL v{0} // root@lan' -f $script:AppVersion)
+$form.Text = $script:TitleBase
 if ($script:AppIconPath -ne '') { try { $form.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
 $form.Add_HandleCreated({
     try {
@@ -544,7 +545,7 @@ $form.Controls.Add($stage)
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Information
 if ($script:AppIconPath -ne '') { try { $notify.Icon = New-Object System.Drawing.Icon($script:AppIconPath, [System.Windows.Forms.SystemInformation]::SmallIconSize) } catch { } }
-$notify.Text = 'Network tool'
+$notify.Text = ('Network tool v{0}' -f $script:AppVersion)
 $notify.Visible = $true
 $State.Mon.Notify = $notify
 $notify.Add_DoubleClick({ try { Show-FromTray } catch { } })
@@ -1805,7 +1806,7 @@ function Test-NetworkChange {
 function Update-FormTitle {
     $lbl = ''
     try { $lbl = Get-NtDataNetworkLabel -State $State } catch { }
-    if ($lbl -ne '') { $form.Text = 'NETWORK TOOL // root@lan // ' + $lbl } else { $form.Text = 'NETWORK TOOL // root@lan' }
+    if ($lbl -ne '') { $form.Text = $script:TitleBase + ' // ' + $lbl } else { $form.Text = $script:TitleBase }
 }
 
 function Invoke-DataNetworkChanged {

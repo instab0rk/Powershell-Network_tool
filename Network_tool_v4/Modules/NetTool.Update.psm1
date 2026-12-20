@@ -73,7 +73,9 @@ function Get-NtUpdateInfo {
         $r.Latest = [string]$rel.tag_name
         $r.Notes = [string]$rel.body
         $asset = @($rel.assets | Where-Object { [string]$_.name -like '*.zip' })[0]
-        $r.ZipUrl = $(if ($null -ne $asset) { [string]$asset.browser_download_url } else { [string]$rel.zipball_url })
+        # a .zip attached to the release (via the API address, which also works for private
+        # repositories), else GitHub's source zip of the tag
+        $r.ZipUrl = $(if ($null -ne $asset) { [string]$asset.url } else { [string]$rel.zipball_url })
         $lv = ConvertTo-NtVersion $r.Latest
         $cv = ConvertTo-NtVersion $Current
         $r.Available = ($null -ne $lv -and $null -ne $cv -and $lv -gt $cv)
@@ -101,6 +103,7 @@ function Invoke-NtUpdateApply {
         $zip = Join-Path $tmp 'update.zip'
         $h = @{ 'User-Agent' = 'NetworkTool-update' }
         if ($Token -ne '') { $h['Authorization'] = 'Bearer ' + $Token }
+        if ($ZipUrl -match '/releases/assets/\d+$') { $h['Accept'] = 'application/octet-stream' }
         Invoke-WebRequest -Uri $ZipUrl -Headers $h -OutFile $zip -UseBasicParsing -TimeoutSec 180 -ErrorAction Stop
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $ex = Join-Path $tmp 'x'

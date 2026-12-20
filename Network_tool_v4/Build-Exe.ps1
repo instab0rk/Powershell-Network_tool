@@ -88,4 +88,3 @@ try {
 Write-Host ''
 Write-Host 'Done. Start NetworkTool.exe (or "Network tool" in the Start menu), then right-click its taskbar'
 Write-Host 'button -> Pin to taskbar. .\Network_tool.ps1 still works and is the same tool with the same data.'
-Write-Host 'Testing github versioning -- does it work'

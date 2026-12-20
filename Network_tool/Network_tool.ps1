@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.6'
+$script:AppVersion = '1.0.7'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -344,7 +344,7 @@ try {
 } catch { Write-NtLog -Level Warn -Message ('App icon: {0}' -f $_.Exception.Message); $script:AppIconPath = '' }
 
 $form = New-Object System.Windows.Forms.Form
-$script:TitleBase = ('NETWORK TOOL v{0} // root@lan' -f $script:AppVersion)
+$script:TitleBase = ('NETWORK_TOOL // root@lan // v{0}' -f $script:AppVersion)
 $form.Text = $script:TitleBase
 if ($script:AppIconPath -ne '') { try { $form.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
 $form.Add_HandleCreated({
@@ -353,7 +353,6 @@ $form.Add_HandleCreated({
         if ([string]$r -ne '') { Write-NtLog -Level Warn -Message ('Taskbar pin info: ' + $r) }
     } catch { }
 })
-try { $lbl0 = Get-NtDataNetworkLabel -State $State; if ($lbl0 -ne '') { $form.Text += ' // ' + $lbl0 } } catch { }
 $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
 # start centred on the screen the mouse is on, at 85 % of its usable height (no wider than about
 # 16:9 on ultrawide screens, never wider than 85 % of the screen)
@@ -363,6 +362,25 @@ $startH = [int]($wa.Height * 0.85)
 $startW = [int][Math]::Min($wa.Width * 0.85, $startH * 1.9)
 $form.Bounds = New-Object System.Drawing.Rectangle(([int]($wa.X + ($wa.Width - $startW) / 2)), ([int]($wa.Y + ($wa.Height - $startH) / 2)), $startW, $startH)
 $form.MinimumSize = New-Object System.Drawing.Size([int](900 * $script:DpiScale), [int](600 * $script:DpiScale))
+# window size / position / mode of the last session (Settings: WindowBounds "x,y,w,h", WindowMode
+# Normal | Maximized | Full). Only used if the window is still mostly on a connected screen.
+$script:FullScreen = $false
+$script:PreFull = $null
+$script:StartMode = [string]$State.Settings['WindowMode']
+try {
+    $wb = @(([string]$State.Settings['WindowBounds']).Split(',') | ForEach-Object { [int]$_ })
+    if ($wb.Count -eq 4 -and $wb[2] -ge $form.MinimumSize.Width -and $wb[3] -ge $form.MinimumSize.Height) {
+        $rb = New-Object System.Drawing.Rectangle($wb[0], $wb[1], $wb[2], $wb[3])
+        $onScreen = $false
+        foreach ($scr in [System.Windows.Forms.Screen]::AllScreens) {
+            $ix = [System.Drawing.Rectangle]::Intersect($scr.WorkingArea, $rb)
+            if ($ix.Width -ge [Math]::Min(300, $rb.Width) -and $ix.Height -ge [Math]::Min(200, $rb.Height) -and $ix.Y -le $rb.Y + 40) { $onScreen = $true }
+        }
+        if ($onScreen) { $form.Bounds = $rb }
+    }
+} catch { }
+if ($script:StartMode -eq 'Maximized') { $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized }
+
 $form.BackColor = $cBack
 
 # top toolbar
@@ -1803,11 +1821,73 @@ function Test-NetworkChange {
 }
 
 # ---- data folder per network (Data\Networks\<Wi-Fi name or wired router>)
-function Update-FormTitle {
-    $lbl = ''
-    try { $lbl = Get-NtDataNetworkLabel -State $State } catch { }
-    if ($lbl -ne '') { $form.Text = $script:TitleBase + ' // ' + $lbl } else { $form.Text = $script:TitleBase }
+# Title: NETWORK_TOOL // root@lan // v<version> // <connection type and SSID>, the same in the
+# script and the exe; kept up to date by the timer (only written when it changes).
+function Get-TitleConnection {
+    $n = $null
+    try { $n = $State.Mon.Network } catch { }
+    if ($null -eq $n) { return 'no network' }
+    $kind = [string]$n['Kind']
+    if ([bool]$n['Pending'] -or $kind -eq '') { return $(if ($kind -ne '') { $kind + ' (identifying...)' } else { 'no network' }) }
+    if ($kind -eq 'Wi-Fi') { return ('Wi-Fi: {0}' -f [string]$n['Ssid']) }
+    if ([string]$n['GwIP'] -ne '') { return ('{0}: router {1}' -f $kind, [string]$n['GwIP']) }
+    $kind
 }
+function Update-FormTitle {
+    $t = $script:TitleBase
+    try { $t = $script:TitleBase + ' // ' + (Get-TitleConnection) } catch { }
+    if ($form.Text -ne $t) { $form.Text = $t }
+}
+
+# ---- Alt+Enter: full screen (no frame, covers the whole screen incl. the taskbar) <-> window
+function Set-FullScreen {
+    param([bool]$On)
+    if ($On -eq $script:FullScreen) { return }
+    if ($On) {
+        $script:PreFull = @{ State = $form.WindowState; Bounds = $(if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) { $form.Bounds } else { $form.RestoreBounds }) }
+        $scr = [System.Windows.Forms.Screen]::FromControl($form)
+        $script:FullScreen = $true
+        $form.SuspendLayout()
+        if ($form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Normal }
+        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+        $form.Bounds = $scr.Bounds
+        $form.ResumeLayout()
+        $State.Summary = 'Full screen - Alt+Enter goes back to the window'
+    } else {
+        $script:FullScreen = $false
+        $form.SuspendLayout()
+        $form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::Sizable
+        if ($null -ne $script:PreFull) {
+            $form.Bounds = $script:PreFull.Bounds
+            if ($script:PreFull.State -eq [System.Windows.Forms.FormWindowState]::Maximized) { $form.WindowState = [System.Windows.Forms.FormWindowState]::Maximized }
+        }
+        $form.ResumeLayout()
+    }
+}
+# remembered for the next start: the normal (not maximized / full screen) bounds and the mode
+function Save-WindowPlacement {
+    try {
+        $b = $form.Bounds
+        if ($script:FullScreen -and $null -ne $script:PreFull) { $b = $script:PreFull.Bounds }
+        elseif ($form.WindowState -ne [System.Windows.Forms.FormWindowState]::Normal) { $b = $form.RestoreBounds }
+        if ($b.Width -lt 100 -or $b.Height -lt 100) { return }
+        $mode = 'Normal'
+        if ($script:FullScreen) { $mode = 'Full' }
+        elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) { $mode = 'Maximized' }
+        elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized -and $null -ne $script:LastShownMode) { $mode = $script:LastShownMode }
+        $State.Settings['WindowBounds'] = ('{0},{1},{2},{3}' -f $b.X, $b.Y, $b.Width, $b.Height)
+        $State.Settings['WindowMode'] = $mode
+        Save-NtAppSettings -State $State
+    } catch { }
+}
+$script:LastShownMode = $null
+$form.Add_Resize({
+    try {
+        if ($script:FullScreen) { $script:LastShownMode = 'Full' }
+        elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Maximized) { $script:LastShownMode = 'Maximized' }
+        elseif ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Normal) { $script:LastShownMode = 'Normal' }
+    } catch { }
+})
 
 function Invoke-DataNetworkChanged {
     try { Initialize-NtPresence -State $State } catch { Write-GuiError 'Device timeline reload' $_ }
@@ -2056,6 +2136,7 @@ function Set-StartWithWindows {
 }
 
 function Hide-ToTray {
+    if ($form.Visible -and -not $State.SkipSave) { Save-WindowPlacement }
     $form.Hide()
     if (-not $script:TrayHintShown) {
         $script:TrayHintShown = $true
@@ -2710,6 +2791,7 @@ $script:HotkeyHelp = @(
     'Ctrl+Tab      next tab (Windows default)',
     'Ctrl+L        address bar: search tabs, tools, settings, quick commands, devices, actions',
     'Alt+Left / Right   back / forward (also the mouse side buttons and < > in the address bar)',
+    'Alt+Enter     full screen on / off (remembered for the next start)',
     'Ctrl+G        Log tab',
     'Ctrl+H        Health tab',
     'Ctrl+D        LAN details tab',
@@ -3032,7 +3114,9 @@ $form.Add_KeyDown({
     param($sender, $e)
     try {
         $handled = $true
-        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
+        if ($e.Alt -and -not $e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::Return) {
+            Set-FullScreen (-not $script:FullScreen)
+        } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F1) {
             Show-Hotkeys
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
             Reset-NtNameRetry -State $State
@@ -3468,6 +3552,7 @@ $timer.Add_Tick({
                 }
             } catch { }
         }
+        try { Update-FormTitle } catch { }
         try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
         try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
         try { Test-RebuildNeeded } catch { }
@@ -3673,6 +3758,8 @@ $timer.Add_Tick({
 
 $form.Add_Shown({
     Close-Splash
+    try { Update-FormTitle } catch { }
+    try { if ($script:StartMode -eq 'Full' -and -not $StartMinimized) { Set-FullScreen $true } } catch { }
     try { $form.Activate() } catch { }
     # The timer drives everything (it also collects the scan result), so it starts first and every
     # other startup step runs on its own: one failing step can no longer freeze the tool.
@@ -3715,6 +3802,7 @@ $form.Add_FormClosing({
         try { Stop-NtSyslog -State $State } catch { }
         try { Stop-NtPingGraph -State $State } catch { }
         if (-not $State.SkipSave) {
+            if ($form.Visible) { Save-WindowPlacement }
             try { Save-NtPresence -State $State } catch { }
             try { Save-NtApStats -State $State } catch { }
         }

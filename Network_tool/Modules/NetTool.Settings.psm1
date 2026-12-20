@@ -86,6 +86,8 @@ function Get-NtDefaultSettings {
         UpdateRepo       = ''
         UpdateSkip       = ''
         LastUpdateCheck  = ''
+        WindowBounds     = ''
+        WindowMode       = ''
         MonitoredNetworks = ''
         PausedNetworks   = ''
         DashboardEnabled = $false

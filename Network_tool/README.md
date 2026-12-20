@@ -39,6 +39,7 @@ Mostly built on standard Windows and PowerShell commands:
 
 - **Ctrl+L** opens a Spotlight-style search for tabs, tools, settings and actions.
 - Browser-like back and forward navigation between views.
+- **Alt+Enter** switches between full screen and a window. The window's size, position and mode (window, maximized or full screen) are remembered for the next start.
 - **F1** shows all keyboard shortcuts.
 
 <img width="2027" height="1070" alt="Spotlight search (Ctrl+L)" src="https://github.com/user-attachments/assets/78ccc6b3-8a9d-4301-a0df-8a37c4129ac0" />

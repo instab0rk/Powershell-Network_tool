@@ -24,6 +24,8 @@ $script:Lanes = @(
     @{ Key = 'Wifi'; Label = 'Wi-Fi' },
     @{ Key = 'Devices'; Label = 'Devices' },
     @{ Key = 'Speed'; Label = 'Speed tests' },
+    @{ Key = 'Spikes'; Label = 'Lag spikes' },
+    @{ Key = 'Router'; Label = 'Router log' },
     @{ Key = 'Security'; Label = 'Security' },
     @{ Key = 'Other'; Label = 'Services / route' }
 )
@@ -44,6 +46,8 @@ function ConvertTo-NtEvTime {
 
 function Get-NtEvLane {
     param([string]$Text)
+    if ($Text -match '^Router log') { return '' }          # read from syslog.log directly
+    if ($Text -match '^Latency spikes') { return '' }      # read from spikes.csv directly
     $cat = Get-NtAlertCategory $Text
     switch ($cat) {
         'Outages'  { if ($Text -match '^Route to') { return 'Other' }; return '' }      # outages come from outages.csv as spans
@@ -117,6 +121,37 @@ function Update-NtEventData {
         if ($null -eq $t -or $t -lt $since) { continue }
         [void]$marks.Add([pscustomobject]@{ T = $t; Lane = 'Speed'; Level = 'info'; Text = ('Speed test: {0} down / {1} up Mbps, ping {2} ms, loss {3} %, bufferbloat {4}' -f $h.DownMbps, $h.UpMbps, $h.IdleMs, $h.LossInternet, $h.Bufferbloat) })
     }
+    # lag spikes (spikes.csv)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'spikes.csv'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            foreach ($r in @(Import-Csv -LiteralPath $f)) {
+                $t = ConvertTo-NtEvTime ([string]$r.Time)
+                if ($null -eq $t -or $t -lt $since) { continue }
+                $lv = 'info'; if ([int]$r.PeakMs -ge 300) { $lv = 'warn' }
+                [void]$marks.Add([pscustomobject]@{ T = $t; Lane = 'Spikes'; Level = $lv; Text = ('Lag spike {0} ms (normal {1}), {2} s: {3}' -f $r.PeakMs, $r.NormalMs, $r.Seconds, $r.Cause) })
+            }
+        }
+    } catch { }
+    # router log (syslog.log, warnings and worse; last 2 MB)
+    try {
+        $f = Get-NtDataFile -State $State -Name 'syslog.log'
+        if ($f -and (Test-Path -LiteralPath $f)) {
+            $fs = New-Object System.IO.FileStream($f, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $text = ''
+            try {
+                if ($fs.Length -gt 2MB) { [void]$fs.Seek(-2MB, [System.IO.SeekOrigin]::End) }
+                $text = (New-Object System.IO.StreamReader($fs)).ReadToEnd()
+            } finally { $fs.Dispose() }
+            foreach ($line in ($text -split "`r?`n")) {
+                if ($line -notmatch '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \[(emergency|alert|critical|error|warning)\] (.*)$') { continue }
+                $t = ConvertTo-NtEvTime $Matches[1]
+                if ($null -eq $t -or $t -lt $since) { continue }
+                $lv = 'warn'; if ($Matches[2] -in 'emergency', 'alert', 'critical') { $lv = 'bad' }
+                [void]$marks.Add([pscustomobject]@{ T = $t; Lane = 'Router'; Level = $lv; Text = ('Router log [{0}] {1}' -f $Matches[2], $Matches[3]) })
+            }
+        }
+    } catch { }
     $ev.Marks = @($marks.ToArray() | Sort-Object T)
     $ev.Spans = $spans.ToArray()
 }

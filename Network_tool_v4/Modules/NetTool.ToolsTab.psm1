@@ -17,6 +17,8 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Monitor.psm1') -DisableNameCheck
 Import-Module (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras.psm1') -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Reports.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Extras2.psm1') -DisableNameChecking
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Watch.psm1') -DisableNameChecking
 
 $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Core.psm1'),
@@ -25,11 +27,13 @@ $script:ToolModules = @(
     (Join-Path $PSScriptRoot 'NetTool.Checks.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.ToolsEngine.psm1'),
     (Join-Path $PSScriptRoot 'NetTool.Bluetooth.psm1'),
-    (Join-Path $PSScriptRoot 'NetTool.Extras.psm1')
+    (Join-Path $PSScriptRoot 'NetTool.Extras.psm1'),
+    (Join-Path $PSScriptRoot 'NetTool.Extras2.psm1')
 )
 
 $script:TS = $null            # the shared $State
 $script:LastDiag = ''
+$script:SyslogShownVer = -1
 $script:QrText = ''
 $script:UI = @{}              # tool key -> controls
 $script:Jobs = @{}            # job key -> running job
@@ -63,8 +67,26 @@ $script:ToolList = @(
     @('shares', 'Shared folders (LAN)'),
     @('dnsfilter', 'DNS filtering test'),
     @('snmp', 'SNMP (printers, NAS, switches)'),
-    @('wifiqr', 'Wi-Fi QR code')
+    @('wifiqr', 'Wi-Fi QR code'),
+    @('ipv6', 'IPv6 overview'),
+    @('wifilog', 'Wi-Fi drops and roaming'),
+    @('spikes', 'Latency spike hunter'),
+    @('hotspot', 'Hotspot / captive portal check'),
+    @('pcapview', 'Capture summary (pcap)'),
+    @('devreview', 'Device security review'),
+    @('syslog', 'Router logs (syslog)'),
+    @('schedule', 'Scheduled tasks')
 )
+
+# Tools that can run on a schedule (key, name, what Target means or '').
+$script:SchedTools = @(
+    @('dnsfilter', 'DNS filtering test', ''), @('exposure', 'What the internet sees', ''), @('shares', 'Shared folders (LAN)', ''),
+    @('ipv6', 'IPv6 overview', ''), @('hotspot', 'Hotspot / captive portal check', ''), @('devreview', 'Device security review', ''),
+    @('wifilog', 'Wi-Fi drops and roaming', ''), @('bt', 'Bluetooth scan', ''), @('snmp', 'SNMP read device', 'device IP'),
+    @('cmds', 'Quick command', 'command name start, then | and target, e.g. ping - 4 pings|192.168.1.1')
+)
+$script:SchedRunning = @{}
+$script:SchedTick = [DateTime]::MinValue
 
 # Quick commands. M: cmd | ps. C: command with {T} (target) and {X} (extra). In: what Target takes
 # ('' none, host, host? optional, url, name = text with spaces, free = whole command). X: label of
@@ -422,6 +444,149 @@ function Update-NtQuickHint {
     $Ui.ExtraLabel.Text = $(if ([string]$q.X -ne '') { [string]$q.X } else { 'Extra' })
 }
 
+# ============================================================================ router log panel
+
+function Update-NtSyslogPanel {
+    param([bool]$Force = $false)
+    $st = $script:TS
+    $ui = $script:UI['syslog']
+    if ($null -eq $ui -or (-not $Force -and -not $ui.Panel.Visible)) { return }
+    $ver = 0
+    if ($null -ne $st.Syslog) { $ver = [int]$st.Syslog.Ver }
+    if (-not $Force -and $ver -eq $script:SyslogShownVer) { return }
+    $script:SyslogShownVer = $ver
+    $q = ([string]$ui.Filter.Text).Trim().ToLower()
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(('ROUTER LOGS   receiver: {0}' -f (Get-NtSyslogStatus -State $st)))
+    $ip = ''
+    foreach ($s in @($st.Topology.Subnets)) { if ($s.HasGateway) { $ip = [string]$s.Self.IP; break } }
+    if ($ip -ne '') { [void]$sb.AppendLine(('In the router set the syslog / remote log server to {0}, port {1} (UDP).' -f $ip, $st.Settings['SyslogPort'])) }
+    [void]$sb.AppendLine('')
+    $lines = @()
+    if ($null -ne $st.Syslog) { $lines = @($st.Syslog.Lines.ToArray()) }
+    if ($lines.Count -eq 0) {
+        # nothing this session: show the end of the saved log
+        try { $f = Get-NtDataFile -State $st -Name 'syslog.log'; if ($f -and (Test-Path -LiteralPath $f)) { $lines = @(Get-Content -LiteralPath $f -Tail 300) } } catch { }
+    }
+    $n = 0
+    for ($i = $lines.Count - 1; $i -ge 0 -and $n -lt 500; $i--) {
+        $l = [string]$lines[$i]
+        if ($q -ne '' -and $l.ToLower().IndexOf($q) -lt 0) { continue }
+        [void]$sb.AppendLine($l); $n++
+    }
+    if ($n -eq 0) { [void]$sb.AppendLine('(no log lines yet)') }
+    Set-NtTextKeepScroll $ui.Out $sb.ToString()
+}
+
+# ============================================================================ scheduled tasks
+
+function Get-NtSchedules {
+    $raw = [string]$script:TS.Settings['Schedules']
+    if ($raw.Trim() -eq '') { return @() }
+    try { return @(($raw | ConvertFrom-Json) | ForEach-Object { $_ } | Where-Object { $null -ne $_ }) } catch { return @() }
+}
+
+function Save-NtSchedules {
+    param($List)
+    $script:TS.Settings['Schedules'] = (ConvertTo-Json -InputObject @($List) -Depth 3 -Compress)
+    try { Save-NtAppSettings -State $script:TS } catch { }
+}
+
+function Get-NtSchedText {
+    param($S)
+    $nm = [string]$S.Tool
+    foreach ($t in $script:SchedTools) { if ([string]$t[0] -eq [string]$S.Tool) { $nm = [string]$t[1] } }
+    $tg = ''; if ([string]$S.Target -ne '') { $tg = ' (' + [string]$S.Target + ')' }
+    ('{0}{1} - {2} at {3}' -f $nm, $tg, $S.Days, $S.Time)
+}
+
+function Show-NtSchedules {
+    $ui = $script:UI['schedule']
+    $all = @(Get-NtSchedules)
+    Set-NtComboItems $ui.Pick ([string[]]@($all | ForEach-Object { Get-NtSchedText $_ }))
+    if ($ui.Pick.Items.Count -gt 0 -and $ui.Pick.SelectedIndex -lt 0) { $ui.Pick.SelectedIndex = 0 }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(('SCHEDULED TASKS ({0})' -f $all.Count))
+    foreach ($s in $all) { [void]$sb.AppendLine(('  {0,-70} last run: {1}' -f (Get-NtSchedText $s), $(if ([string]$s.Last -ne '') { $s.Last } else { 'never' }))) }
+    if ($all.Count -eq 0) { [void]$sb.AppendLine('  none yet - pick a tool, days and time above and press Add.') }
+    [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('Tasks run while the network tool is running (also minimized to the tray). A task that was missed (PC off) runs once when the tool starts later that day.')
+    Set-NtTextKeepScroll $ui.Out $sb.ToString()
+}
+
+function Test-NtSchedDay {
+    param([string]$Days, [DateTime]$Now)
+    $d = $Now.DayOfWeek.ToString()
+    switch ($Days) {
+        'Every day' { return $true }
+        'Weekdays'  { return ($d -notin 'Saturday', 'Sunday') }
+        'Weekends'  { return ($d -in 'Saturday', 'Sunday') }
+    }
+    ($Days -eq $d)
+}
+
+# Starts one scheduled task in the background (fills the tool's inputs without switching panels).
+function Start-NtScheduled {
+    param($S)
+    $key = [string]$S.Tool
+    $ui = $script:UI[$key]
+    if ($null -eq $ui) { return }
+    $jobKey = $key
+    if (Test-NtToolJob $jobKey) { Write-NtLog -Level Warn -Message ('Scheduled {0}: still running from before, skipped' -f $key); return }
+    switch ($key) {
+        'snmp' { $ui.Target.Text = [string]$S.Target }
+        'cmds' {
+            $p = ([string]$S.Target).Split('|', 2)
+            $idx = -1
+            for ($i = 0; $i -lt $script:QuickCmds.Count; $i++) { if (([string]$script:QuickCmds[$i].N).StartsWith($p[0].Trim()) -and [string]$script:QuickCmds[$i].Cf -eq '') { $idx = $i; break } }
+            if ($idx -lt 0) { Write-NtLog -Level Warn -Message ('Scheduled quick command "{0}" not found' -f $p[0]); return }
+            $ui.Cmd.SelectedIndex = $idx
+            $ui.Target.Text = $(if ($p.Count -gt 1) { $p[1].Trim() } else { '' })
+            $ui.Extra.Text = ''
+        }
+    }
+    $script:SchedRunning[$jobKey] = (Get-NtSchedText $S)
+    Write-NtLog ('Scheduled task started: ' + (Get-NtSchedText $S))
+    Invoke-NtToolAction -Key $key -Action 'run'
+    if (-not (Test-NtToolJob $jobKey)) { $script:SchedRunning.Remove($jobKey) }
+}
+
+function Complete-NtScheduled {
+    param([string]$JobKey, $Job)
+    $name = [string]$script:SchedRunning[$JobKey]
+    $script:SchedRunning.Remove($JobKey)
+    $txt = ''
+    try { $txt = [string]$script:UI[$Job.Tool].Out.Text } catch { }
+    try {
+        $f = Get-NtDataFile -State $script:TS -Name 'scheduled.log'
+        if ($f) { [System.IO.File]::AppendAllText($f, ('=== {0}  {1}{2}{3}{2}{2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm'), $name, [Environment]::NewLine, $txt.TrimEnd())) }
+    } catch { }
+    Add-NtAlert -State $script:TS -Level 'info' -Text ('Scheduled: {0} finished (Tools -> Scheduled tasks -> Open results log)' -f $name)
+}
+
+# Main timer: starts the tasks that are due (checked every 20 s).
+function Invoke-NtSchedules {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $now = Get-Date
+    if (($now - $script:SchedTick).TotalSeconds -lt 20) { return }
+    $script:SchedTick = $now
+    $all = @(Get-NtSchedules)
+    if ($all.Count -eq 0) { return }
+    $today = $now.ToString('yyyy-MM-dd')
+    $changed = $false
+    foreach ($s in $all) {
+        $at = [TimeSpan]::Zero
+        if (-not [TimeSpan]::TryParse([string]$s.Time, [ref]$at)) { continue }
+        if (-not (Test-NtSchedDay ([string]$s.Days) $now)) { continue }
+        if ($now.TimeOfDay -lt $at -or ([string]$s.Last).StartsWith($today)) { continue }
+        $s.Last = $now.ToString('yyyy-MM-dd HH:mm')
+        $changed = $true
+        try { Start-NtScheduled $s } catch { Write-NtLog -Level Warn -Message ('Scheduled task failed: ' + $_.Exception.Message) }
+    }
+    if ($changed) { Save-NtSchedules $all; if ($script:UI['schedule'].Panel.Visible) { Show-NtSchedules } }
+}
+
 # ============================================================================ actions
 
 function Invoke-NtToolAction {
@@ -558,9 +723,17 @@ function Invoke-NtToolAction {
             Invoke-NtIpPlan -Key $Key
         }
         'router' {
+            if ($Action -eq 'bookmark') {
+                $b = Get-NtRouterBookmark -State $st
+                $cur = $b.Url; if ($cur -eq '') { $cur = Get-NtRouterAdminUrl -State $st }
+                $nu = [Microsoft.VisualBasic.Interaction]::InputBox('Admin page of the router on this network (saved per network; Ctrl+L "router" and the tray menu open it):', 'Router admin bookmark', $cur)
+                if ($nu -ne '' -and $nu -match '^https?://') { Set-NtRouterBookmark -State $st -Url $nu; Add-NtToolOutput 'router' ('Bookmark saved: ' + $nu) }
+                return
+            }
             if ($Action -eq 'open') {
-                $u = 'http://' + [string]$st.GwIP + '/'
-                if ([string]$script:RouterAdmin -ne '') { $u = [string]$script:RouterAdmin }
+                $u = Get-NtRouterAdminUrl -State $st
+                if ($u -eq '') { $u = 'http://' + [string]$st.GwIP + '/' }
+                if ([string]$script:RouterAdmin -ne '' -and (Get-NtRouterBookmark -State $st).Url -eq '') { $u = [string]$script:RouterAdmin }
                 if ([string]$st.GwIP -ne '') { Start-Process $u }
                 return
             }
@@ -570,6 +743,102 @@ function Invoke-NtToolAction {
             $mac = ''; $ven = ''
             if ($null -ne $gwDev) { $mac = [string]$gwDev.Mac; $ven = [string](Get-NtHostIntel -State $st -Device $gwDev).Vendor }
             Start-NtToolJob 'router' $Key 'Invoke-NtToolRouterInfo' @{ IgdLocation = (Get-NtIgdLocation); Gateway = [string]$st.GwIP; GwMac = $mac; GwVendor = $ven }
+        }
+        'ipv6' {
+            $ui.Out.Clear()
+            $names = @{}
+            foreach ($d in @(Get-NtToolDevices)) { $p = ([string]$d).Split('|'); if ($p.Count -ge 3 -and $p[2].Trim() -ne '') { $names[$p[2].Trim().ToUpper().Replace(':', '-')] = ('{0} ({1})' -f $p[1].Trim(), $p[0].Trim()) } }
+            Start-NtToolJob 'ipv6' $Key 'Invoke-NtToolIpv6' @{ MacNames = $names }
+        }
+        'wifilog' {
+            $ui.Out.Clear()
+            $days = 7
+            if ([string]$ui.Days.SelectedItem -match '^(\d+)') { $days = [int]$Matches[1] }
+            Start-NtToolJob 'wifilog' $Key 'Invoke-NtToolWifiLog' @{ Days = $days }
+        }
+        'spikes' { Set-NtTextKeepScroll $ui.Out (Get-NtSpikeReport -State $st) }
+        'hotspot' {
+            $ui.Out.Clear()
+            $n = 0
+            foreach ($s in @($st.Topology.Subnets)) { $n += @($s.Hosts | Where-Object { [string]$_.Role -eq 'Host' }).Count }
+            Start-NtToolJob 'hotspot' $Key 'Invoke-NtToolHotspot' @{ LanDevices = $n; Gateway = [string]$st.GwIP }
+        }
+        'pcapview' {
+            $path = ''
+            $capDir = Get-NtDataFile -State $st -Name 'captures'
+            if ($Action -eq 'last') {
+                if ($capDir -and (Test-Path -LiteralPath $capDir)) { $f = @(Get-ChildItem -LiteralPath $capDir -Filter '*.pcap*' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1); if ($f.Count -gt 0) { $path = $f[0].FullName } }
+                if ($path -eq '') { Add-NtToolOutput 'pcapview' 'No capture yet - make one with Packet capture, or use "Open file...".'; return }
+            } else {
+                $dlg = New-Object System.Windows.Forms.OpenFileDialog
+                $dlg.Filter = 'Captures (*.pcapng;*.pcap)|*.pcapng;*.pcap|All files|*.*'
+                if ($capDir -and (Test-Path -LiteralPath $capDir)) { $dlg.InitialDirectory = $capDir }
+                if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+                $path = $dlg.FileName
+            }
+            $ui.Out.Clear()
+            Start-NtToolJob 'pcapview' $Key 'Invoke-NtToolPcapView' @{ Path = $path }
+        }
+        'devreview' {
+            if ($Action -eq 'stop') { Stop-NtToolJob 'devreview'; return }
+            $ui.Out.Clear()
+            $list = @()
+            $seenIp = @{}
+            foreach ($s in @($st.Topology.Subnets)) {
+                foreach ($d in (@($s.Hosts) + $s.Hub)) {
+                    $ip = [string]$d.IP
+                    if ($ip -eq '' -or $seenIp.ContainsKey($ip) -or [string]$d.Role -eq 'This PC') { continue }
+                    $seenIp[$ip] = $true
+                    $it = Get-NtHostIntel -State $st -Device $d
+                    $nm = Get-NtDeviceLabel -State $st -Device $d
+                    if ($nm -eq '') { $nm = [string](Get-NtDisplayName -State $st -Device $d -NoLabel).Name }
+                    $model = ('{0} {1} {2} {3}' -f $it.UpnpMaker, $it.UpnpName, $it.UpnpModel, $it.MdnsModel).Trim() -replace '\|', '/'
+                    $list += ('{0}|{1}|{2}|{3}|{4}|{5}|{6}' -f $ip, ($nm -replace '\|', '/'), ([string]$it.Vendor -replace '\|', '/'), $model, ([string]$it.UpnpServer -replace '\|', '/'), (@($it.Ports) -join ','), [string]$d.Role)
+                }
+            }
+            if ($list.Count -eq 0) { Add-NtToolOutput 'devreview' 'No devices yet - wait for the first scan.'; return }
+            if (@($st.Intel.Keys).Count -eq 0) { Add-NtToolOutput 'devreview' 'Note: the port / UPnP scan has not finished yet; results are better after it (LAN details shows "(scanning...)" until then).' }
+            $comm = ([string]$ui.Community.Text).Trim(); if ($comm -eq '') { $comm = 'public' }
+            Start-NtToolJob 'devreview' $Key 'Invoke-NtToolDevReview' @{ Devices = [string[]]$list; Community = $comm }
+        }
+        'syslog' {
+            if ($Action -eq 'open') { $f = Get-NtDataFile -State $st -Name 'syslog.log'; if ($f -and (Test-Path -LiteralPath $f)) { Start-Process 'notepad.exe' -ArgumentList ('"{0}"' -f $f) }; return }
+            $script:SyslogShownVer = -1
+            Update-NtSyslogPanel -Force $true
+        }
+        'schedule' {
+            switch ($Action) {
+                'add' {
+                    $ti = $ui.Tool.SelectedIndex
+                    if ($ti -lt 0) { return }
+                    $tm = ([string]$ui.Time.Text).Trim()
+                    $ts = [TimeSpan]::Zero
+                    if (-not [TimeSpan]::TryParse($tm, [ref]$ts)) { Add-NtToolOutput 'schedule' 'Time must be HH:mm, e.g. 07:30.'; return }
+                    $tool = $script:SchedTools[$ti]
+                    $tgt = ([string]$ui.Target.Text).Trim()
+                    if ([string]$tool[2] -ne '' -and $tgt -eq '') { Add-NtToolOutput 'schedule' ('This one needs Target: {0}.' -f $tool[2]); return }
+                    $all = @(Get-NtSchedules)
+                    $all += [pscustomobject]@{ Tool = [string]$tool[0]; Target = $tgt; Days = [string]$ui.Days.SelectedItem; Time = $ts.ToString('hh\:mm'); Last = '' }
+                    Save-NtSchedules $all
+                    Show-NtSchedules
+                }
+                'remove' {
+                    $i = $ui.Pick.SelectedIndex
+                    $all = @(Get-NtSchedules)
+                    if ($i -lt 0 -or $i -ge $all.Count) { return }
+                    $keep = @(); for ($k = 0; $k -lt $all.Count; $k++) { if ($k -ne $i) { $keep += $all[$k] } }
+                    Save-NtSchedules $keep
+                    Show-NtSchedules
+                }
+                'now' {
+                    $i = $ui.Pick.SelectedIndex
+                    $all = @(Get-NtSchedules)
+                    if ($i -lt 0 -or $i -ge $all.Count) { return }
+                    Start-NtScheduled $all[$i]
+                }
+                'log' { $f = Get-NtDataFile -State $st -Name 'scheduled.log'; if ($f -and (Test-Path -LiteralPath $f)) { Start-Process 'notepad.exe' -ArgumentList ('"{0}"' -f $f) } }
+                default { Show-NtSchedules }
+            }
         }
         'diag' {
             if ($Action -eq 'show') {
@@ -1366,7 +1635,7 @@ function New-NtToolsTab {
 
     # ---- Router info
     $u = New-NtToolPanel 'router' 'Router info' 'What your router tells about itself over UPnP: model, firmware, uptime, WAN link and traffic, NAT, port forwards, and where its admin page is.'
-    $u.Bar.Controls.AddRange(@((New-NtTButton 'Read router info' 'router' 'run'), (New-NtTButton 'Open admin page' 'router' 'open')))
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Read router info' 'router' 'run'), (New-NtTButton 'Open admin page' 'router' 'open'), (New-NtTButton 'Edit bookmark...' 'router' 'bookmark')))
     $script:UI['router'] = $u
 
     # ---- VPN leak test
@@ -1438,6 +1707,56 @@ function New-NtToolsTab {
     $u.Pic.BringToFront()
     $u.Out.BringToFront()
     $script:UI['wifiqr'] = $u
+
+    # ---- IPv6
+    $u = New-NtToolPanel 'ipv6' 'IPv6 overview' 'Whether IPv6 works end to end: this PC''s IPv6 addresses (global, privacy, local), the prefix from your ISP, the router''s IPv6 route and DNS, which LAN devices use IPv6, and common setup problems.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check IPv6' 'ipv6' 'run')))
+    $script:UI['ipv6'] = $u
+
+    # ---- Wi-Fi drops and roaming
+    $u = New-NtToolPanel 'wifilog' 'Wi-Fi drops and roaming' 'Every Wi-Fi connect, disconnect and failed connect from Windows'' own log, with the reason Windows gives, per day and per hour, and which access points the PC used. Good for "my Wi-Fi drops every evening".'
+    $u.Days = New-NtTCombo -Items @('7 days', '1 day', '30 days') -Width 90
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Period'), $u.Days, (New-NtTButton 'Show log' 'wifilog' 'run')))
+    $script:UI['wifilog'] = $u
+
+    # ---- Latency spikes
+    $u = New-NtToolPanel 'spikes' 'Latency spike hunter' 'Runs all the time: catches short lag spikes on the internet ping and notes what else happened at that moment (Wi-Fi / router, own downloads, roaming, a new device, a speed test) - or that it was the internet side.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Refresh' 'spikes' 'run')))
+    $script:UI['spikes'] = $u
+
+    # ---- Hotspot check
+    $u = New-NtToolPanel 'hotspot' 'Hotspot / captive portal check' 'For hotels, trains, cafes and guest Wi-Fi: finds the login page and opens it, then checks DNS, which outgoing ports and UDP are blocked (will my VPN work?) and whether other guests can see this PC.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Check this network' 'hotspot' 'run')))
+    $script:UI['hotspot'] = $u
+
+    # ---- Capture summary
+    $u = New-NtToolPanel 'pcapview' 'Capture summary (pcap)' 'Summary of a .pcap / .pcapng capture without Wireshark: protocols, top conversations and addresses, ports, DNS names looked up, HTTPS server names (SNI) and unencrypted HTTP hosts.'
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Latest capture' 'pcapview' 'last'), (New-NtTButton 'Open file...' 'pcapview' 'run')))
+    $script:UI['pcapview'] = $u
+
+    # ---- Device security review
+    $u = New-NtToolPanel 'devreview' 'Device security review' 'Looks at every device''s web page header / title, UPnP and SNMP description: flags makers known for factory logins, old firmware and software (old Linux kernels, web servers, UPnP stacks), Telnet and HTTP-only admin pages. Never logs in.'
+    $u.Community = New-NtTBox 'public' 100
+    $u.Bar.Controls.AddRange(@((New-NtTButton 'Review devices' 'devreview' 'run'), (New-NtTButton 'Stop' 'devreview' 'stop'), (New-NtTLabel 'SNMP community'), $u.Community))
+    $script:UI['devreview'] = $u
+
+    # ---- Router logs
+    $u = New-NtToolPanel 'syslog' 'Router logs (syslog)' 'Shows the log lines your router / access points send to this PC. Turn it on in Settings -> ROUTER LOGS, then in the router''s admin page set "remote log / syslog server" to this PC''s IP. Errors become alerts and show in the Events tab.'
+    $u.Filter = New-NtTBox '' 220
+    $u.Filter.Add_TextChanged({ try { $script:SyslogShownVer = -1; Update-NtSyslogPanel -Force $true } catch { } })
+    $u.Bar.Controls.AddRange(@((New-NtTLabel 'Filter'), $u.Filter, (New-NtTButton 'Refresh' 'syslog' 'run'), (New-NtTButton 'Open log file' 'syslog' 'open')))
+    $script:UI['syslog'] = $u
+
+    # ---- Scheduled tasks
+    $u = New-NtToolPanel 'schedule' 'Scheduled tasks' 'Runs tools on their own at set times while the tool is running (e.g. DNS filter test every Sunday, SNMP toner check on Mondays). Results go to the tool''s output, to scheduled.log of this network and to the Events tab.' 2
+    $u.Tool = New-NtTCombo -Items @($script:SchedTools | ForEach-Object { [string]$_[1] }) -Width 230
+    $u.Target = New-NtTBox '' 200
+    $u.Days = New-NtTCombo -Items @('Every day', 'Weekdays', 'Weekends', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday') -Width 110
+    $u.Time = New-NtTBox '07:30' 60
+    $u.Pick = New-NtTCombo -Width 420
+    $u.Bars[0].Controls.AddRange(@($u.Tool, (New-NtTLabel 'Target'), $u.Target, $u.Days, (New-NtTLabel 'at'), $u.Time, (New-NtTButton 'Add' 'schedule' 'add')))
+    $u.Bars[1].Controls.AddRange(@((New-NtTLabel 'Task'), $u.Pick, (New-NtTButton 'Run now' 'schedule' 'now'), (New-NtTButton 'Remove' 'schedule' 'remove'), (New-NtTButton 'Open results log' 'schedule' 'log')))
+    $script:UI['schedule'] = $u
 
     # ---- Quick commands
     $u = New-NtToolPanel 'cmds' 'Quick commands' 'Everyday Windows network and IT commands (ipconfig, nslookup, ping, tracert, netstat, netsh, gpresult, dsregcmd ...) with the output here. Pick a command, fill in Target if it asks for one, press Run or Enter.' 3
@@ -1524,6 +1843,9 @@ function Show-NtToolPanel {
             if (Test-NtIsAdmin) { $ui.AdminLabel.Text = 'admin: yes' } else { $ui.AdminLabel.Text = 'admin: NO (some fixes need it)' }
         }
         'conns'  { if ($ui.Out.Text -eq '' -and -not (Test-NtToolJob 'conns')) { Invoke-NtToolAction -Key 'conns' -Action 'run' } }
+        'spikes' { try { Invoke-NtToolAction -Key 'spikes' -Action 'run' } catch { } }
+        'syslog' { $script:SyslogShownVer = -1; try { Update-NtSyslogPanel -Force $true } catch { } }
+        'schedule' { try { Show-NtSchedules } catch { } }
         'wifiqr' { if ($ui.Profile.Items.Count -eq 0) { try { Invoke-NtToolAction -Key 'wifiqr' -Action 'refresh' } catch { } } }
         'snmp' { if ($ui.Target.Items.Count -eq 0) { Set-NtComboItems $ui.Target (Get-NtToolDevices) } }
         'networks' { try { Invoke-NtToolAction -Key 'networks' -Action 'run' } catch { } }
@@ -1546,6 +1868,7 @@ function Show-NtToolPanel {
 function Update-NtToolsTab {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
+    try { Update-NtSyslogPanel } catch { }
     foreach ($k in @($script:Jobs.Keys)) {
         $j = $script:Jobs[$k]
         # live tables (Programs using the network) replace the whole output
@@ -1567,7 +1890,9 @@ function Update-NtToolsTab {
             }
             if ($k -eq 'walk') { try { Add-NtWalkRow $res } catch { Add-NtToolOutput 'walk' ('ERROR: ' + $_.Exception.Message) } }
             try { $j.Runspace.Dispose() } catch { }
-            if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '') { $script:RouterAdmin = [string]$j.Sync.AdminUrl }
+            if ($k -eq 'router' -and [string]$j.Sync.AdminUrl -ne '') { $script:RouterAdmin = [string]$j.Sync.AdminUrl; try { Set-NtRouterBookmark -State $script:TS -Url ([string]$j.Sync.AdminUrl) } catch { } }
+            if ($k -eq 'hotspot' -and [string]$j.Sync.Result -match '^https?://') { try { Start-Process ([string]$j.Sync.Result) } catch { } }
+            if ($script:SchedRunning.ContainsKey($k)) { try { Complete-NtScheduled $k $j } catch { } }
             $script:Jobs.Remove($k)
         }
     }
@@ -1696,4 +2021,4 @@ function Stop-NtAllToolJobs {
     $script:Jobs.Clear()
 }
 
-Export-ModuleMember -Function Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs
+Export-ModuleMember -Function Invoke-NtSchedules, Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

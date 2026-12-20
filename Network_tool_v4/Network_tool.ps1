@@ -65,7 +65,7 @@ if ($PSCommandPath -and -not $Detached -and (-not $Attached -or $needSta)) {
 
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $root 'Modules'
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     if (-not (Test-Path -LiteralPath $p)) { throw "Missing module file: $p" }
     try {
@@ -149,6 +149,7 @@ $script:NetIdNext = (Get-Date).AddSeconds(20)
 $script:NetIdForce = $false
 $script:NetIdPending = $false
 $script:HistStale = $false
+$script:LastBookmark = [DateTime]::MinValue
 $script:LastMdns = [DateTime]::MinValue
 $script:FirstDataAt = [DateTime]::MinValue
 $script:LastIntel = [DateTime]::MinValue
@@ -965,7 +966,48 @@ $miOpen = $trayMenu.Items.Add('Open Network tool')
 $miOpen.Font = New-Object System.Drawing.Font($miOpen.Font, [System.Drawing.FontStyle]::Bold)
 $miSpeed = $trayMenu.Items.Add('Run speed + loss test now')
 $miReport = $trayMenu.Items.Add('ISP report...')
+$miRouter = $trayMenu.Items.Add('Router admin page')
+$miPinned = New-Object System.Windows.Forms.ToolStripMenuItem('Pinned')
+[void]$trayMenu.Items.Add($miPinned)
 [void]$trayMenu.Items.Add('-')
+$miRouter.Add_Click({ try { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } } catch { Write-GuiError 'Router admin page' $_ } })
+$trayMenu.Add_Opening({
+    try {
+        $miPinned.DropDownItems.Clear()
+        $any = $false
+        foreach ($p in @(Get-Pins)) {
+            if ($p.StartsWith('dev:')) {
+                $k = $p.Substring(4)
+                $d = Get-PinDevice $k
+                if ($null -eq $d) { continue }
+                $any = $true
+                $mi = New-Object System.Windows.Forms.ToolStripMenuItem(('{0}  ({1}){2}' -f $d.Name, $d.IP, $(if ($d.Online) { '' } else { ' - offline' })))
+                foreach ($a in @(@('Show in LAN details', 'show'), @('Wake up (Wake-on-LAN)', 'wake'), @('Ping until stopped', 'ping'), @('Open web page', 'web'), @('Remote Desktop', 'rdp'))) {
+                    if ([string]$a[1] -eq 'wake' -and [string]$d.Mac -eq '') { continue }
+                    $sub = New-Object System.Windows.Forms.ToolStripMenuItem([string]$a[0])
+                    $sub.Tag = ('{0}|{1}' -f $k, $a[1])
+                    $sub.Add_Click({ param($sender, $e) try { $t = ([string]$sender.Tag).Split('|'); Invoke-PinAction $t[0] $t[1] } catch { Write-GuiError 'Pinned' $_ } })
+                    [void]$mi.DropDownItems.Add($sub)
+                }
+                [void]$miPinned.DropDownItems.Add($mi)
+            } elseif ($p.StartsWith('tool:')) {
+                $k = $p.Substring(5)
+                $nm = $k
+                foreach ($t in @(Get-NtToolCatalog)) { if ([string]$t.Key -eq $k) { $nm = [string]$t.Name } }
+                $any = $true
+                $mi = New-Object System.Windows.Forms.ToolStripMenuItem(('Tool: {0}' -f $nm))
+                $mi.Tag = $k
+                $mi.Add_Click({ param($sender, $e) try { Show-FromTray; $tabs.SelectedTab = $pageTools; Show-NtTool -State $State -Key ([string]$sender.Tag) } catch { Write-GuiError 'Pinned' $_ } })
+                [void]$miPinned.DropDownItems.Add($mi)
+            }
+        }
+        if (-not $any) {
+            $mi = New-Object System.Windows.Forms.ToolStripMenuItem('Right-click a device (LAN details) or a tool to pin it')
+            $mi.Enabled = $false
+            [void]$miPinned.DropDownItems.Add($mi)
+        }
+    } catch { }
+})
 $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Start with Windows (minimized)')
 $miStartup.CheckOnClick = $true
 $miStartup.Checked = (Test-StartWithWindows)
@@ -1256,6 +1298,9 @@ function Edit-DeviceLabel {
 # right-click menu on the device table
 $infoMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $miRename = $infoMenu.Items.Add('Rename...')
+$miDetails = $infoMenu.Items.Add('Edit details (group, room, note)...')
+$miPinDev = New-Object System.Windows.Forms.ToolStripMenuItem('Pin to the tray menu')
+[void]$infoMenu.Items.Add($miPinDev)
 $miWake = $infoMenu.Items.Add('Wake-on-LAN')
 $miPorts = $infoMenu.Items.Add('Port scan')
 $miTrace = $infoMenu.Items.Add('Trace path (Path tab)')
@@ -1290,6 +1335,7 @@ $infoMenu.Add_Opening({
         $miWatchOn.Checked = [bool]$wst.On
         $miWatchOff.Checked = [bool]$wst.Off
         $miWatchOn.Enabled = ($null -ne $r); $miWatchOff.Enabled = ($null -ne $r)
+        $miPinDev.Checked = ($null -ne $r -and (Test-Pinned ('dev:' + (Get-NtInventoryKey $r.Device))))
     } catch { }
 })
 $miWatchOn.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State $State -Device $r.Device -Which 'On' -Enabled (-not $miWatchOn.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
@@ -1381,8 +1427,123 @@ $State.Tools.Split.Add_SplitterMoved({
 })
 
 $State.Info.List.Add_DoubleClick({
-    try { Edit-DeviceLabel } catch { Write-GuiError 'Label device' $_ }
+    try { Edit-DeviceDetails } catch { Write-GuiError 'Edit device' $_ }
 })
+$miDetails.Add_Click({ try { Edit-DeviceDetails } catch { Write-GuiError 'Edit device' $_ } })
+$miPinDev.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Switch-Pin ('dev:' + (Get-NtInventoryKey $r.Device)) } } catch { Write-GuiError 'Pin' $_ } })
+
+# tool list: right-click to pin a tool
+$toolMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$miPinTool = New-Object System.Windows.Forms.ToolStripMenuItem('Pin to the tray menu')
+[void]$toolMenu.Items.Add($miPinTool)
+$State.Tools.List.ContextMenuStrip = $toolMenu
+$State.Tools.List.Add_MouseDown({
+    param($sender, $e)
+    try { if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Right) { $i = $sender.IndexFromPoint($e.Location); if ($i -ge 0) { $sender.SelectedIndex = $i } } } catch { }
+})
+$toolMenu.Add_Opening({ try { $k = Get-SelectedToolKey; $miPinTool.Checked = ($k -ne '' -and (Test-Pinned ('tool:' + $k))) } catch { } })
+$miPinTool.Add_Click({ try { $k = Get-SelectedToolKey; if ($k -ne '') { Switch-Pin ('tool:' + $k) } } catch { Write-GuiError 'Pin' $_ } })
+
+function Get-SelectedToolKey {
+    $i = $State.Tools.List.SelectedIndex
+    $cat = @(Get-NtToolCatalog)
+    if ($i -lt 0 -or $i -ge $cat.Count) { return '' }
+    [string]$cat[$i].Key
+}
+
+# ---- pins ("dev:<inventory key>" / "tool:<key>", in Settings -> Pins)
+function Get-Pins { @(([string]$State.Settings['Pins']).Split(';') | Where-Object { $_ -ne '' }) }
+function Test-Pinned { param([string]$Id) (Get-Pins) -contains $Id }
+function Switch-Pin {
+    param([string]$Id)
+    $p = @(Get-Pins)
+    if ($p -contains $Id) { $p = @($p | Where-Object { $_ -ne $Id }) } else { $p += $Id }
+    $State.Settings['Pins'] = ($p -join ';')
+    Save-NtAppSettings -State $State
+}
+
+# name and IP of a pinned device ('' when unknown on this network)
+function Get-PinDevice {
+    param([string]$Key)
+    if (-not $State.Mon.Inventory.ContainsKey($Key)) { return $null }
+    $e = $State.Mon.Inventory[$Key]
+    @{ Name = (Get-NtDeviceDisplayName $e); IP = [string]$e.IP; Mac = [string]$e.Mac; Online = ($e.Present -eq $true) }
+}
+
+function Invoke-PinAction {
+    param([string]$Key, [string]$What)
+    $d = Get-PinDevice $Key
+    if ($null -eq $d) { return }
+    $ip = $d.IP
+    switch ($What) {
+        'wake' { Show-FromTray; Open-ToolFor 'wol' $d.Mac $true }
+        'ping' { Show-FromTray; $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Match 'ping -t' -Target $ip -Run $true }
+        'web'  { Start-Process ('http://{0}/' -f $ip) }
+        'rdp'  { Start-Process (Join-Path $env:SystemRoot 'System32\mstsc.exe') -ArgumentList ('/v:{0}' -f $ip) }
+        'show' { Show-FromTray; Select-InfoDevice $ip }
+    }
+}
+
+# ---- edit label, group, room and note of a device
+function Edit-DeviceDetails {
+    $row = Get-SelectedInfoRow
+    if ($null -eq $row) { return }
+    $e = Get-NtInventoryEntry -State $State -Device $row.Device
+    $s = Get-NtUiScale
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = ('Device details - {0} {1}' -f $row.IP, $row.Mac)
+    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.ShowInTaskbar = $false
+    $dlg.ClientSize = New-Object System.Drawing.Size([int](520 * $s), [int](300 * $s))
+    $dlg.BackColor = Get-NtColor 'Back'
+    $fnt = New-Object System.Drawing.Font('Consolas', [single](10 * $s))
+    $dlg.Font = $fnt
+    $mk = {
+        param([string]$Text, [int]$Line, $Ctl, [int]$H = 26)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $Text; $l.AutoSize = $false
+        $l.SetBounds([int](12 * $s), [int]((16 + $Line * 40) * $s), [int](110 * $s), [int](26 * $s))
+        $l.ForeColor = Get-NtColor 'Sub'
+        $l.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+        $Ctl.SetBounds([int](126 * $s), [int]((16 + $Line * 40) * $s), [int](380 * $s), [int]($H * $s))
+        $Ctl.BackColor = Get-NtColor 'Input'; $Ctl.ForeColor = Get-NtColor 'Text'
+        $dlg.Controls.AddRange(@($l, $Ctl))
+    }
+    $tLabel = New-Object System.Windows.Forms.TextBox
+    $tLabel.Text = [string](Get-NtDeviceLabel -State $State -Device $row.Device)
+    $cGroup = New-Object System.Windows.Forms.ComboBox
+    $cGroup.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    foreach ($g in (Get-NtDeviceGroups -State $State -Which 'Group')) { [void]$cGroup.Items.Add($g) }
+    $cRoom = New-Object System.Windows.Forms.ComboBox
+    $cRoom.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
+    foreach ($g in (Get-NtDeviceGroups -State $State -Which 'Room')) { [void]$cRoom.Items.Add($g) }
+    $tNote = New-Object System.Windows.Forms.TextBox
+    $tNote.Multiline = $true
+    $tNote.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
+    if ($null -ne $e) { $cGroup.Text = [string]$e['Group']; $cRoom.Text = [string]$e['Room']; $tNote.Text = [string]$e['Note'] }
+    & $mk 'Label' 0 $tLabel
+    & $mk 'Group' 1 $cGroup
+    & $mk 'Room' 2 $cRoom
+    & $mk 'Note' 3 $tNote 80
+    $ok = New-Object System.Windows.Forms.Button
+    $ok.Text = 'Save'; $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $ok.SetBounds([int](316 * $s), [int](250 * $s), [int](90 * $s), [int](32 * $s))
+    $cancel = New-Object System.Windows.Forms.Button
+    $cancel.Text = 'Cancel'; $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $cancel.SetBounds([int](416 * $s), [int](250 * $s), [int](90 * $s), [int](32 * $s))
+    $dlg.Controls.AddRange(@($ok, $cancel))
+    $dlg.AcceptButton = $ok; $dlg.CancelButton = $cancel
+    try { Set-NtThemeControl -Control $ok; Set-NtThemeControl -Control $cancel } catch { }
+    $ok.Font = $fnt; $cancel.Font = $fnt
+    if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        Set-NtDeviceDetails -State $State -Device $row.Device -Label $tLabel.Text -Group $cGroup.Text -Room $cRoom.Text -Note $tNote.Text
+        $State.Info.Force = [int]$State.Info.Force + 1
+        $State.Info.LastTick = [long]-5000
+        Update-Canvas
+    }
+    $dlg.Dispose()
+}
 
 
 
@@ -1406,10 +1567,14 @@ $script:HotkeyHelp = @(
 # ---- Ctrl+L: type to jump to a tab, tool, quick command, device or action
 function Get-PaletteEntries {
     $list = New-Object System.Collections.ArrayList
+    foreach ($p in @(Get-Pins)) {
+        if ($p.StartsWith('dev:')) { $d = Get-PinDevice $p.Substring(4); if ($null -ne $d) { [void]$list.Add([pscustomobject]@{ Kind = 'Pinned'; Text = ('{0}   {1}' -f $d.Name, $d.IP); Arg = ('dev:' + $d.IP); Extra = 'pin favourite device' }) } }
+        elseif ($p.StartsWith('tool:')) { $k = $p.Substring(5); foreach ($t in @(Get-NtToolCatalog)) { if ([string]$t.Key -eq $k) { [void]$list.Add([pscustomobject]@{ Kind = 'Pinned'; Text = ('Tool: ' + [string]$t.Name); Arg = ('tool:' + $k); Extra = 'pin favourite tool' }) } } }
+    }
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -1436,6 +1601,10 @@ function Invoke-PaletteEntry {
         'Tool'    { $tabs.SelectedTab = $pageTools; Show-NtTool -State $State -Key ([string]$Entry.Arg) }
         'Command' { $tabs.SelectedTab = $pageTools; Invoke-NtQuickCommand -State $State -Index ([int]$Entry.Arg[0]) -Run ([bool]$Entry.Arg[1]) }
         'Device'  { Select-InfoDevice ([string]$Entry.Arg) }
+        'Pinned'  {
+            $a = [string]$Entry.Arg
+            if ($a.StartsWith('dev:')) { Select-InfoDevice $a.Substring(4) } else { $tabs.SelectedTab = $pageTools; Show-NtTool -State $State -Key $a.Substring(5) }
+        }
         'Setting' {
             $tabs.SelectedTab = $pageSettings
             [System.Windows.Forms.Application]::DoEvents()
@@ -1452,6 +1621,7 @@ function Invoke-PaletteEntry {
                 'folder' { $mon.Health.Folder.PerformClick() }
                 'tray'   { Hide-ToTray }
                 'admin'  { & $State.Tools.OnRestartAdmin }
+                'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } }
             }
         }
     }
@@ -1487,7 +1657,7 @@ function Update-PaletteList {
         if ($words.Count -gt 0) {
             # names that start with what was typed come first
             $first = [string]$words[0]
-            $rank = @{ Tab = 0; Setting = 1; Tool = 2; Action = 3; Command = 4; Device = 5 }
+            $rank = @{ Pinned = 0; Tab = 1; Setting = 2; Tool = 3; Action = 4; Command = 5; Device = 6 }
             $hits = @($hits | Sort-Object @{ Expression = { if (([string]$_.Text).ToLower().StartsWith($first)) { 0 } else { 1 } } }, @{ Expression = { $rank[[string]$_.Kind] } })
         }
         foreach ($e in ($hits | Select-Object -First 200)) {
@@ -1938,15 +2108,32 @@ $timer.Add_Tick({
         Update-NtTabStrip -Strip $strip
         Update-FormFit
         try {
+            $greet = ''
+            if ([bool]$State.Settings['AikoGreeting'] -and (Get-Date).Hour -ge 6 -and [string]$State.Settings['LastGreet'] -ne (Get-Date).ToString('yyyy-MM-dd') -and $State.HasData -and [bool]$State.Mon.HistoryLoaded) {
+                $State.Settings['LastGreet'] = (Get-Date).ToString('yyyy-MM-dd')
+                try { Save-NtAppSettings -State $State } catch { }
+                try { $ng = Get-NtNightSummary -State $State; $greet = ('{0}|{1}' -f $ng.Mood, $ng.Text) } catch { }
+            }
+            $health = 'good'
+            if ($State.Mon.Open.Count -gt 0) { $health = 'bad' }
+            elseif (@($State.Mon.Checks.Values | Where-Object { [string]$_.Status -eq 'bad' }).Count -gt 0) { $health = 'warn' }
+            elseif ($null -ne $State.Spikes -and @($State.Spikes.Recent | Select-Object -First 3 | Where-Object { ((Get-Date) - [DateTime]::ParseExact([string]$_.Time, 'yyyy-MM-dd HH:mm:ss', $null)).TotalMinutes -le 15 }).Count -ge 3) { $health = 'warn' }
             Update-NtAssistant -State $State -Context @{
                 Scanning = ($null -ne $script:ScanJob)
                 Testing  = (Test-NtSpeedRunning $State)
                 Tab      = [string]$tabs.SelectedTab.Text
+                Quiet    = [bool]$State.Settings['AikoQuiet']
+                Health   = $health
+                Greeting = $greet
             }
         } catch { Write-GuiError 'Assistant' $_ }
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
         Update-NtToolsTab -State $State
+        try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
+        try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
+        try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }
+        if (((Get-Date) - $script:LastBookmark).TotalSeconds -ge 60) { $script:LastBookmark = Get-Date; try { Update-NtRouterBookmark -State $State } catch { } }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'graph/alerts') $_ }
     try {
@@ -2157,6 +2344,7 @@ $form.Add_FormClosing({
         Stop-NtWorker $script:HistJob
         Stop-NtWorker $script:ChecksJob
         try { Stop-NtAllToolJobs } catch { }
+        try { Stop-NtSyslog -State $State } catch { }
         try { Stop-NtPingGraph -State $State } catch { }
         if (-not $State.SkipSave) {
             try { Save-NtPresence -State $State } catch { }

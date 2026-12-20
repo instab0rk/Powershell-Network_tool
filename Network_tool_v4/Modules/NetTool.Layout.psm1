@@ -125,6 +125,17 @@ function Get-NtNodeDetail {
     [void]$lines.Add(('Role:       {0}' -f $d.Role))
     $userLabel = Get-NtDeviceLabel -State $State -Device $d
     if ($userLabel -ne '') { [void]$lines.Add(('Label:      {0}' -f $userLabel)) }
+    try {
+        $ik = Get-NtInventoryKey $d
+        if ($null -ne $State.Mon -and $State.Mon.Inventory.ContainsKey($ik)) {
+            $ie = $State.Mon.Inventory[$ik]
+            $gr = @()
+            if ([string]$ie['Group'] -ne '') { $gr += ('group ' + [string]$ie['Group']) }
+            if ([string]$ie['Room'] -ne '') { $gr += ('room ' + [string]$ie['Room']) }
+            if ($gr.Count -gt 0) { [void]$lines.Add(('Group/room: {0}' -f ($gr -join ', '))) }
+            if ([string]$ie['Note'] -ne '') { [void]$lines.Add(('My note:    {0}' -f [string]$ie['Note'])) }
+        }
+    } catch { }
     [void]$lines.Add(('Name:       {0}' -f $name))
     if ([string]$disp.Note -ne '') { [void]$lines.Add(('Note:       {0}' -f $disp.Note)) }
     $others = [string](Get-NtProp $entry 'Others' '')

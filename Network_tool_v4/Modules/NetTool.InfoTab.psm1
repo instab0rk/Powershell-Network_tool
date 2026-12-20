@@ -13,14 +13,14 @@ Import-Module (Join-Path $PSScriptRoot 'NetTool.Render.psm1') -DisableNameChecki
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Theme.psm1') -DisableNameChecking
 
 $script:InfoCols = @(
-    @('IP', 110), @('Label', 140), @('Name', 170), @('Vendor', 130), @('Looks like', 150), @('MAC', 135),
-    @('Open ports', 190), @('Risk', 170), @('UPnP / model', 190), @('Services (mDNS)', 220), @('Ping', 70), @('Loss', 50), @('OS hint', 150), @('First seen', 130)
+    @('IP', 110), @('Label', 140), @('Group', 90), @('Room', 90), @('Name', 170), @('Vendor', 130), @('Looks like', 150), @('MAC', 135),
+    @('Open ports', 190), @('Risk', 170), @('UPnP / model', 190), @('Services (mDNS)', 220), @('Ping', 70), @('Loss', 50), @('OS hint', 150), @('First seen', 130), @('Note', 200)
 )
 
 # Values of a row in column order (keep in step with $script:InfoCols).
 function Get-NtInfoCells {
     param($Row)
-    [string[]]@($Row.IP, $Row.Label, $Row.Name, $Row.Vendor, $Row.Type, $Row.Mac, $Row.Ports, $Row.Risk, $Row.Upnp, $Row.Services, $Row.Ping, $Row.Loss, $Row.Os, $Row.FirstSeen)
+    [string[]]@($Row.IP, $Row.Label, $Row.Group, $Row.Room, $Row.Name, $Row.Vendor, $Row.Type, $Row.Mac, $Row.Ports, $Row.Risk, $Row.Upnp, $Row.Services, $Row.Ping, $Row.Loss, $Row.Os, $Row.FirstSeen, $Row.Note)
 }
 
 function New-NtInfoTab {
@@ -200,16 +200,21 @@ function Get-NtInfoRows {
             if ($type -eq '') { $type = [string]$d.Role }
             $portText = $intel.PortText
             if ($portText -eq '' -and -not $State.Intel.ContainsKey($ip)) { $portText = '(scanning...)' }
-            $risk = Get-NtExposure -Ports $intel.Ports -Role ([string]$d.Role)
+            $risk = Get-NtExposure -Ports $intel.Ports -Role ([string]$d.Role)      # returns , array: assign directly
+            $risk = @($risk)
+            $fl = Get-NtDefaultLoginHint -Vendor ([string]$intel.Vendor) -Model ('{0} {1} {2}' -f $up, $intel.UpnpMaker, $intel.MdnsModel) -Ports $intel.Ports -Role ([string]$d.Role)
+            if ($fl -ne '') { $risk += $fl }
             $label = Get-NtDeviceLabel -State $State -Device $d
-            $first = ''
+            $first = ''; $grp = ''; $room = ''; $note = ''
             $invKey = Get-NtInventoryKey $d
             if ($null -ne $State.Mon -and $null -ne $State.Mon.Inventory -and $State.Mon.Inventory.ContainsKey($invKey)) {
-                $first = ([DateTime]$State.Mon.Inventory[$invKey].FirstSeen).ToString('yyyy-MM-dd HH:mm')
+                $ie = $State.Mon.Inventory[$invKey]
+                $first = ([DateTime]$ie.FirstSeen).ToString('yyyy-MM-dd HH:mm')
+                $grp = [string]$ie['Group']; $room = [string]$ie['Room']; $note = [string]$ie['Note']
             }
 
             [void]$rows.Add([pscustomobject]@{
-                IP = $ip; Label = $label; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
+                IP = $ip; Label = $label; Group = $grp; Room = $room; Note = $note; Name = $name; Vendor = $intel.Vendor; Type = $type; Mac = [string]$d.Mac
                 Ports = $portText; Risk = (@($risk) -join ', '); Upnp = $up; Services = $svc; Ping = $ping; Loss = $loss; Os = (Get-NtOsHint $ttl)
                 FirstSeen = $first; Device = $d
                 Sort = (ConvertTo-NtIPLong $ip)
@@ -239,7 +244,7 @@ function Get-NtInventoryRows {
             $watch = $w -join '+'
         }
         [void]$out.Add([pscustomobject]@{
-            Status = 'online'; Label = $r.Label; Name = $r.Name; IP = $r.IP; MAC = $r.Mac; Vendor = $r.Vendor; Type = $r.Type
+            Status = 'online'; Label = $r.Label; Group = $r.Group; Room = $r.Room; Note = $r.Note; Name = $r.Name; IP = $r.IP; MAC = $r.Mac; Vendor = $r.Vendor; Type = $r.Type
             OpenPorts = $r.Ports; Risk = $r.Risk; Services = $r.Services; Model = $r.Upnp; OsHint = $r.Os; Ping = $r.Ping; Loss = $r.Loss
             FirstSeen = $r.FirstSeen; LastSeen = $last; Alerts = $watch; Sort = (ConvertTo-NtIPLong $r.IP)
         })
@@ -251,7 +256,7 @@ function Get-NtInventoryRows {
             $sort = [long]0
             try { $sort = ConvertTo-NtIPLong ([string]$e.IP) } catch { }
             [void]$out.Add([pscustomobject]@{
-                Status = 'offline'; Label = [string]$e.Label; Name = [string]$e.Name; IP = [string]$e.IP; MAC = [string]$e.Mac; Vendor = [string]$e.Vendor; Type = ''
+                Status = 'offline'; Label = [string]$e.Label; Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']; Name = [string]$e.Name; IP = [string]$e.IP; MAC = [string]$e.Mac; Vendor = [string]$e.Vendor; Type = ''
                 OpenPorts = ''; Risk = ''; Services = ''; Model = ''; OsHint = ''; Ping = ''; Loss = ''
                 FirstSeen = ([DateTime]$e.FirstSeen).ToString('yyyy-MM-dd HH:mm'); LastSeen = ([DateTime]$e.LastSeen).ToString('yyyy-MM-dd HH:mm'); Alerts = ($w -join '+'); Sort = $sort
             })
@@ -264,7 +269,7 @@ function Export-NtInventory {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)][string]$Path)
     $rows = @(Get-NtInventoryRows -State $State)
-    $cols = 'Status', 'Label', 'Name', 'IP', 'MAC', 'Vendor', 'Type', 'OpenPorts', 'Risk', 'Services', 'Model', 'OsHint', 'Ping', 'Loss', 'FirstSeen', 'LastSeen', 'Alerts'
+    $cols = 'Status', 'Label', 'Group', 'Room', 'Name', 'IP', 'MAC', 'Vendor', 'Type', 'OpenPorts', 'Risk', 'Services', 'Model', 'OsHint', 'Ping', 'Loss', 'FirstSeen', 'LastSeen', 'Alerts', 'Note'
     if ($Path -match '\.csv$') {
         $rows | Select-Object $cols | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
         return $rows.Count

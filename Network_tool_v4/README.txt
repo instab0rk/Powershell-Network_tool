@@ -629,3 +629,72 @@ COLOUR THEMES
   scanlines; synthwave (neon, light scanlines); solarized, nord, dracula - flat
   dark themes; paper - light theme for bright rooms. Settings -> WINDOW or the tray
   menu "Colour theme"; the tool restarts to apply it.
+
+DEVICE GROUPS, ROOMS AND NOTES
+  Double-click a device in LAN details (or right-click -> Edit details) to set its
+  label, group (Family, Kids, Guests, IoT, Work ... or your own), room and a note.
+  New columns Group / Room / Note; the search box filters on them ("kids",
+  "kitchen"); shown in the topology details and in the inventory export.
+  Settings -> DEVICE GROUPS: groups listed there get no join / leave alerts.
+
+PINNED FAVOURITES
+  Right-click a device (LAN details) or a tool (Tools list) -> Pin to the tray
+  menu. Tray menu -> Pinned: devices with Show / Wake / Ping until stopped / Web
+  page / Remote Desktop, and tools. Pinned items come first in Ctrl+L.
+
+SCHEDULED TASKS (Tools)
+  Run DNS filter test, internet exposure, shared folders, IPv6, hotspot check,
+  device review, Wi-Fi log, Bluetooth scan, SNMP or a quick command on chosen
+  days / times while the tool runs. Results: the tool's output, scheduled.log of
+  the network ("Open results log") and an entry in the Events tab.
+
+IPV6 OVERVIEW (Tools)
+  This PC's IPv6 addresses (global / privacy / ULA / link-local), ISP prefix,
+  default route, IPv6 DNS, privacy settings, connectivity tests, devices on the
+  LAN using IPv6, and a verdict with common problems.
+
+ROUTER LOGS (Settings -> ROUTER LOGS, Tools -> Router logs)
+  Receives syslog (UDP 514 by default) from the router / access points: set the
+  router's "remote log server" to this PC. Saved in Data\Networks\<network>\
+  syslog.log, live view with filter in Tools, errors and worse as alerts (level in
+  Settings), warnings and worse in the Events tab ("Router log" lane). Only
+  messages from private (LAN) addresses are accepted.
+
+WI-FI DROPS AND ROAMING (Tools)
+  From Windows' WLAN event log: connects, disconnects and failures per day and per
+  hour, the reasons Windows gives, and which access points (BSSIDs) were used.
+
+LATENCY SPIKE HUNTER (Tools, always running)
+  A spike = internet ping at least 3x normal and +60 ms. Each is saved
+  (spikes.csv) with the likely cause: Wi-Fi / LAN (router ping spiked too), this PC
+  busy (download / upload), speed test, roaming, weak signal, new device - or the
+  internet side. Summary by cause and hour; "Lag spikes" lane in Events; an alert
+  for 5+ spikes in 10 minutes (can be turned off).
+
+HOTSPOT / CAPTIVE PORTAL CHECK (Tools)
+  Detects a login page and opens it; tests DNS (network DNS, own DNS, DNS over
+  HTTPS), outgoing TCP ports (via portquiz.net), UDP, says which VPN types will
+  work, and whether other guests can see this PC.
+
+CAPTURE SUMMARY (Tools)
+  Reads .pcap / .pcapng (e.g. from Packet capture; up to 512 MB): protocols, top
+  conversations / addresses / ports, DNS names, HTTPS server names (SNI) and
+  unencrypted HTTP hosts.
+
+ROUTER ADMIN BOOKMARK
+  Per network (router.json): the admin page found by Router info (or set with
+  "Edit bookmark..."), plus the router model from UPnP. Tray menu "Router admin
+  page", Ctrl+L "router", Router info "Open admin page".
+
+DEVICE SECURITY REVIEW (Tools)
+  For every device: web page title / Server header, UPnP and SNMP description.
+  Flags makers known for factory logins (when an admin interface is open - the
+  "Risk" column in LAN details shows "factory login?" too), old software / firmware
+  (Linux kernel series, MiniUPnPd, RomPager, Boa, old lighttpd / nginx / Apache,
+  OpenSSL), copyright years, Telnet and HTTP-only admin pages. Never logs in.
+
+AIKO
+  Reacts to router log errors, lag spikes and scheduled tasks; idle lines follow
+  the network's health (happy / worried / outage); a morning greeting after 06:00
+  with how the night went (outages, new devices, lag spikes); Settings -> AIKO:
+  "Quiet AIKO" only speaks up about warnings, problems and speed tests.

@@ -144,6 +144,25 @@ $script:Quips = @{
         'Pro tip: blame DNS first, apologize later.',
         'Did you know? The cloud is just a computer you do not own. Spooky!'
     )
+    # idle lines when the network is shaky (warnings, lag spikes) or down
+    IdleWorried = @(
+        'Something feels laggy today. I am watching the pings very closely.',
+        'Little hiccups on the line... the spike hunter in Tools is taking notes.',
+        'Not panicking. Just... monitoring with intensity.',
+        'The packets are a bit grumpy today. Same, packets. Same.',
+        'If a game stutters now, it was not your aim. Probably.'
+    )
+    IdleDown = @(
+        'Still offline... I am refreshing in my head. Over and over.',
+        'No internet. I have started talking to the router. It is not a great listener.',
+        'Outage in progress. The Events tab is writing it all down for your ISP complaint.',
+        'Is the router blinking? Tell it I said "please".'
+    )
+    IdleHappy = @(
+        'Pings are smooth as butter today. I love it here.',
+        'Zero loss, low jitter. This is the good life.',
+        'Everything is green. Well, amber. You know what I mean.'
+    )
     Scan = @(
         'Sweeping the subnet! Everybody act natural!',
         'Knock knock. Who is there? ARP. ARP who? ARP-solutely everybody.',
@@ -450,6 +469,10 @@ function Get-NtAikoReaction {
         '^Service (.+?): certificate' { return @{ Text = ('Certificate drama: {0}' -f $short); Mood = 'dizzy' } }
         '^Service (.+?): domain' { return @{ Text = ('Domain renewal reminder: {0}' -f $short); Mood = 'normal' } }
         'WAN connection restarted' { return @{ Text = 'The router just rebooted its internet connection. Sneaky.'; Mood = 'dizzy' } }
+        '^Router log \(.*?(emergency|alert|critical)' { return @{ Text = ('The router itself is complaining loudly: {0}' -f $short); Mood = 'dizzy' } }
+        '^Router log' { return @{ Text = (& $pick @(('The router wrote something grumpy in its diary: {0}' -f $short), 'Router log says something is off. Details in Tools -> Router logs.')); Mood = 'dizzy' } }
+        '^Latency spikes' { return @{ Text = (& $pick @('Lag spikes, lots of them! I noted the suspects in Tools -> Latency spike hunter.', 'Ping went boing boing boing. The spike hunter has a theory.')); Mood = 'dizzy' } }
+        '^Scheduled: ' { return @{ Text = (& $pick @('Scheduled chore done! I like routines.', 'Did my scheduled homework. The results log has the details.')); Mood = 'happy' } }
     }
     if ($Level -eq 'bad' -or $Level -eq 'warn') { return @{ Text = ('Alert! {0}' -f $short); Mood = 'dizzy' } }
     $null
@@ -606,6 +629,9 @@ function Update-NtAssistant {
     $tab = [string](Get-NtProp $Context 'Tab' '')
     $scanning = [bool](Get-NtProp $Context 'Scanning' $false)
     $testing = [bool](Get-NtProp $Context 'Testing' $false)
+    $quiet = [bool](Get-NtProp $Context 'Quiet' $false)
+    $health = [string](Get-NtProp $Context 'Health' 'good')
+    $greet = [string](Get-NtProp $Context 'Greeting' '')
 
     # live events first: the newest alert, if it is new
     $reaction = $null
@@ -614,8 +640,14 @@ function Update-NtAssistant {
         if ($null -ne $al -and $al.Count -gt 0 -and [DateTime]$al[0].Time -gt [DateTime]$a.LastAlertT) {
             $a.LastAlertT = [DateTime]$al[0].Time
             $reaction = Get-NtAikoReaction -Text ([string]$al[0].Text) -Level ([string]$al[0].Level)
+            if ($quiet -and [string]$al[0].Level -eq 'info') { $reaction = $null }
         }
     } catch { }
+    if ($null -eq $reaction -and $greet -ne '') {
+        $gm = 'happy'
+        if ($greet -match '^(\w+)\|(.*)$') { $gm = $Matches[1]; $greet = $Matches[2] }
+        $reaction = @{ Text = $greet; Mood = $gm }
+    }
 
     if ($null -ne $reaction) {
         Set-NtAssistantSay -State $State -Text ([string]$reaction.Text) -Mood ([string]$reaction.Mood) -HoldMs 10000
@@ -623,7 +655,7 @@ function Update-NtAssistant {
     } elseif ($tab -ne $a.LastTab) {
         $first = ($a.LastTab -eq '')
         $a.LastTab = $tab
-        if (-not $first) {
+        if (-not $first -and -not $quiet) {
             $pool = $script:Quips.TabAny
             if ($script:Quips.Tab.ContainsKey($tab)) { $pool = $script:Quips.Tab[$tab] }
             Set-NtAssistantSay -State $State -Text (Select-NtQuip $pool $a.LastSay) -Mood 'happy' -HoldMs 6000
@@ -637,18 +669,29 @@ function Update-NtAssistant {
     } elseif ($State.ScanNo -ne $a.LastScanNo -and $State.ScanNo -gt 0) {
         $a.LastScanNo = [int]$State.ScanNo
         $sum = [string]$State.Summary
-        if ($sum -match '\+\d+ new') {
+        if ($quiet) { }
+        elseif ($sum -match '\+\d+ new') {
             Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.NewDev $a.LastSay) -Mood 'star'
         } elseif ($sum -match '-\d+ gone') {
             Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.GoneDev $a.LastSay) -Mood 'dizzy'
         }
-    } elseif ($scanning -and -not $a.LastScan -and (($now - $a.LastScanSay) -gt 150000) -and -not $typing) {
+    } elseif (-not $quiet -and $scanning -and -not $a.LastScan -and (($now - $a.LastScanSay) -gt 150000) -and -not $typing) {
         $a.LastScanSay = $now
         Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.Scan $a.LastSay) -Mood 'dizzy' -HoldMs 5000
     } elseif ($now -ge $a.NextQuip -and -not $typing -and $now -ge $a.QuietUntil) {
-        $pool = $script:Quips.Idle
-        if (-not $State.HasData) { $pool = $script:Quips.NoData }
-        Set-NtAssistantSay -State $State -Text (Select-NtQuip $pool $a.LastSay) -Mood 'normal'
+        if ($quiet) {
+            # quiet mode: only a word now and then when something is wrong
+            $a.NextQuip = $now + 600000
+            if ($health -eq 'bad') { Set-NtAssistantSay -State $State -Text (Select-NtQuip $script:Quips.IdleDown $a.LastSay) -Mood 'dizzy' }
+        } else {
+            $pool = $script:Quips.Idle
+            $md = 'normal'
+            if ($health -eq 'bad') { $pool = $script:Quips.IdleDown; $md = 'dizzy' }
+            elseif ($health -eq 'warn') { $pool = $script:Quips.IdleWorried; $md = 'dizzy' }
+            elseif ((Get-Random -Maximum 4) -eq 0) { $pool = $script:Quips.IdleHappy; $md = 'happy' }
+            if (-not $State.HasData) { $pool = $script:Quips.NoData; $md = 'normal' }
+            Set-NtAssistantSay -State $State -Text (Select-NtQuip $pool $a.LastSay) -Mood $md
+        }
     }
     $a.LastScan = $scanning
     $a.LastTest = $testing

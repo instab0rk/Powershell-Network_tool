@@ -164,6 +164,8 @@ function Get-NtAlertCategory {
     if ($Text -match '^New device|Device left|back online| moved from |^Watched device') { return 'Devices' }
     if ($Text -match 'cable (un)?plugged|turned (off|on)|adapter disabled|disconnected \(|connected \(|^Network changed|^Wi-Fi changed from') { return 'Adapters' }
     if ($Text -match '^Service ') { return 'Services' }
+    if ($Text -match '^Latency spikes') { return 'Outages' }
+    if ($Text -match '^Scheduled: ') { return 'Changes' }
     if ($Text -match 'Wi-Fi|access point|Evil twin|encryption|roamed') { return 'Wifi' }
     if ($Text -match 'Link speed|^Adapter |packet errors') { return 'Adapters' }
     if ($Text -match '^Changed: ') { return 'Changes' }
@@ -1088,6 +1090,7 @@ function Import-NtInventory {
                 Key = $key; Mac = [string]$it.Mac; IP = [string]$it.IP; Name = [string]$it.Name; Label = [string]$it.Label
                 Vendor = [string]$it.Vendor; FirstSeen = $first; LastSeen = $last; Present = $null
                 WatchOn = [bool]$it.WatchOn; WatchOff = [bool]$it.WatchOff
+                Group = [string]$it.Group; Room = [string]$it.Room; Note = [string]$it.Note
             }
         }
         $m.InvBaseline = ($m.Inventory.Count -gt 0)
@@ -1108,6 +1111,7 @@ function Save-NtInventory {
                 Key = $e.Key; Mac = $e.Mac; IP = $e.IP; Name = $e.Name; Label = $e.Label; Vendor = $e.Vendor
                 FirstSeen = ([DateTime]$e.FirstSeen).ToString('s'); LastSeen = ([DateTime]$e.LastSeen).ToString('s')
                 WatchOn = [bool]$e['WatchOn']; WatchOff = [bool]$e['WatchOff']
+                Group = [string]$e['Group']; Room = [string]$e['Room']; Note = [string]$e['Note']
             }
         }
         $json = @($rows) | ConvertTo-Json -Depth 3
@@ -1156,10 +1160,11 @@ function Update-NtInventory {
                 }
             } else {
                 $e = $m.Inventory[$key]
-                if ($m.InvBaseline -and [string]$e.IP -ne $ip -and [string]$e.IP -ne '' -and $e.Present -eq $true) {
+                $mutedDev = Test-NtGroupMuted $State $e
+                if ($m.InvBaseline -and -not $mutedDev -and [string]$e.IP -ne $ip -and [string]$e.IP -ne '' -and $e.Present -eq $true) {
                     Add-NtAlert -State $State -Level 'info' -Text ('{0} moved from {1} to {2}' -f (Get-NtDeviceDisplayName $e), $e.IP, $ip)
                 }
-                if ($m.InvBaseline -and $e.Present -eq $false) {
+                if ($m.InvBaseline -and -not $mutedDev -and $e.Present -eq $false) {
                     Add-NtAlert -State $State -Level 'info' -Text ('{0} is back online at {1}' -f (Get-NtDeviceDisplayName $e), $ip)
                 }
                 $e.IP = $ip
@@ -1201,7 +1206,7 @@ function Update-NtInventory {
         if ($seen.ContainsKey([string]$e.Key)) { continue }
         if ($e.Present -eq $true -and ($now - [DateTime]$e.LastSeen).TotalMinutes -ge 10) {
             $e.Present = $false
-            Add-NtAlert -State $State -Level 'info' -Text ('Device left: {0} ({1})' -f (Get-NtDeviceDisplayName $e), $e.IP)
+            if (-not (Test-NtGroupMuted $State $e)) { Add-NtAlert -State $State -Level 'info' -Text ('Device left: {0} ({1})' -f (Get-NtDeviceDisplayName $e), $e.IP) }
         }
     }
     $m.InvBaseline = $true
@@ -1320,6 +1325,48 @@ function Set-NtDeviceLabel {
     $m.Ver = [int]$m.Ver + 1
     Save-NtInventory -State $State
     Write-NtLog -Message ('Label for {0} set to "{1}"' -f $Device.IP, $Label.Trim())
+}
+
+# Label, group, room and note of a device in one go (LAN details right-click "Edit details").
+function Set-NtDeviceDetails {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, $Device, [string]$Label = '', [string]$Group = '', [string]$Room = '', [string]$Note = '')
+    if ($null -eq $Device) { return }
+    $key = Get-NtInventoryKey $Device
+    $m = $State.Mon
+    if (-not $m.Inventory.ContainsKey($key)) {
+        $m.Inventory[$key] = @{ Key = $key; Mac = [string]$Device.Mac; IP = [string]$Device.IP; Name = ''; Label = ''; Vendor = ''; FirstSeen = (Get-Date); LastSeen = (Get-Date); Present = $true }
+    }
+    $e = $m.Inventory[$key]
+    $e.Label = $Label.Trim()
+    $e['Group'] = $Group.Trim()
+    $e['Room'] = $Room.Trim()
+    $e['Note'] = ($Note -replace "`r?`n", ' / ').Trim()
+    $m.Ver = [int]$m.Ver + 1
+    Save-NtInventory -State $State
+}
+
+# Groups and rooms in use (for the edit dialog's drop-downs).
+function Get-NtDeviceGroups {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State, [ValidateSet('Group', 'Room')][string]$Which = 'Group')
+    $set = @{}
+    foreach ($e in @($State.Mon.Inventory.Values)) { $v = [string]$e[$Which]; if ($v -ne '') { $set[$v] = $true } }
+    $base = @('Family', 'Kids', 'Guests', 'IoT', 'Work', 'Media', 'Network gear', 'Servers')
+    if ($Which -eq 'Room') { $base = @('Living room', 'Kitchen', 'Office', 'Bedroom', 'Hallway', 'Basement', 'Garage') }
+    foreach ($b in $base) { $set[$b] = $true }
+    @($set.Keys | Sort-Object)
+}
+
+# Device alerts are skipped for groups listed in Settings -> MutedGroups.
+function Test-NtGroupMuted {
+    param($State, $Entry)
+    if ($null -eq $Entry -or $null -eq $State.Settings) { return $false }
+    $g = [string]$Entry['Group']
+    if ($g -eq '') { return $false }
+    $muted = @(([string]$State.Settings['MutedGroups']) -split '\s*[,;]\s*' | Where-Object { $_ -ne '' })
+    foreach ($x in $muted) { if ($x -eq $g) { return $true } }
+    $false
 }
 
 function Get-NtInventoryEntry {
@@ -2866,7 +2913,7 @@ function Initialize-NtMonitor {
 }
 
 Export-ModuleMember -Function Invoke-NtRouteTrace, Invoke-NtRouteWatch, Start-NtRouteJob, Merge-NtRouteResult, Import-NtSleeps, Register-NtSleep, Test-NtWakeGrace, Test-NtAsleepAt, Add-NtSiteWatch, Set-NtDeviceWatch, Get-NtDeviceWatch, Update-NtDeviceWatch, Update-NtIotCheck, Import-NtApStats, Save-NtApStats, Update-NtApStats, Add-NtApSpeed, Get-NtApComparison, Reset-NtApStats, Update-NtLinks, Get-NtWifiRadio, Get-NtLinkStatus, Merge-NtLinkStatus, Reset-NtNetworkContext, Get-NtAlertCategory, Test-NtQuietHours, Import-NtLastState, Save-NtLastState, Update-NtChangeLog, Get-NtDailySummary, Set-NtCheck, Update-NtArpPoisonCheck, Get-NtWifiSecRating, Import-NtKnownAps, Save-NtKnownAps, Set-NtTrustCurrentAps, Update-NtWifiSecurity, Merge-NtChecksResult, Get-NtSettings, Save-NtSettings, Get-NtOutagesSince, Get-NtSpeedTestsSince, Add-NtHistoryRow, Save-NtMinuteHistory, Invoke-NtLoadHistory, Start-NtHistoryLoad, Merge-NtHistoryLoad, Get-NtDaySummaries, Get-NtHourCell,
-    New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Get-NtNetworkIdentity, Get-NtNetworkKey, Set-NtDataNetwork, Get-NtDataNetworkLabel, Add-NtAlert, Format-NtDuration,
+    Get-NtDeviceDisplayName, Set-NtDeviceDetails, Get-NtDeviceGroups, Test-NtGroupMuted, New-NtMonitorState, Initialize-NtMonitor, Get-NtDataFile, Get-NtNetworkIdentity, Get-NtNetworkKey, Set-NtDataNetwork, Get-NtDataNetworkLabel, Add-NtAlert, Format-NtDuration,
     Update-NtOutages, Get-NtScopeStatus, Get-NtVerdict,
     Invoke-NtDnsQuery, Invoke-NtDnsCheck, Invoke-NtServiceCheck, Invoke-NtHealthCheck, Import-NtServices, Start-NtHealthJob, Merge-NtHealthResult,
     Import-NtInventory, Save-NtInventory, Update-NtInventory, Set-NtDeviceLabel, Get-NtInventoryEntry,

@@ -52,6 +52,16 @@ function Get-NtDefaultSettings {
         MqttDiscovery    = $true
         MqttInterval     = 30
         ExtraSubnets     = ''
+        SyslogEnabled    = $false
+        SyslogPort       = 514
+        SyslogAlertLevel = 3
+        SpikeAlerts      = $true
+        MutedGroups      = ''
+        AikoQuiet        = $false
+        AikoGreeting     = $true
+        Pins             = ''
+        Schedules        = '[]'
+        LastGreet        = ''
         WeeklyReport     = $false
         WeeklyDay        = 'Monday'
         WeeklyTime       = '08:00'
@@ -173,6 +183,16 @@ $script:Spec = @(
     @{ Section = 'BLUETOOTH WATCH (listens only; needs a Bluetooth adapter)' },
     @{ Key = 'BtWatch'; Label = 'Listen for Bluetooth threats in the background (spam attacks, hacking gadgets, trackers following you)'; Type = 'bool' },
     @{ Key = 'BtWatchMinutes'; Label = 'Check every (minutes; each check listens for 15 s)'; Type = 'int'; Min = 2; Max = 240 },
+    @{ Section = 'ROUTER LOGS (syslog: set the router''s remote log server to this PC''s IP)' },
+    @{ Key = 'SyslogEnabled'; Label = 'Receive router logs (Windows may ask to allow it through the firewall)'; Type = 'bool' },
+    @{ Key = 'SyslogPort'; Label = 'UDP port (514 is the standard)'; Type = 'int'; Min = 1; Max = 65535 },
+    @{ Key = 'SyslogAlertLevel'; Label = 'Alert from level (0 emergency ... 3 error, 4 warning, 7 debug)'; Type = 'int'; Min = 0; Max = 7 },
+    @{ Section = 'DEVICE GROUPS / LAG SPIKES' },
+    @{ Key = 'MutedGroups'; Label = 'No join / leave alerts for these groups (comma separated, e.g. Guests, IoT)'; Type = 'text'; Width = 300 },
+    @{ Key = 'SpikeAlerts'; Label = 'Alert when there are 5+ lag spikes within 10 minutes'; Type = 'bool' },
+    @{ Section = 'AIKO (assistant)' },
+    @{ Key = 'AikoQuiet'; Label = 'Quiet AIKO: only speaks up about warnings, problems and speed tests'; Type = 'bool' },
+    @{ Key = 'AikoGreeting'; Label = 'Morning greeting with how the night went'; Type = 'bool' },
     @{ Section = 'OTHER SUBNETS / VLANS (scanned by ping through the router; no MAC addresses)' },
     @{ Key = 'ExtraSubnets'; Label = 'Extra ranges, comma separated (e.g. 192.168.20.0/24, 10.0.30.0/24; /22 - /30)'; Type = 'text'; Width = 380 },
     @{ Section = 'WEEKLY REPORT (to Discord / ntfy above, and Data\Networks\<network>\weekly-reports.log)' },
@@ -330,6 +350,9 @@ $script:SetWords = @{
     'DiscordWebhook'        = 'discord webhook'
     'NtfyUrl'               = 'ntfy push'
     'CertWarnDays'          = 'certificate ssl tls https domain expiry expire'
+    'ROUTER LOGS'           = 'syslog router log logs remote logging'
+    'DEVICE GROUPS / LAG SPIKES' = 'group groups mute muted spikes lag latency jitter'
+    'AIKO'                  = 'aiko assistant character mascot quiet greeting talk chatty'
     'PingTargets'           = 'ping graph targets latency'
 }
 

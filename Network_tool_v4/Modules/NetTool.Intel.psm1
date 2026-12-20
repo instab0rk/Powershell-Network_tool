@@ -594,6 +594,36 @@ function Get-NtExposure {
     , ([string[]]$f.ToArray())
 }
 
+# Makers whose devices (at least older models) ship with a well-known factory login. The tool never
+# tries to log in anywhere: this is only a reminder to check that the factory login was changed.
+$script:FactoryLogin = @(
+    @('Hikvision', 'camera'), @('Dahua', 'camera'), @('Foscam', 'camera'), @('Amcrest', 'camera'), @('Uniview', 'camera'), @('Axis Comm', 'camera'),
+    @('TP-Link', 'router / access point'), @('TP-LINK', 'router / access point'), @('D-Link', 'router / camera'), @('NETGEAR', 'router'), @('Netgear', 'router'),
+    @('Linksys', 'router'), @('Belkin', 'router'), @('Zyxel', 'router'), @('ZyXEL', 'router'), @('Tenda', 'router'), @('Huawei', 'router / modem'),
+    @('ZTE', 'router / modem'), @('Sagemcom', 'router / modem'), @('Technicolor', 'router / modem'), @('Arris', 'modem'), @('ASUSTek', 'router'),
+    @('Ubiquiti', 'network device'), @('MikroTik', 'router'), @('Routerboard', 'router'), @('Cisco', 'network device'), @('Edimax', 'network device'),
+    @('Raspberry Pi', 'Raspberry Pi (old images: SSH login)'), @('QNAP', 'NAS (older firmware)'), @('Brother', 'printer'), @('Kyocera', 'printer'), @('Ricoh', 'printer')
+)
+
+# '' or a short hint like "factory login? (TP-Link router / access point)". Only for devices with
+# an admin interface open (web, Telnet or SSH).
+function Get-NtDefaultLoginHint {
+    [CmdletBinding()]
+    param([string]$Vendor = '', [string]$Model = '', [int[]]$Ports = @(), [string]$Role = '')
+    if ($Role -eq 'This PC') { return '' }
+    $admin = $false
+    foreach ($p in 80, 443, 8080, 8443, 8000, 8081, 23, 22) { if ($Ports -contains $p) { $admin = $true } }
+    if (-not $admin) { return '' }
+    $hay = ('{0} {1}' -f $Vendor, $Model)
+    foreach ($f in $script:FactoryLogin) {
+        if ($hay.IndexOf([string]$f[0], [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if ([string]$f[0] -eq 'Raspberry Pi' -and -not ($Ports -contains 22)) { continue }
+            return ('factory login? ({0} {1})' -f $f[0], $f[1])
+        }
+    }
+    ''
+}
+
 function Invoke-NtIntel {
     [CmdletBinding()]
     param([string[]]$Targets = @(), [string[]]$LocalIPs = @(), [bool]$DoPorts = $true, [bool]$DoSsdp = $true, [string]$Gateway = '')
@@ -666,5 +696,5 @@ function Merge-NtIntelResult {
     Write-NtLog -Message ('Intel scan done: {0} hosts probed, {1} with open ports' -f @($Result.Hosts.Keys).Count, $withPorts)
 }
 
-Export-ModuleMember -Function Import-NtOuiFile, Update-NtOuiDatabase, Get-NtOuiCount, Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
+Export-ModuleMember -Function Get-NtDefaultLoginHint, Import-NtOuiFile, Update-NtOuiDatabase, Get-NtOuiCount, Get-NtShortHostName, Get-NtDisplayName, Get-NtVendor, Get-NtPortName, Invoke-NtPortScan, Invoke-NtSsdp, Get-NtNetInfo, Get-NtWifiInfo,
     Get-NtDeviceGuess, Get-NtHostIntel, Get-NtUpnpPortMaps, Get-NtExposure, Invoke-NtIntel, Start-NtIntelJob, Merge-NtIntelResult

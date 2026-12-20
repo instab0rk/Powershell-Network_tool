@@ -61,6 +61,14 @@ public static class NtGlyphV1 {
                 case "light": O(8, 6.5f, 5); L(6, 12, 10, 12); L(6.5f, 14, 9.5f, 14); L(8, 6.5f, 8, 11.5f); break;
                 case "plug": RR(3, 5, 10, 9.5f, 2.5f); L(6, 1.5f, 6, 5); L(10, 1.5f, 10, 5); D(8, 10, 0.9f); break;
                 case "thermostat": O(8, 8, 6.5f); L(8, 8, 11, 5); D(8, 8, 1.1f); break;
+                case "live":
+                    // connected network: Wi-Fi arcs over a router, with a filled "active" dot
+                    g.DrawArc(p, X(4.5f), Y(3.5f), 7 * k, 7 * k, 220, 100);
+                    g.DrawArc(p, X(2), Y(1), 12 * k, 12 * k, 220, 100);
+                    R(2, 9.5f, 12, 5);
+                    D(5, 12, 0.8f); D(8, 12, 0.8f);
+                    D(12.5f, 3, 2.2f);
+                    break;
                 case "iot": R(4, 4, 8, 8); R(6.5f, 6.5f, 3, 3); for (int i = 0; i < 2; i++) { float v = 6 + i * 4; L(v, 1.5f, v, 4); L(v, 12, v, 14.5f); L(1.5f, v, 4, v); L(12, v, 14.5f, v); } break;
                 default: O(8, 8, 6.5f); D(8, 8, 1.6f); break;
             }

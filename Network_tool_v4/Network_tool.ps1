@@ -396,26 +396,29 @@ $canvas.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]
 $scroll.Controls.Add($canvas)
 $pageTopo.Controls.AddRange(@($scroll, $right))         # Fill control first
 
-# saved networks: a drop-down at the top left of the topology to look at the map of another network
-# in Data\Networks (read-only), and a button back to the network this PC is on
-$topoBar = New-Object System.Windows.Forms.FlowLayoutPanel
-$topoBar.AutoSize = $true
-$topoBar.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-$topoBar.WrapContents = $false
-$topoBar.BackColor = $cBack
-$topoBar.Location = New-Object System.Drawing.Point(4, 4)
+# saved networks: a drop-down in the address bar to look at another network in Data\Networks
+# (Topology, LAN details, Device timeline, Health and Events; read-only), and a button back to
+# the network this PC is on. The controls are placed in the address bar further down.
 $topoNets = New-Object System.Windows.Forms.ComboBox
 $topoNets.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-$topoNets.Width = 330
-$topoNets.Margin = New-Object System.Windows.Forms.Padding(0, 2, 6, 0)
+$topoNets.Dock = [System.Windows.Forms.DockStyle]::Left
+$topoNets.Width = 300
 $topoLive = New-Object System.Windows.Forms.Button
-$topoLive.Text = 'Back to connected network'
-$topoLive.AutoSize = $true
-$topoLive.Visible = $false
-$topoLive.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
-$topoBar.Controls.AddRange(@($topoNets, $topoLive))
-$pageTopo.Controls.Add($topoBar)
-$topoBar.BringToFront()
+$topoLive.Text = ''
+$topoLive.Dock = [System.Windows.Forms.DockStyle]::Left
+$topoLive.Width = 34
+$topoLive.Enabled = $false
+# icon button: "active network" picture, bright when there is a saved network to leave
+$topoLive.Add_Paint({
+    param($sender, $e)
+    try {
+        $c = Get-NtColor 'Text'
+        if (-not $sender.Enabled) { $c = Get-NtColor 'Line' }
+        $sz = [single]([Math]::Min($sender.ClientSize.Width, $sender.ClientSize.Height) - 10)
+        if ($sz -lt 8) { $sz = 8 }
+        [NtGlyphV1]::Draw($e.Graphics, 'live', [single](($sender.ClientSize.Width - $sz) / 2), [single](($sender.ClientSize.Height - $sz) / 2), $sz, $c)
+    } catch { }
+})
 $script:TopoView = $null          # $null = live; else a read-only state built from a saved network folder
 $script:TopoNetDirs = @()
 $script:TopoComboBusy = $false
@@ -583,8 +586,24 @@ $omni.ForeColor = $cText
 $omni.Font = New-NtThemeFont 10.5
 $omni.TabStop = $false
 $omniHost.Controls.Add($omni)
-$nav.Controls.AddRange(@($omniHost, $navGap, $navFwd, $navBack))     # Fill first, then left-docked from the left edge
-foreach ($b in @($navBack, $navFwd)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
+$navGap2 = New-Object System.Windows.Forms.Panel
+$navGap2.Dock = [System.Windows.Forms.DockStyle]::Left
+$navGap2.Width = 6
+$navGap2.BackColor = $cBack
+# Fill first, then the left-docked parts from the inside out: < > | live | drop-down | bar
+$navGap4 = New-Object System.Windows.Forms.Panel
+$navGap4.Dock = [System.Windows.Forms.DockStyle]::Left
+$navGap4.Width = 4
+$navGap4.BackColor = $cBack
+$nav.Controls.AddRange(@($omniHost, $navGap2, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
+$tooltip.SetToolTip($topoLive, 'Back to connected network')
+$topoNets.BackColor = (Get-NtPalette)['Input']
+$topoNets.ForeColor = $cText
+$topoNets.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+$topoNets.Font = New-NtThemeFont 10.5
+$topoNets.TabStop = $false
+$tooltip.SetToolTip($topoNets, 'Network shown in Topology, LAN details, Device timeline, Health and Events (saved networks are read-only)')
 $tooltip.SetToolTip($navBack, 'Back (Alt+Left, mouse back button)')
 $tooltip.SetToolTip($navFwd, 'Forward (Alt+Right, mouse forward button)')
 $stage.Controls.Add($nav)
@@ -803,10 +822,19 @@ function New-TopoViewState {
     $label = Split-Path -Leaf $Dir
     $gwIp = ''; $gwMac = ''; $last = ''
     if ($null -ne $info) { $label = [string]$info.Label; $gwIp = [string]$info.GwIP; $gwMac = [string]$info.GwMac; $last = [string]$info.LastSeen }
-    $vs = New-NtState
+    # a shallow copy keeps the UI parts (LAN details, Events, timeline controls, hooks, settings);
+    # all data parts are replaced by the saved network's
+    $vs = $State.Clone()
+    foreach ($k in 'Nodes', 'Lines', 'Captions') { $vs[$k] = New-Object System.Collections.ArrayList }
+    $vs.Cache = [hashtable]::Synchronized(@{})
+    $vs.Intel = @{}; $vs.Mdns = @{}; $vs.Stats = @{}; $vs.Known = @{}
+    $vs.Selected = $null; $vs.SelKey = ''; $vs.Hover = $null; $vs.LastDetail = ''
+    $vs.Down = New-Object System.Collections.ArrayList; $vs.Up = New-Object System.Collections.ArrayList
+    $vs.DnsServers = [string[]]@(); $vs.GwIP = ''; $vs.ScanNo = 0; $vs.Spikes = $null; $vs.Syslog = $null
     $vs.Mon = New-NtMonitorState -DataDir $Dir
-    Import-NtInventory -State $vs
-    $vs.Settings = $State.Settings
+    $vs.Mon.RootDir = [string]$State.Mon.RootDir
+    foreach ($imp in 'Import-NtInventory', 'Import-NtSpeedHistory', 'Import-NtApStats', 'Import-NtKnownAps', 'Import-NtLastState', 'Import-NtSleeps') { try { & $imp -State $vs } catch { } }
+    try { Initialize-NtPresence -State $vs } catch { }
     $model = ''
     try { $rj = [System.IO.File]::ReadAllText((Join-Path $Dir 'router.json')) | ConvertFrom-Json; $model = [string]$rj.Model } catch { }
     # devices: the router from network.json, the rest from the inventory
@@ -874,9 +902,42 @@ function Set-TopoView {
     else {
         try { $script:TopoView = New-TopoViewState $Dir } catch { Write-GuiError 'Saved network' $_; $script:TopoView = $null }
     }
-    $topoLive.Visible = ($null -ne $script:TopoView)
+    $topoLive.Enabled = ($null -ne $script:TopoView)
+    $topoLive.Invalidate()
+    # saved history (Health graphs) loads in the background
+    if ($null -ne $script:TopoView) {
+        if ($null -eq $State.Runspaces['ViewHist']) { $State.Runspaces['ViewHist'] = New-NtRunspace }
+        if ($null -eq $script:ViewHistJob) { try { $script:ViewHistJob = @{ Worker = (Start-NtHistoryLoad -State $script:TopoView -Runspace $State.Runspaces['ViewHist']); For = $script:TopoView } } catch { } }
+        else { $script:ViewHistAgain = $true }
+    }
     Update-TopoNetList
     Update-Canvas
+    # make the other saved-network pages redraw from the new source
+    try { $State.EvTl.Loaded = [DateTime]::MinValue } catch { }
+    try { $State.Info.Force = [int]$State.Info.Force + 1; $State.Info.LastTick = [long]-5000; Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo) } catch { }
+    try { Update-NtEventsTab -State $State -Visible ($tabs.SelectedTab -eq $pageEvents) } catch { }
+    try { $State.PresUi.Canvas.Invalidate() } catch { }
+    try { $mon.Health.Canvas.Invalidate() } catch { }
+    $script:NavText = ''
+}
+
+# Main timer: finish loading a saved network's history.
+$script:ViewHistJob = $null
+$script:ViewHistAgain = $false
+function Update-ViewHistory {
+    $j = $script:ViewHistJob
+    if ($null -eq $j -or -not (Test-NtWorkerDone $j.Worker)) { return }
+    $script:ViewHistJob = $null
+    $res = $null
+    try { $res = Complete-NtWorker $j.Worker } catch { }
+    if ($null -ne $script:TopoView -and [object]::ReferenceEquals($j.For, $script:TopoView)) {
+        try { Merge-NtHistoryLoad -State $script:TopoView -Result $res } catch { }
+        try { $mon.Health.Canvas.Invalidate() } catch { }
+    }
+    if ($script:ViewHistAgain -and $null -ne $script:TopoView) {
+        $script:ViewHistAgain = $false
+        try { $script:ViewHistJob = @{ Worker = (Start-NtHistoryLoad -State $script:TopoView -Runspace $State.Runspaces['ViewHist']); For = $script:TopoView } } catch { }
+    }
 }
 
 $topoNets.Add_DropDown({ try { Update-TopoNetList } catch { } })
@@ -894,7 +955,6 @@ function Update-Canvas {
     $wPx = [Math]::Max(300, $scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
     $w = [int][Math]::Max(400, $wPx / $s)              # logical width for the layout
     $ts = Get-TopoState
-    $ts['HeadX'] = [int](($topoBar.Width + 14) / $s)
     $res = @(Update-NtLayout -State $ts -Width $w)
     $h = 120
     if ($res.Count -gt 0) { $h = ConvertTo-NtInt $res[$res.Count - 1] 120 }
@@ -909,7 +969,7 @@ function Update-Canvas {
     }
     $ts.LastDetail = Get-NtNodeDetail -State $ts -Node $ts.Selected
     if ($null -ne $script:TopoView -and $null -eq $ts.Selected) {
-        $ts.LastDetail = ('SAVED NETWORK (not connected): {0}{1}{2}{1}{3} known devices. This is the map from the last visit - nothing is pinged.{1}Click a device for its saved details; "Back to connected network" returns to the live view.' -f $ts.ViewLabel, "`r`n", $ts.ViewNote, $ts.Mon.Inventory.Count)
+        $ts.LastDetail = ('SAVED NETWORK (not connected): {0}{1}{2}{1}{3} known devices. This is the map from the last visit - nothing is pinged.{1}LAN details, Device timeline, Health and Events show this network too; Ping graph, Path, Wi-Fi, speed tests and tools stay on the connected one.{1}Click a device for its saved details; the connected-network button left of the drop-down returns to the live view.' -f $ts.ViewLabel, "`r`n", $ts.ViewNote, $ts.Mon.Inventory.Count)
     }
     Set-NtTextKeepScroll $details $ts.LastDetail
     $canvas.Invalidate()
@@ -1492,7 +1552,7 @@ $mon.Path.Canvas.Add_Paint({
 })
 $mon.Health.Canvas.Add_Paint({
     param($sender, $e)
-    try { [void](Invoke-NtCachedPaint $sender $e { param($g) Invoke-NtPaintMonitorCanvas -State $State -Ui $mon.Health -Which 'Health' -Graphics $g }) } catch { Write-GuiError 'Paint (health)' $_ }
+    try { [void](Invoke-NtCachedPaint $sender $e { param($g) Invoke-NtPaintMonitorCanvas -State (Get-TopoState) -Ui $mon.Health -Which 'Health' -Graphics $g }) } catch { Write-GuiError 'Paint (health)' $_ }
 })
 $mon.Wifi.Canvas.Add_Paint({
     param($sender, $e)
@@ -1599,7 +1659,7 @@ function Edit-DeviceLabel {
     $prompt = ('Name for {0} ({1}). Leave empty to remove the label.' -f $ip, $row.Mac)
     $new = [Microsoft.VisualBasic.Interaction]::InputBox($prompt, 'Device label', $current)
     if ($new -ne $current) {
-        Set-NtDeviceLabel -State $State -Device $row.Device -Label $new
+        Set-NtDeviceLabel -State (Get-TopoState) -Device $row.Device -Label $new
         $State.Info.Force = [int]$State.Info.Force + 1
         $State.Info.LastTick = [long]-5000
         Update-Canvas
@@ -1649,8 +1709,8 @@ $infoMenu.Add_Opening({
         $miPinDev.Checked = ($null -ne $r -and (Test-Pinned ('dev:' + (Get-NtInventoryKey $r.Device))))
     } catch { }
 })
-$miWatchOn.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State $State -Device $r.Device -Which 'On' -Enabled (-not $miWatchOn.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
-$miWatchOff.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State $State -Device $r.Device -Which 'Off' -Enabled (-not $miWatchOff.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
+$miWatchOn.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State (Get-TopoState) -Device $r.Device -Which 'On' -Enabled (-not $miWatchOn.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
+$miWatchOff.Add_Click({ try { $r = Get-SelectedInfoRow; if ($r) { Set-NtDeviceWatch -State (Get-TopoState) -Device $r.Device -Which 'Off' -Enabled (-not $miWatchOff.Checked) } } catch { Write-GuiError 'Watch device' $_ } })
 $State.Info.List.Add_MouseDown({
     param($sender, $e)
     try {
@@ -1799,7 +1859,8 @@ function Invoke-PinAction {
 function Edit-DeviceDetails {
     $row = Get-SelectedInfoRow
     if ($null -eq $row) { return }
-    $e = Get-NtInventoryEntry -State $State -Device $row.Device
+    $vst = Get-TopoState                         # a saved network's devices are edited in its own folder
+    $e = Get-NtInventoryEntry -State $vst -Device $row.Device
     $s = Get-NtUiScale
     $dlg = New-Object System.Windows.Forms.Form
     $dlg.Text = ('Device details - {0} {1}' -f $row.IP, $row.Mac)
@@ -1822,21 +1883,21 @@ function Edit-DeviceDetails {
         $dlg.Controls.AddRange(@($l, $Ctl))
     }
     $tLabel = New-Object System.Windows.Forms.TextBox
-    $tLabel.Text = [string](Get-NtDeviceLabel -State $State -Device $row.Device)
+    $tLabel.Text = [string](Get-NtDeviceLabel -State $vst -Device $row.Device)
     $cGroup = New-Object System.Windows.Forms.ComboBox
     $cGroup.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
-    foreach ($g in (Get-NtDeviceGroups -State $State -Which 'Group')) { [void]$cGroup.Items.Add($g) }
+    foreach ($g in (Get-NtDeviceGroups -State $vst -Which 'Group')) { [void]$cGroup.Items.Add($g) }
     $cRoom = New-Object System.Windows.Forms.ComboBox
     $cRoom.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDown
-    foreach ($g in (Get-NtDeviceGroups -State $State -Which 'Room')) { [void]$cRoom.Items.Add($g) }
+    foreach ($g in (Get-NtDeviceGroups -State $vst -Which 'Room')) { [void]$cRoom.Items.Add($g) }
     # icon: automatic (the guess) or one of the list, each shown with its picture
     $autoIcon = ''
     try {
         $tmpInv = $null
         $ik = Get-NtInventoryKey $row.Device
-        if ($State.Mon.Inventory.ContainsKey($ik)) { $tmpInv = [string]$State.Mon.Inventory[$ik]['Icon']; $State.Mon.Inventory[$ik]['Icon'] = '' }
-        $autoIcon = Get-NtDeviceIcon -State $State -Device $row.Device
-        if ($null -ne $tmpInv) { $State.Mon.Inventory[$ik]['Icon'] = $tmpInv }
+        if ($vst.Mon.Inventory.ContainsKey($ik)) { $tmpInv = [string]$vst.Mon.Inventory[$ik]['Icon']; $vst.Mon.Inventory[$ik]['Icon'] = '' }
+        $autoIcon = Get-NtDeviceIcon -State $vst -Device $row.Device
+        if ($null -ne $tmpInv) { $vst.Mon.Inventory[$ik]['Icon'] = $tmpInv }
     } catch { }
     $iconKeys = @('') + @(Get-NtDeviceIconList | ForEach-Object { [string]$_[0] })
     $cIcon = New-Object System.Windows.Forms.ComboBox
@@ -1888,7 +1949,7 @@ function Edit-DeviceDetails {
     $ok.Font = $fnt; $cancel.Font = $fnt
     if ($dlg.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
         $iconPick = [string]$iconKeys[[Math]::Max(0, $cIcon.SelectedIndex)]
-        Set-NtDeviceDetails -State $State -Device $row.Device -Label $tLabel.Text -Group $cGroup.Text -Room $cRoom.Text -Note $tNote.Text -Icon $iconPick
+        Set-NtDeviceDetails -State $vst -Device $row.Device -Label $tLabel.Text -Group $cGroup.Text -Room $cRoom.Text -Note $tNote.Text -Icon $iconPick
         $State.Info.Force = [int]$State.Info.Force + 1
         $State.Info.LastTick = [long]-5000
         Update-Canvas
@@ -2077,6 +2138,7 @@ function Get-NavPath {
     $parts = New-Object System.Collections.ArrayList
     $net = Get-NtDataNetworkLabel -State $State
     if ($net -eq '') { $net = 'no network' }
+    if ($null -ne $script:TopoView -and $tabs.SelectedTab -in @($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents)) { $net = ('{0} (saved, not connected)' -f $script:TopoView.ViewLabel) }
     [void]$parts.Add($net)
     $sel = $tabs.SelectedTab
     if ($null -eq $sel) { return ($parts -join '  >  ') }
@@ -2211,6 +2273,7 @@ $script:KeyFilter.add_Export({ try { if ($btnExport.Enabled) { $btnExport.Perfor
 $script:KeyFilter.add_Back({ try { Invoke-NavStep -1 } catch { } })
 $script:KeyFilter.add_Forward({ try { Invoke-NavStep 1 } catch { } })
 [System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
+$State.Hooks.ViewState = { $script:TopoView }
 $State.Hooks.Export = { try { if ($btnExport.Enabled) { $btnExport.PerformClick() } } catch { } }
 $State.Hooks.ShowCmdsTab = { $tabs.SelectedTab = $pageCmds }
 $State.Hooks.Palette = { try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } }
@@ -2426,12 +2489,12 @@ $btnExport.Add_Click({
         $bmp = $null
         switch ($target) {
             'Topology'    { $bmp = New-TopologyExport }
-            'LAN details' { $bmp = New-NtInfoBitmap -State $State }
-            'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, [int]($mon.Health.Canvas.Width / (Get-NtUiScale)))) }
+            'LAN details' { $bmp = New-NtInfoBitmap -State (Get-TopoState) }
+            'Health'      { $bmp = New-NtMonitorBitmap -State (Get-TopoState) -Which 'Health' -Width ([Math]::Max(900, [int]($mon.Health.Canvas.Width / (Get-NtUiScale)))) }
             'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, [int]($mon.Path.Canvas.Width / (Get-NtUiScale)))) }
             'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PGUi.Canvas.Width / (Get-NtUiScale)))) }
             'Events'      { $bmp = New-NtEventsBitmap -State $State -Width ([Math]::Max(1000, [int]($State.EvUi.Canvas.Width / (Get-NtUiScale)))) }
-            'Device timeline' { $bmp = New-NtPresenceBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PresUi.Canvas.Width / (Get-NtUiScale)))) }
+            'Device timeline' { $bmp = New-NtPresenceBitmap -State (Get-TopoState) -Width ([Math]::Max(1000, [int]($State.PresUi.Canvas.Width / (Get-NtUiScale)))) }
             'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, [int]($mon.Wifi.Canvas.Width / (Get-NtUiScale)))) }
             'Speed test'  {
                 $sc = $State.Speed.Canvas
@@ -2621,6 +2684,7 @@ $timer.Add_Tick({
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
         Update-NtToolsTab -State $State
         try { Update-NavBar } catch { }
+        try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
         try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
         try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }

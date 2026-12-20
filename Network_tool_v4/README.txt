@@ -744,13 +744,19 @@ DEVICE UPTIME LEADERBOARD (Tools)
   absence and when it was last seen, for 1 / 7 / 30 days, sorted by least online,
   most drops or most online. Always-on devices with many drops are marked "flaky".
 
-SAVED NETWORKS IN THE TOPOLOGY
-  The drop-down at the top left of the Topology tab lists every network in
-  Data\Networks (the connected one first, marked * ... (connected)). Pick another
-  one to see its map from the last visit: router and known devices with your
-  labels, groups, rooms, notes and icons; click a device for its saved details.
-  Nothing is pinged or scanned and nothing is changed in that folder. The header
-  says NOT CONNECTED and when you were last there. "Back to connected network"
-  (or picking the connected one) returns to the live map; the other tabs always
-  show the connected network. Switching to the network you are viewing returns
-  to the live view by itself.
+SAVED NETWORKS (address bar)
+  The drop-down in the address bar (after < > and the connected-network button) lists every network in
+  Data\Networks, the connected one first ("* ... (connected)"). Pick another one
+  to look at it while you are not connected - read-only, nothing is pinged:
+    Topology        the map from the last visit (router, known devices, icons)
+    LAN details     its known devices with labels, groups, rooms, notes
+    Device timeline its saved timeline
+    Health          its saved history (loads in the background) and outages
+    Events          its alerts, outages, lag spikes and router log
+  Ping graph, Path, Wi-Fi, speed tests, Tools and Settings stay on the connected
+  network. The address bar says "(saved, not connected)" on the pages that show
+  the saved network. Labels, groups, rooms, notes, icons and watches you edit
+  there are saved in that network's folder. The "connected network" button (the
+  active-network icon left of the drop-down) or picking the connected one returns
+  to live data;
+  connecting to the network you are viewing does that by itself.

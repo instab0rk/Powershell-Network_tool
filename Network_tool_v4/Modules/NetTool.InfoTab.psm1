@@ -168,6 +168,7 @@ function Get-NtInfoTip {
 function Get-NtInfoRows {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
+    $State = Resolve-NtViewState $State          # a saved network picked in the address bar
     $rows = New-Object System.Collections.ArrayList
     foreach ($s in @($State.Topology.Subnets)) {
         $all = @($s.Hosts)
@@ -338,6 +339,16 @@ function Get-NtInfoNetText {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State)
     $L = New-Object System.Collections.ArrayList
+    if ($State -is [hashtable] -and $State.ContainsKey('ViewLabel')) {
+        # a saved network picked in the address bar
+        [void]$L.Add(('SAVED NETWORK (not connected): {0}' -f $State.ViewLabel))
+        [void]$L.Add(('  {0}   folder {1}' -f $State.ViewNote, $State.ViewDir))
+        $gwTxt = '-'
+        foreach ($s in @($State.Topology.Subnets)) { if ($s.HasGateway) { $gwTxt = ('{0}  {1}' -f $s.Gateway.IP, $s.Gateway.Mac).Trim() } }
+        [void]$L.Add(('  Router {0}   {1}' -f $gwTxt, [string]$State.Public.Org))
+        [void]$L.Add(('  {0} known devices (offline: not pinged or scanned now). Labels, groups, rooms, notes and icons can still be edited.' -f $State.Mon.Inventory.Count))
+        return (($L.ToArray()) -join "`r`n")
+    }
     $nets = @($State.IntelNets)
     if ($nets.Count -eq 0) {
         [void]$L.Add('Collecting adapter details...')
@@ -417,6 +428,7 @@ function ConvertTo-NtInfoTsv {
 function Update-NtInfoTab {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [bool]$Visible)
+    $State = Resolve-NtViewState $State          # a saved network picked in the address bar
     $info = $State.Info
     if ($null -eq $info -or $info.Count -eq 0) { return }
     if (-not $Visible) { return }

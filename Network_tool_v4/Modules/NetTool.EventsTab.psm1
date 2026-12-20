@@ -66,8 +66,9 @@ function Update-NtEventData {
     param([Parameter(Mandatory)]$State, [switch]$Force)
     $ev = $State.EvTl
     $now = Get-Date
-    if (-not $Force -and ($now - [DateTime]$ev.Loaded).TotalSeconds -lt 60 -and [int]$ev.MonVer -eq [int]$State.Mon.Ver) { return }
+    if (-not $Force -and ($now - [DateTime]$ev.Loaded).TotalSeconds -lt 60 -and [int]$ev.MonVer -eq [int]$State.Mon.Ver -and [string]$ev.Dir -eq [string]$State.Mon.DataDir) { return }
     $ev.Loaded = $now
+    $ev.Dir = [string]$State.Mon.DataDir
     $ev.MonVer = [int]$State.Mon.Ver
     $since = $now.AddDays(-7)
     $marks = New-Object System.Collections.ArrayList
@@ -312,7 +313,7 @@ function New-NtEventsTab {
         try {
             [void](Invoke-NtCachedPaint $sender $e {
                 param($g)
-                $st = $script:EvState
+                $st = Resolve-NtViewState $script:EvState
                 $sc = $st.EvUi.Scroll
                 $s = Get-NtUiScale
                 $wPx = [Math]::Max(400, $sc.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
@@ -339,7 +340,7 @@ function New-NtEventsTab {
     $canvas.Add_MouseWheel({
         param($sender, $e)
         try {
-            $st = $script:EvState; $ev = $st.EvTl
+            $st = Resolve-NtViewState $script:EvState; $ev = $st.EvTl
             $s = Get-NtUiScale
             $wl = [Math]::Max(700, ($sender.Width / $s))
             $frac = [Math]::Max(0.0, [Math]::Min(1.0, (($e.X / $s) - 140) / ($wl - 156)))
@@ -365,7 +366,7 @@ function New-NtEventsTab {
 
 function Invoke-NtEventsAction {
     param([string]$Action)
-    $st = $script:EvState; $ev = $st.EvTl
+    $st = Resolve-NtViewState $script:EvState; $ev = $st.EvTl
     switch ($Action) {
         'back' { $ev.End = ([DateTime]$ev.End).AddMinutes(-[double]$ev.SpanMin / 2); $ev.Follow = $false }
         'fwd'  { $ev.End = ([DateTime]$ev.End).AddMinutes([double]$ev.SpanMin / 2); if ($ev.End -ge (Get-Date)) { $ev.End = Get-Date; $ev.Follow = $true } }
@@ -380,6 +381,7 @@ function Invoke-NtEventsAction {
 function Update-NtEventsTab {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [bool]$Visible)
+    $State = Resolve-NtViewState $State
     if (-not $Visible -or $null -eq $State.EvTl) { return }
     $before = [DateTime]$State.EvTl.Loaded
     Update-NtEventData -State $State

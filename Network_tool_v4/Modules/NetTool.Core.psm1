@@ -315,7 +315,18 @@ function Invoke-NtCachedPaint {
     $true
 }
 
-Export-ModuleMember -Function Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
+# The state the "saved network" pages should show: the network picked in the address bar's drop-down
+# (a read-only copy of the state built from Data\Networks\<name>) or, normally, $State itself.
+function Resolve-NtViewState {
+    [CmdletBinding()]
+    param($State)
+    if ($null -ne $State -and $State -is [hashtable] -and $null -ne $State.Hooks -and $null -ne $State.Hooks.ViewState) {
+        try { $v = & $State.Hooks.ViewState; if ($null -ne $v) { return $v } } catch { }
+    }
+    $State
+}
+
+Export-ModuleMember -Function Resolve-NtViewState, Get-NtUiScale, Set-NtUiScale, Set-NtUiBusy, Test-NtUiBusy, Invoke-NtCachedPaint, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
     Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

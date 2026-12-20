@@ -410,7 +410,7 @@ function New-NtPresenceTab {
     $canvas.Add_Paint({
         param($sender, $e)
         try {
-            $st = $script:PrState
+            $st = Resolve-NtViewState $script:PrState
             $sc = $st.PresUi.Scroll
             [void](Invoke-NtCachedPaint $sender $e {
                 param($g)
@@ -426,8 +426,8 @@ function New-NtPresenceTab {
         } catch { Write-NtLog -Level Error -Message ('Paint (device timeline): {0}' -f $_.Exception.Message) }
     })
     $scroll.Add_Resize({ param($sender, $e) try { $sender.Controls[0].Invalidate() } catch { } })
-    $b24.Add_Click({ try { $script:PrState.Pres.Mode = '24h'; $script:PrState.PresUi.Canvas.Invalidate() } catch { } })
-    $b7.Add_Click({ try { $script:PrState.Pres.Mode = '7d'; $script:PrState.PresUi.Canvas.Invalidate() } catch { } })
+    $b24.Add_Click({ try { (Resolve-NtViewState $script:PrState).Pres.Mode = '24h'; $script:PrState.PresUi.Canvas.Invalidate() } catch { } })
+    $b7.Add_Click({ try { (Resolve-NtViewState $script:PrState).Pres.Mode = '7d'; $script:PrState.PresUi.Canvas.Invalidate() } catch { } })
     $State.PresUi = @{ Page = $page; Scroll = $scroll; Canvas = $canvas }
     $page
 }

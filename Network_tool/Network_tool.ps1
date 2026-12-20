@@ -43,6 +43,10 @@ param(
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
 $script:AppVersion = '1.0.0'
+# The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
+# code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
+# setting Settings -> UPDATES -> repository overrides it when filled in.
+$script:UpdateRepoDefault = 'https://github.com/instab0rk/Powershell-Network_tool.git'
 
 $appDir = $PSScriptRoot
 if (-not $appDir) { $appDir = (Get-Location).Path }
@@ -1187,7 +1191,7 @@ function Start-UpdateCheck {
     param([bool]$Manual = $false)
     if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
     $script:UpdManual = $Manual
-    $script:UpdJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Get-NtUpdateInfo' -Arguments @{ Root = [string]$root; Repo = [string]$State.Settings['UpdateRepo']; Current = [string]$script:AppVersion }
+    $script:UpdJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Get-NtUpdateInfo' -Arguments @{ Root = [string]$root; Repo = $(if ([string]$State.Settings['UpdateRepo'] -ne '') { [string]$State.Settings['UpdateRepo'] } else { [string]$script:UpdateRepoDefault }); Current = [string]$script:AppVersion }
 }
 function Update-UpdateCheck {
     if ($null -ne $script:UpdApplyJob) {
@@ -1210,8 +1214,12 @@ function Update-UpdateCheck {
         $i = $null; try { $i = Complete-NtWorker $w } catch { }
         $State.Settings['LastUpdateCheck'] = (Get-Date).ToString('yyyy-MM-dd HH:mm'); try { Save-NtAppSettings -State $State } catch { }
         if ($null -eq $i) { return }
-        if ([string]$i.Error -ne '') { Write-NtLog -Level Warn -Message ('Update check: ' + $i.Error); if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('Could not check for updates: ' + $i.Error), 'Network tool update') }; return }
-        if (-not [bool]$i.Available) { Write-NtLog ('Update check: up to date ({0})' -f $i.Current); if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('The Network tool is up to date ({0}).' -f $i.Current), 'Network tool update') }; return }
+        if ([string]$i.Error -ne '') {
+            Write-NtLog -Level Warn -Message ('Update check: ' + $i.Error)
+            if (-not $script:UpdManual) { Add-NtAlert -State $State -Level 'info' -Text ('Could not check for updates: {0}' -f $i.Error) }
+        }
+        if ([string]$i.Error -ne '') { if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('Could not check for updates: ' + $i.Error), 'Network tool update') }; return }
+        if (-not [bool]$i.Available) { Write-NtLog ('Update check: up to date ({0}; newest release {1})' -f $i.Current, $i.Latest); if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('The Network tool is up to date.{0}{0}This copy: {1}{0}Newest on GitHub: {2}{0}Checked: {3}' -f [Environment]::NewLine, $i.Current, $(if ([string]$i.Latest -ne '') { [string]$i.Latest } else { '-' }), $(if ([string]$i.Mode -eq 'git') { 'git (this folder is a git copy)' } else { 'releases of ' + [string]$i.Repo })), 'Network tool update') }; return }
         if (-not $script:UpdManual -and [string]$State.Settings['UpdateSkip'] -ne '' -and [string]$State.Settings['UpdateSkip'] -eq [string]$i.Latest) { return }
         Show-UpdatePrompt $i
         return

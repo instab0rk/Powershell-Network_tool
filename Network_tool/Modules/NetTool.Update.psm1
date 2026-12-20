@@ -48,7 +48,7 @@ function Get-NtGitHubJson {
 function Get-NtUpdateInfo {
     [CmdletBinding()]
     param([string]$Root, [string]$Repo = '', [string]$Current = '0.0.0')
-    $r = @{ Mode = 'none'; Available = $false; Current = $Current; Latest = ''; Behind = 0; Log = @(); Notes = ''; ZipUrl = ''; Dirty = $false; Error = '' }
+    $r = @{ Mode = 'none'; Available = $false; Current = $Current; Latest = ''; Behind = 0; Log = @(); Notes = ''; ZipUrl = ''; Dirty = $false; Error = ''; Repo = $Repo }
     $git = Get-NtGitExe
     if ((Test-Path -LiteralPath (Join-Path $Root '.git')) -and $git -ne '') {
         $r.Mode = 'git'
@@ -65,7 +65,7 @@ function Get-NtUpdateInfo {
         $r.Dirty = (@(Invoke-NtGit $git $Root 'status --porcelain --untracked-files=no').Count -gt 0)
         return $r
     }
-    if ($Repo -notmatch '^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$') { $r.Error = 'no repository set (Settings -> UPDATES)'; return $r }
+    if ($Repo -notmatch '^[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-]+$') { $r.Error = 'no GitHub repository set (Settings -> UPDATES, owner/name)'; return $r }
     $r.Mode = 'release'
     try {
         $rel = Get-NtGitHubJson ('https://api.github.com/repos/{0}/releases/latest' -f $Repo)

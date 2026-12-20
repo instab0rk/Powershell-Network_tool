@@ -218,7 +218,7 @@ $script:Spec = @(
     @{ Key = 'AskOnNewNetwork'; Label = 'Start paused on networks the tool has not monitored before (press start once to remember a network; a pause is remembered per network too)'; Type = 'bool' },
     @{ Section = 'UPDATES (GitHub)' },
     @{ Key = 'UpdateCheck'; Label = 'Check for updates after start (once a day): git pull if this folder is a git copy, else the latest release'; Type = 'bool' },
-    @{ Key = 'UpdateRepo'; Label = 'GitHub repository for releases (owner/name; not needed for a git copy)'; Type = 'text'; Width = 260 },
+    @{ Key = 'UpdateRepo'; Label = 'GitHub repository for releases (owner/name; empty = the one built into the code)'; Type = 'text'; Width = 260 },
     @{ Section = 'NETWORKTOOL.EXE' },
     @{ Key = 'RebuildReminder'; Label = 'Remind me to run Build-Exe.ps1 when the code is newer than NetworkTool.exe'; Type = 'bool' },
     @{ Section = 'PUBLIC WI-FI MODE (hotel, cafe, airport: no scanning of other people''s devices)' },

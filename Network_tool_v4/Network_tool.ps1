@@ -41,6 +41,9 @@ param(
 # live. Run as the script both are this folder. Run as NetworkTool.exe (built by Build-Exe.ps1) the
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
+# version of this tool; compared with GitHub release tags (v1.2.3) by the update check
+$script:AppVersion = '1.0.0'
+
 $appDir = $PSScriptRoot
 if (-not $appDir) { $appDir = (Get-Location).Path }
 $script:ExePath = [string]$env:NETTOOL_EXE
@@ -187,10 +190,10 @@ if (-not $StartMinimized -and $null -eq $script:SplashExe) {
 # ------------------------------------------------------------------ modules
 $modDir = Join-Path $appDir 'Modules'
 $modNo = 0
-foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab') {
+foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Intel', 'Uptime', 'Layout', 'Render', 'Assistant', 'InfoTab', 'Web', 'Speed', 'SpeedTab', 'Monitor', 'MonitorTabs', 'Checks', 'ToolsEngine', 'ToolsTab', 'Settings', 'Notify', 'PingGraph', 'Presence', 'Mdns', 'Dashboard', 'EventsTab', 'Mqtt', 'Bluetooth', 'Extras', 'Reports', 'Extras2', 'Watch', 'AppIcon', 'ConnsTab', 'Update') {
     $p = Join-Path $modDir ('NetTool.{0}.psm1' -f $m)
     $modNo++
-    Set-SplashText ('loading {0} ({1} of 35)...' -f $m.ToLower(), $modNo)
+    Set-SplashText ('loading {0} ({1} of 36)...' -f $m.ToLower(), $modNo)
     if (-not (Test-Path -LiteralPath $p)) { Close-Splash; throw "Missing module file: $p" }
     try {
         Import-Module -Name $p -Force -DisableNameChecking -ErrorAction Stop
@@ -1169,6 +1172,101 @@ function Update-VpnWatch {
     $script:VpnGeoWanted = $false
     $script:NextVpnGeo = (Get-Date).AddMinutes(15)
     $script:VpnJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Extras2.psm1')) -Command 'Get-NtPublicGeo'
+}
+
+# ---- updates from GitHub: checked in the background about 30 s after start and then once a day
+# (not while paused or on public Wi-Fi). If there is one you are asked; "Yes" updates (git pull,
+# or the latest release), and the tool restarts - as the exe it rebuilds NetworkTool.exe first.
+$script:UpdJob = $null
+$script:UpdApplyJob = $null
+$script:UpdInfo = $null
+$script:NextUpdCheck = (Get-Date).AddSeconds(30)
+$script:UpdManual = $false
+function Get-UpdModules { @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Update.psm1')) }
+function Start-UpdateCheck {
+    param([bool]$Manual = $false)
+    if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
+    $script:UpdManual = $Manual
+    $script:UpdJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Get-NtUpdateInfo' -Arguments @{ Root = [string]$root; Repo = [string]$State.Settings['UpdateRepo']; Token = [string]$State.Settings['UpdateToken']; Current = [string]$script:AppVersion }
+}
+function Update-UpdateCheck {
+    if ($null -ne $script:UpdApplyJob) {
+        if (-not (Test-NtWorkerDone $script:UpdApplyJob)) { $State.Summary = 'Updating the Network tool...'; return }
+        $w = $script:UpdApplyJob; $script:UpdApplyJob = $null
+        $r = $null; try { $r = Complete-NtWorker $w } catch { }
+        if ($null -eq $r -or -not [bool]$r.Ok) {
+            $msg = $(if ($null -ne $r) { [string]$r.Message } else { 'no answer' })
+            Add-NtAlert -State $State -Level 'warn' -Text ('Update failed: ' + $msg)
+            [void][System.Windows.Forms.MessageBox]::Show(('The update did not work:' + [Environment]::NewLine + [Environment]::NewLine + $msg + [Environment]::NewLine + [Environment]::NewLine + 'Nothing was changed if git refused; a release update keeps the old files in Data\backups.'), 'Network tool update', 'OK', 'Warning')
+            return
+        }
+        Write-NtLog ('Update applied: {0}' -f $r.Message)
+        Restart-AfterUpdate
+        return
+    }
+    if ($null -ne $script:UpdJob) {
+        if (-not (Test-NtWorkerDone $script:UpdJob)) { return }
+        $w = $script:UpdJob; $script:UpdJob = $null
+        $i = $null; try { $i = Complete-NtWorker $w } catch { }
+        $State.Settings['LastUpdateCheck'] = (Get-Date).ToString('yyyy-MM-dd HH:mm'); try { Save-NtAppSettings -State $State } catch { }
+        if ($null -eq $i) { return }
+        if ([string]$i.Error -ne '') { Write-NtLog -Level Warn -Message ('Update check: ' + $i.Error); if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('Could not check for updates: ' + $i.Error), 'Network tool update') }; return }
+        if (-not [bool]$i.Available) { Write-NtLog ('Update check: up to date ({0})' -f $i.Current); if ($script:UpdManual) { [void][System.Windows.Forms.MessageBox]::Show(('The Network tool is up to date ({0}).' -f $i.Current), 'Network tool update') }; return }
+        if (-not $script:UpdManual -and [string]$State.Settings['UpdateSkip'] -ne '' -and [string]$State.Settings['UpdateSkip'] -eq [string]$i.Latest) { return }
+        Show-UpdatePrompt $i
+        return
+    }
+    if (-not [bool]$State.Settings['UpdateCheck'] -or $script:UserPaused -or $script:PublicMode -or (Get-Date) -lt $script:NextUpdCheck) { return }
+    $script:NextUpdCheck = (Get-Date).AddHours(24)
+    Start-UpdateCheck $false
+}
+function Show-UpdatePrompt {
+    param($I)
+    $nl = [Environment]::NewLine
+    if ([string]$I.Mode -eq 'git') {
+        $what = ('{0} new commit(s) on GitHub (you have {1}, GitHub has {2}):' -f $I.Behind, $I.Current, $I.Latest) + $nl + ((@($I.Log) | Select-Object -First 12 | ForEach-Object { '  ' + $_ }) -join $nl)
+        if ([bool]$I.Dirty) {
+            Add-NtAlert -State $State -Level 'info' -Text ('Update available ({0} commits), but this folder has uncommitted changes - commit or stash them, then Ctrl+L -> "check for updates"' -f $I.Behind)
+            [void][System.Windows.Forms.MessageBox]::Show(($what + $nl + $nl + 'Your folder has uncommitted changes, so the tool will not pull. Commit or stash them first, then check again (Ctrl+L -> "check for updates").'), 'Network tool update', 'OK', 'Information')
+            return
+        }
+    } else {
+        $notes = [string]$I.Notes; if ($notes.Length -gt 900) { $notes = $notes.Substring(0, 900) + ' ...' }
+        $what = ('Version {0} is available (you have {1}).' -f $I.Latest, $I.Current) + $(if ($notes -ne '') { $nl + $nl + $notes } else { '' })
+    }
+    $q = $what + $nl + $nl + 'Update now and restart the tool?' + $nl + 'Yes = update now     No = ask again next time     Cancel = skip this version'
+    $ans = [System.Windows.Forms.MessageBox]::Show($q, 'Network tool - update available', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Cancel) { $State.Settings['UpdateSkip'] = [string]$I.Latest; try { Save-NtAppSettings -State $State } catch { }; return }
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $script:UpdInfo = $I
+    Add-NtAlert -State $State -Level 'info' -Text ('Updating to {0}...' -f $I.Latest)
+    $bk = ''; try { $bk = Get-NtDataFile -State $State -Name 'backups' } catch { }
+    if ([string]$bk -eq '') { $bk = Join-Path $root 'Data\backups' }
+    $script:UpdApplyJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules (Get-UpdModules) -Command 'Invoke-NtUpdateApply' -Arguments @{ Root = [string]$root; Mode = [string]$I.Mode; ZipUrl = [string]$I.ZipUrl; Token = [string]$State.Settings['UpdateToken']; BackupDir = [string]$bk; Current = [string]$I.Current }
+}
+# Restart on the new code. As the exe: a small helper waits for this copy to close, rebuilds
+# NetworkTool.exe from the updated files (Build-Exe.ps1) and starts it again.
+function Restart-AfterUpdate {
+    try { if (-not $State.SkipSave) { Save-NtPresence -State $State; Save-NtApStats -State $State } } catch { }
+    if ($script:ExePath -ne '') {
+        $build = Join-Path $root 'Build-Exe.ps1'
+        $helper = Join-Path ([System.IO.Path]::GetTempPath()) ('nettool-update-{0}.ps1' -f [Guid]::NewGuid().ToString('N').Substring(0, 8))
+        $body = @(
+            ('$p = {0}' -f $PID),
+            'try { Wait-Process -Id $p -Timeout 60 -ErrorAction SilentlyContinue } catch { }',
+            ('$exe = ''{0}''' -f $script:ExePath.Replace("'", "''")),
+            ('$build = ''{0}''' -f $build.Replace("'", "''")),
+            'if (Test-Path -LiteralPath $build) { & (Join-Path $env:SystemRoot ''System32\WindowsPowerShell\v1.0\powershell.exe'') -NoProfile -ExecutionPolicy Bypass -File $build -NoStartMenu *> (Join-Path $env:TEMP ''nettool-update-build.log'') }',
+            'Start-Process -FilePath $exe',
+            'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue'
+        )
+        [System.IO.File]::WriteAllLines($helper, [string[]]$body)
+        Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f $helper)
+    } else {
+        Start-NtSelfCopy -Admin $false
+    }
+    $script:ReallyExit = $true
+    $form.Close()
 }
 
 # ---- rebuild reminder: the code next to NetworkTool.exe is newer than the exe
@@ -2614,7 +2712,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'), @('location', 'Location settings (Windows needs it for Wi-Fi details)'), @('update', ('Check for updates now (version {0})' -f $script:AppVersion)))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2667,6 +2765,7 @@ function Invoke-PaletteEntry {
                 'forgetnet' { Remove-KnownMonitorNetwork }
                 'knownnets' { Show-KnownNetworks }
                 'location' { Start-Process 'ms-settings:privacy-location' }
+                'update' { Start-UpdateCheck $true }
             }
         }
     }
@@ -3357,6 +3456,7 @@ $timer.Add_Tick({
         try { Update-PublicMode } catch { Write-GuiError 'Public Wi-Fi mode' $_ }
         try { Update-VpnWatch } catch { Write-GuiError 'VPN watch' $_ }
         try { Test-RebuildNeeded } catch { }
+        try { Update-UpdateCheck } catch { Write-GuiError 'Update check' $_ }
         if (-not $script:UserPaused -and $State.HasData -and ((Get-Date) - $script:LastArpGuard).TotalSeconds -ge 15) { $script:LastArpGuard = Get-Date; try { Update-NtArpGuard -State $State } catch { Write-GuiError 'IP conflict watch' $_ } }
         if (-not $script:UserPaused) {
             try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }

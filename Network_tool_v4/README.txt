@@ -1019,3 +1019,25 @@ SECURITY NOTES
     the link can read it.
   - Data\ holds history, device lists, packet captures and the (encrypted) settings: keep it out
     of git (already in .gitignore) and treat backups / captures as private.
+
+UPDATES FROM GITHUB
+  About 30 seconds after start (then once a day, not while paused or on public Wi-Fi) the tool
+  checks for a newer version and asks you. Yes = update and restart, No = ask again next time,
+  Cancel = skip that version. Ctrl+L -> "check for updates" checks right away.
+  How it checks, picked automatically:
+    git copy   If the tool's folder is a git working copy (it has a .git folder) and git is
+               installed: "git fetch" - you see the new commits; Yes runs "git pull --ff-only"
+               with your own git login. With uncommitted changes it only tells you (commit or
+               stash first). Data\ is in .gitignore, so it is never touched.
+    releases   Otherwise: the latest release of Settings -> UPDATES -> repository (owner/name)
+               is compared with this version ($script:AppVersion in Network_tool.ps1, tags like
+               v1.0.1). Yes downloads it (the release's .zip, or GitHub's source zip) and
+               replaces the program files only - Network_tool.ps1, Modules, Launcher,
+               Build-Exe.ps1, README, speed-servers.json. Data and Libs are never touched; the old
+               files are kept in Data\backups\code-<version>_<date>. For a private repository
+               set a GitHub token (stored encrypted).
+  After the update the tool restarts on the new code. Run as NetworkTool.exe, it first rebuilds
+  the exe with Build-Exe.ps1 (in the background, log in %TEMP%\nettool-update-build.log) and
+  then starts it.
+  To publish a release: raise $script:AppVersion, commit, push, and create a GitHub release with
+  the tag v<that version>.

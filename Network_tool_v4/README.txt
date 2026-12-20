@@ -802,3 +802,9 @@ TOPOLOGY: HOVER AND RIGHT-CLICK
   details, pin, Wake-on-LAN, port scan, trace path, LAN speed test, capture, copy IP, Connect to,
   online / offline alerts). The panel on the right starts with a MY DETAILS block (label, group,
   room, note) for the clicked device.
+
+APP USAGE BOX (top right, left of AIKO)
+  Live view of what this tool itself uses, updated every second: network traffic now (with a
+  graph of the last minute), the speed-test web views separately, total traffic this session,
+  CPU, memory and open TCP connections. Network is measured from the process's socket I/O
+  (Windows counts it as "other I/O"), so it is a close estimate rather than a packet count.

@@ -500,5 +500,237 @@ function Invoke-NtDrawStats {
     Invoke-NtDrawScanlines -Graphics $g
 }
 
-Export-ModuleMember -Function Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+# ============================================================================ app usage box (top right)
+
+# What this tool itself uses: network traffic (socket traffic, which Windows counts as "other" I/O
+# of the process; the speed-test web views are child processes and counted separately), CPU, RAM
+# and open TCP connections. Sampled once a second from the GUI timer.
+if (-not ('NtSelfStatsV1' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+
+public class NtSelfStatsV1 {
+    [StructLayout(LayoutKind.Sequential)]
+    struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct PMC { public uint cb, PageFaultCount; public UIntPtr PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage, QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage; }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct PE32 { public uint dwSize, cntUsage, th32ProcessID; public UIntPtr th32DefaultHeapID; public uint th32ModuleID, cntThreads, th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string szExeFile; }
+
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long create, out long exit, out long kernel, out long user);
+    [DllImport("kernel32.dll", EntryPoint = "K32GetProcessMemoryInfo")] static extern bool GetProcessMemoryInfo(IntPtr h, out PMC c, uint cb);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref PE32 e);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref PE32 e);
+    [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+
+    class Prev { public ulong Io; public long Cpu; }
+    Dictionary<int, Prev> prev = new Dictionary<int, Prev>();
+    List<int> kids = new List<int>();
+    int self;
+    int tick;
+    DateTime last = DateTime.MinValue;
+    bool first = true;
+
+    public double NetSelf;       // bytes/s, this process (socket traffic is counted as "other" I/O)
+    public double NetKids;       // bytes/s, child processes (web views of the speed tests)
+    public double SessionBytes;  // since the tool started
+    public double CpuPercent;
+    public double RamMB;
+    public int Children;
+    public int TcpOpen;
+    public string Error = "";
+
+    public NtSelfStatsV1() { self = Process.GetCurrentProcess().Id; }
+
+    void RefreshKids() {
+        var parent = new Dictionary<int, int>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == new IntPtr(-1)) return;
+        try {
+            PE32 e = new PE32(); e.dwSize = (uint)Marshal.SizeOf(typeof(PE32));
+            if (Process32FirstW(snap, ref e)) {
+                do { parent[(int)e.th32ProcessID] = (int)e.th32ParentProcessID; } while (Process32NextW(snap, ref e));
+            }
+        } finally { CloseHandle(snap); }
+        var set = new HashSet<int>(); set.Add(self);
+        bool grew = true;
+        while (grew) {
+            grew = false;
+            foreach (var kv in parent) {
+                if (!set.Contains(kv.Key) && set.Contains(kv.Value) && kv.Key != kv.Value && kv.Key != 0) { set.Add(kv.Key); grew = true; }
+            }
+        }
+        set.Remove(self);
+        kids = new List<int>(set);
+    }
+
+    bool Read(int pid, out ulong io, out long cpu, out double ws) {
+        io = 0; cpu = 0; ws = 0;
+        IntPtr h = OpenProcess(0x1000, false, pid);
+        if (h == IntPtr.Zero) return false;
+        try {
+            IO_COUNTERS c;
+            if (GetProcessIoCounters(h, out c)) io = c.OtherBytes;
+            long cr, ex, k, u;
+            if (GetProcessTimes(h, out cr, out ex, out k, out u)) cpu = k + u;
+            PMC m;
+            if (GetProcessMemoryInfo(h, out m, (uint)Marshal.SizeOf(typeof(PMC)))) ws = (double)m.WorkingSetSize.ToUInt64();
+            return true;
+        } finally { CloseHandle(h); }
+    }
+
+    int CountTcp(HashSet<int> pids) {
+        int n = 0;
+        int[] afs = new int[] { 2, 23 };
+        foreach (int af in afs) {
+            int size = 0;
+            GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, 5, 0);
+            if (size <= 0) continue;
+            IntPtr buf = Marshal.AllocHGlobal(size + 1024);
+            try {
+                size += 1024;
+                if (GetExtendedTcpTable(buf, ref size, false, af, 5, 0) != 0) continue;
+                int count = Marshal.ReadInt32(buf);
+                int rowSize = (af == 2) ? 24 : 56;
+                int pidOff = (af == 2) ? 20 : 52;
+                int stateOff = (af == 2) ? 0 : 48;
+                for (int i = 0; i < count; i++) {
+                    IntPtr row = new IntPtr(buf.ToInt64() + 4 + (long)i * rowSize);
+                    int state = Marshal.ReadInt32(row, stateOff);
+                    int pid = Marshal.ReadInt32(row, pidOff);
+                    if (state == 5 && pids.Contains(pid)) n++;
+                }
+            } finally { Marshal.FreeHGlobal(buf); }
+        }
+        return n;
+    }
+
+    public void Sample() {
+        try {
+            DateTime now = DateTime.UtcNow;
+            if (tick % 5 == 0) RefreshKids();
+            tick++;
+            double dt = (last == DateTime.MinValue) ? 1.0 : Math.Max(0.05, (now - last).TotalSeconds);
+            last = now;
+            var all = new List<int>(); all.Add(self); all.AddRange(kids);
+            var seen = new Dictionary<int, Prev>();
+            double dSelf = 0, dKids = 0, ram = 0; long dCpu = 0; int alive = 0;
+            foreach (int pid in all) {
+                ulong io; long cpu; double ws;
+                if (!Read(pid, out io, out cpu, out ws)) continue;
+                if (pid != self) alive++;
+                ram += ws;
+                Prev p;
+                if (prev.TryGetValue(pid, out p)) {
+                    double d = (io >= p.Io) ? (double)(io - p.Io) : 0;
+                    if (pid == self) dSelf += d; else dKids += d;
+                    if (cpu >= p.Cpu) dCpu += cpu - p.Cpu;
+                } else if (!first && pid != self) {
+                    dKids += (double)io;             // a new child: what it did since it started
+                }
+                seen[pid] = new Prev { Io = io, Cpu = cpu };
+            }
+            prev = seen;
+            if (first) { first = false; dSelf = 0; dKids = 0; dCpu = 0; }
+            NetSelf = dSelf / dt;
+            NetKids = dKids / dt;
+            SessionBytes += dSelf + dKids;
+            CpuPercent = (dCpu / 1e7) / dt / Environment.ProcessorCount * 100.0;
+            RamMB = ram / 1048576.0;
+            Children = alive;
+            var set = new HashSet<int>(all);
+            TcpOpen = CountTcp(set);
+            Error = "";
+        } catch (Exception ex) { Error = ex.Message; }
+    }
+}
+'@
+}
+
+$script:AppUse = $null
+
+function Update-NtAppUsage {
+    [CmdletBinding()]
+    param()
+    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV1); Net = (New-Object System.Collections.ArrayList); Peak = 0.0 } }
+    $u = $script:AppUse
+    $u.S.Sample()
+    [void]$u.Net.Add([double]($u.S.NetSelf + $u.S.NetKids))
+    while ($u.Net.Count -gt 60) { $u.Net.RemoveAt(0) }
+    $u
+}
+
+function Format-NtUseBytes {
+    param([double]$B)
+    if ($B -ge 1GB) { return ('{0:N2} GB' -f ($B / 1GB)) }
+    if ($B -ge 1MB) { return ('{0:N1} MB' -f ($B / 1MB)) }
+    if ($B -ge 1KB) { return ('{0:N0} KB' -f ($B / 1KB)) }
+    ('{0:N0} B' -f $B)
+}
+
+# Draws the box at its design size 190 x 158 (the caller scales).
+function Invoke-NtDrawAppUsage {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [int]$Width = 190, [int]$Height = 158)
+    $g = $Graphics
+    $g.Clear((Get-NtColor 'Back'))
+    $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+    $pen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+    $bT = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
+    $bS = New-Object System.Drawing.SolidBrush((Get-NtColor 'Sub'))
+    $bN = New-Object System.Drawing.SolidBrush((Get-NtColor 'Node'))
+    $f = New-NtThemeFont 8.5
+    $fb = New-NtThemeFont 8 $true
+    try {
+        $g.FillRectangle($bN, 4, 6, ($Width - 10), ($Height - 14))
+        $g.DrawRectangle($pen, 4, 6, ($Width - 10), ($Height - 14))
+        $g.DrawString('APP USAGE', $fb, $bT, 10, 10)
+        $u = $script:AppUse
+        if ($null -eq $u) { $g.DrawString('measuring...', $f, $bS, 10, 30); return }
+        $st = $u.S
+        if ([string]$st.Error -ne '') { $g.DrawString(('n/a: ' + $st.Error), $f, $bS, ([System.Drawing.RectangleF]::new(10, 30, ($Width - 20), 60))); return }
+        $net = [double]$st.NetSelf + [double]$st.NetKids
+        $g.DrawString('NET', $f, $bS, 10, 28)
+        $g.DrawString((Format-NtRate $net), $f, $bT, 48, 28)
+        # sparkline of the last minute
+        $mx = 1024.0
+        foreach ($v in $u.Net) { if ([double]$v -gt $mx) { $mx = [double]$v } }
+        Invoke-NtDrawSpark -Graphics $g -X 10 -Y 46 -W ($Width - 22) -H 24 -Data $u.Net -ColorName 'Ok' -Max ($mx * 1.15)
+        $y = 74
+        if ([int]$st.Children -gt 0) {
+            $g.DrawString(('  web views {0}' -f (Format-NtRate ([double]$st.NetKids))), $f, $bS, 10, $y); $y += 15
+        }
+        $g.DrawString('SUM', $f, $bS, 10, $y); $g.DrawString((Format-NtUseBytes ([double]$st.SessionBytes)) + ' this session', $f, $bT, 48, $y); $y += 15
+        $g.DrawString('CPU', $f, $bS, 10, $y); $g.DrawString(('{0:N1} %' -f [double]$st.CpuPercent), $f, $bT, 48, $y); $y += 15
+        $g.DrawString('RAM', $f, $bS, 10, $y); $g.DrawString(('{0:N0} MB' -f [double]$st.RamMB), $f, $bT, 48, $y); $y += 15
+        if ($y -le $Height - 24) { $g.DrawString('TCP', $f, $bS, 10, $y); $g.DrawString(('{0} open' -f [int]$st.TcpOpen), $f, $bT, 48, $y) }
+    } finally { $pen.Dispose(); $bT.Dispose(); $bS.Dispose(); $bN.Dispose() }
+}
+
+function New-NtAppUsagePanel {
+    [CmdletBinding()]
+    param()
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Size = New-Object System.Drawing.Size(190, 158)
+    $p.BackColor = Get-NtColor 'Back'
+    $p.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($p, $true, $null)
+    $p.Add_Paint({
+        param($sender, $e)
+        try {
+            $sc = [double]$sender.Width / 190.0
+            $e.Graphics.ScaleTransform([single]$sc, [single]$sc)
+            Invoke-NtDrawAppUsage -Graphics $e.Graphics -Width 190 -Height ([int]($sender.Height / $sc))
+        } catch { }
+    })
+    $p
+}
+
+Export-ModuleMember -Function Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

@@ -525,6 +525,7 @@ foreach ($c in @($State.PGUi.Inputs)) {
 # header: banner + toolbar + content-sized tab strip on the left, fixed assistant box on the right
 $strip = Enable-NtThemeTabs -Tabs $tabs
 $assistant = New-NtAssistantPanel -State $State
+$appUsage = New-NtAppUsagePanel
 
 $banner = New-Object System.Windows.Forms.Label
 $banner.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -543,15 +544,18 @@ $header = New-Object System.Windows.Forms.Panel
 $header.Dock = [System.Windows.Forms.DockStyle]::Top
 $header.Height = 158
 $header.BackColor = $cBack
-$header.Controls.AddRange(@($headerLeft, $assistant))
+$header.Controls.AddRange(@($headerLeft, $appUsage, $assistant))
 
 # explicit layout (no docking): left part takes the remaining width, the assistant box stays fixed top right
 function Update-HeaderLayout {
     $w = [int]$header.ClientSize.Width
     $aw = [int]$assistant.Width
+    $uw = [int]$appUsage.Width
     $assistant.Location = New-Object System.Drawing.Point([Math]::Max(0, ($w - $aw)), 0)
+    $appUsage.Location = New-Object System.Drawing.Point([Math]::Max(0, ($w - $aw - $uw)), 0)
+    $appUsage.Height = [Math]::Max([int]$assistant.Height, 40)
     $headerLeft.Location = New-Object System.Drawing.Point(0, 0)
-    $headerLeft.Size = New-Object System.Drawing.Size([Math]::Max(100, ($w - $aw)), [int]$header.ClientSize.Height)
+    $headerLeft.Size = New-Object System.Drawing.Size([Math]::Max(100, ($w - $aw - $uw)), [int]$header.ClientSize.Height)
 }
 $header.Add_Resize({
     try { Update-HeaderLayout } catch { Write-GuiError 'Header layout' $_ }
@@ -603,6 +607,7 @@ $navGap4.BackColor = $cBack
 $nav.Controls.AddRange(@($omniHost, $navGap2, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
 foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
 $tooltip.SetToolTip($topoLive, 'Back to connected network')
+$tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: network traffic (pings, scans, lookups, speed tests; ' + 'the speed-test web views are counted as "web views"), the last minute as a graph, total this session, CPU, memory and open TCP connections. ' + 'Network is measured from the process''s socket I/O, so it is a close estimate.'))
 $topoNets.BackColor = (Get-NtPalette)['Input']
 $topoNets.ForeColor = $cText
 $topoNets.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
@@ -758,6 +763,7 @@ function Update-UiScale {
     try {
         Set-UiScaleOn $stage $s
         $assistant.Size = New-Object System.Drawing.Size([int](380 * $s), [int](158 * $s))
+        $appUsage.Size = New-Object System.Drawing.Size([int](190 * $s), [int](158 * $s))
     } finally {
         for ($i = $boxes.Count - 1; $i -ge 0; $i--) { $boxes[$i].ResumeLayout($false) }
         $stage.PerformLayout()
@@ -2548,8 +2554,13 @@ $btnExport.Add_Click({
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 250
 $script:LastTickWall = [DateTime]::MinValue
+$script:AppUseTick = [System.Diagnostics.Stopwatch]::StartNew()
 $timer.Add_Tick({
     try {
+        if ($script:AppUseTick.ElapsedMilliseconds -ge 1000 -and $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Minimized -and $form.Visible) {
+            $script:AppUseTick.Restart()
+            try { [void](Update-NtAppUsage); $appUsage.Invalidate() } catch { }
+        }
         # sleep awareness: a long gap between ticks means the PC slept (or the tool was frozen)
         $nowWall = Get-Date
         if ($script:LastTickWall -ne [DateTime]::MinValue -and ($nowWall - $script:LastTickWall).TotalSeconds -gt 45) {

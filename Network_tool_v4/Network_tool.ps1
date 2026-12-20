@@ -426,6 +426,59 @@ $stage.Controls.Add($header)
 Update-HeaderLayout
 $assistant.BringToFront()
 
+# ---- address bar (like a browser): back / forward, the path of what is shown, and the Ctrl+L
+# search with its results dropping down under it
+$nav = New-Object System.Windows.Forms.Panel
+$nav.Dock = [System.Windows.Forms.DockStyle]::Top
+$nav.Height = 34
+$nav.BackColor = $cBack
+$nav.Padding = New-Object System.Windows.Forms.Padding(8, 3, 8, 3)
+$navBack = New-Object System.Windows.Forms.Button
+$navBack.Text = '<'
+$navBack.Dock = [System.Windows.Forms.DockStyle]::Left
+$navBack.Width = 34
+$navFwd = New-Object System.Windows.Forms.Button
+$navFwd.Text = '>'
+$navFwd.Dock = [System.Windows.Forms.DockStyle]::Left
+$navFwd.Width = 34
+$navGap = New-Object System.Windows.Forms.Panel
+$navGap.Dock = [System.Windows.Forms.DockStyle]::Left
+$navGap.Width = 6
+$navGap.BackColor = $cBack
+$omniHost = New-Object System.Windows.Forms.Panel
+$omniHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+$omniHost.BackColor = (Get-NtPalette)['Input']
+$omniHost.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 0)
+$omni = New-Object System.Windows.Forms.TextBox
+$omni.Dock = [System.Windows.Forms.DockStyle]::Fill
+$omni.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+$omni.BackColor = (Get-NtPalette)['Input']
+$omni.ForeColor = $cText
+$omni.Font = New-NtThemeFont 10.5
+$omni.TabStop = $false
+$omniHost.Controls.Add($omni)
+$nav.Controls.AddRange(@($omniHost, $navGap, $navFwd, $navBack))     # Fill first, then left-docked from the left edge
+foreach ($b in @($navBack, $navFwd)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
+$tooltip.SetToolTip($navBack, 'Back (Alt+Left, mouse back button)')
+$tooltip.SetToolTip($navFwd, 'Forward (Alt+Right, mouse forward button)')
+$stage.Controls.Add($nav)
+$stage.Controls.SetChildIndex($nav, $stage.Controls.GetChildIndex($header))   # docked under the header
+
+$omniList = New-Object System.Windows.Forms.ListBox
+$omniList.Visible = $false
+$omniList.IntegralHeight = $false
+$omniList.TabStop = $false
+$omniList.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$omniList.BackColor = $cNode
+$omniList.ForeColor = $cText
+$omniList.Font = New-NtThemeFont 10
+$form.Controls.Add($omniList)
+$omniList.BringToFront()
+$script:OmniEditing = $false
+$script:NavHist = New-Object System.Collections.ArrayList
+$script:NavPos = -1
+$script:NavJump = $false
+
 # Header fit: the toolbar and the tab buttons wrap onto extra rows when the space next to the
 # assistant box is too narrow, and the header grows to hold them. Runs at start-up, on resize and
 # whenever tabs are added or renamed.
@@ -1557,7 +1610,8 @@ $script:HotkeyHelp = @(
     'Ctrl+Left / Right  previous / next tab (wraps around)',
     'Ctrl+1 .. 9   switch to tab 1-9 (Ctrl+0 = tab 10)',
     'Ctrl+Tab      next tab (Windows default)',
-    'Ctrl+L        go to anything: tabs, tools, quick commands, devices, actions',
+    'Ctrl+L        address bar: search tabs, tools, settings, quick commands, devices, actions',
+    'Alt+Left / Right   back / forward (also the mouse side buttons and < > in the address bar)',
     'Ctrl+G        Log tab',
     'Ctrl+H        Health tab',
     'Ctrl+D        LAN details tab',
@@ -1671,76 +1725,164 @@ function Update-PaletteList {
 
 function Select-PaletteItem {
     $P = $script:Pal
+    if ($null -eq $P) { return }
     $i = $P.List.SelectedIndex
     if ($i -lt 0 -or $i -ge $P.Shown.Count) { return }
-    $P.Pick = $P.Shown[$i]
-    $P.Dlg.Close()
+    $pick = $P.Shown[$i]
+    Exit-Omni
+    try { Invoke-PaletteEntry $pick } catch { Write-GuiError ('Go to: ' + $pick.Text) $_ }
 }
 
+# Ctrl+L / click in the address bar: the bar turns into the search box, results drop down below it.
 function Show-Palette {
-    $s = Get-NtUiScale
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = 'Go to (Ctrl+L)'
-    $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
-    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
-    $dlg.ShowInTaskbar = $false
-    $dlg.KeyPreview = $true
-    $dlg.Size = New-Object System.Drawing.Size([int](720 * $s), [int](460 * $s))
-    $dlg.BackColor = Get-NtColor 'Back'
-    $box = New-Object System.Windows.Forms.TextBox
-    $box.Dock = [System.Windows.Forms.DockStyle]::Top
-    $box.Font = New-Object System.Drawing.Font('Consolas', [single](12 * $s))
-    $box.BackColor = Get-NtColor 'Input'
-    $box.ForeColor = Get-NtColor 'Text'
-    $box.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-    $lst = New-Object System.Windows.Forms.ListBox
-    $lst.Dock = [System.Windows.Forms.DockStyle]::Fill
-    $lst.Font = New-Object System.Drawing.Font('Consolas', [single](10 * $s))
-    $lst.BackColor = Get-NtColor 'Node'
-    $lst.ForeColor = Get-NtColor 'Text'
-    $lst.BorderStyle = [System.Windows.Forms.BorderStyle]::None
-    $lst.IntegralHeight = $false
-    $hint = New-Object System.Windows.Forms.Label
-    $hint.Dock = [System.Windows.Forms.DockStyle]::Bottom
-    $hint.Height = [int](22 * $s)
-    $hint.Font = New-Object System.Drawing.Font('Consolas', [single](8.5 * $s))
-    $hint.ForeColor = Get-NtColor 'Sub'
-    $hint.Text = ' Type to filter (every word must match)   Up/Down choose   Enter go   Esc close'
-    $dlg.Controls.AddRange(@($lst, $hint, $box))
-    $script:Pal = @{ Dlg = $dlg; Box = $box; List = $lst; Shown = (New-Object System.Collections.ArrayList); Entries = @(Get-PaletteEntries); Pick = $null }
-    $box.Add_TextChanged({ try { Update-PaletteList } catch { } })
-    $dlg.Add_KeyDown({
-        param($sender, $e)
-        try {
-            $P = $script:Pal
-            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $e.Handled = $true; $P.Dlg.Close() }
-            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $e.Handled = $true; $e.SuppressKeyPress = $true; Select-PaletteItem }
-            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down -and $P.Box.Focused) { $e.Handled = $true; if ($P.List.SelectedIndex -lt $P.List.Items.Count - 1) { $P.List.SelectedIndex = $P.List.SelectedIndex + 1 } }
-            elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Up -and $P.Box.Focused) { $e.Handled = $true; if ($P.List.SelectedIndex -gt 0) { $P.List.SelectedIndex = $P.List.SelectedIndex - 1 } }
-        } catch { }
-    })
-    $lst.Add_DoubleClick({ try { Select-PaletteItem } catch { } })
-    $dlg.Add_Shown({ try { [void]$script:Pal.Box.Focus() } catch { } })
+    if ($script:OmniEditing) { $omni.SelectAll(); [void]$omni.Focus(); return }
+    $script:OmniEditing = $true
+    $script:Pal = @{ Box = $omni; List = $omniList; Shown = (New-Object System.Collections.ArrayList); Entries = @(Get-PaletteEntries); Pick = $null }
+    $omni.Text = ''
+    $omni.ForeColor = Get-NtColor 'Hi'
+    $omniHost.BackColor = Get-NtColor 'Line'
+    $omni.BackColor = Get-NtColor 'Line'
     Update-PaletteList
-    [void]$dlg.ShowDialog($form)
-    $pick = $script:Pal.Pick
-    $script:Pal = $null
-    $dlg.Dispose()
-    if ($null -ne $pick) { try { Invoke-PaletteEntry $pick } catch { Write-GuiError ('Go to: ' + $pick.Text) $_ } }
+    Set-OmniListBounds
+    $omniList.Visible = $true
+    $omniList.BringToFront()
+    [void]$omni.Focus()
 }
+
+function Set-OmniListBounds {
+    $pt = $form.PointToClient($omniHost.PointToScreen((New-Object System.Drawing.Point(0, $omniHost.Height))))
+    $rows = [Math]::Min(16, [Math]::Max(1, $omniList.Items.Count))
+    $h = [int]($omniList.ItemHeight * $rows + 4)
+    $maxH = [int]($form.ClientSize.Height - $pt.Y - 10)
+    $omniList.SetBounds($pt.X, $pt.Y, [int]$omniHost.Width, [Math]::Max([int]$omniList.ItemHeight + 4, [Math]::Min($h, $maxH)))
+}
+
+function Exit-Omni {
+    if (-not $script:OmniEditing) { return }
+    $script:OmniEditing = $false
+    $omniList.Visible = $false
+    $script:Pal = $null
+    $omni.ForeColor = $cText
+    $omniHost.BackColor = (Get-NtPalette)['Input']
+    $omni.BackColor = (Get-NtPalette)['Input']
+    $script:NavText = ''
+    Update-NavBar
+    try { [void]$tabs.SelectedTab.Focus() } catch { }
+}
+
+# Text of the address bar: network > tab > what is open inside it.
+function Get-NavPath {
+    $parts = New-Object System.Collections.ArrayList
+    $net = Get-NtDataNetworkLabel -State $State
+    if ($net -eq '') { $net = 'no network' }
+    [void]$parts.Add($net)
+    $sel = $tabs.SelectedTab
+    if ($null -eq $sel) { return ($parts -join '  >  ') }
+    [void]$parts.Add([string]$sel.Text)
+    $sub = ''
+    try {
+        if ($sel -eq $pageTools) { $sub = Get-NtToolsNavText -Which 'tools' }
+        elseif ($sel -eq $pageCmds) { $sub = Get-NtToolsNavText -Which 'cmds' }
+        elseif ($sel -eq $pageSettings) { $sub = Get-NtSettingsNavText }
+        elseif ($sel -eq $pageInfo) {
+            # straight from the selected row (cells: IP, Label, Group, Room, Name, ...)
+            if ($State.Info.List.SelectedItems.Count -gt 0) {
+                $it = $State.Info.List.SelectedItems[0]
+                $n = [string]$it.SubItems[1].Text
+                if ($n -eq '' -or $n -eq '-') { $n = [string]$it.SubItems[4].Text }
+                $sub = ('{0} ({1})' -f $n, $it.SubItems[0].Text)
+            }
+        }
+        elseif ($sel -eq $pageTopo) { if ($null -ne $State.Selected) { $d = Get-NtProp $State.Selected 'Device' $null; if ($null -ne $d) { $n = Get-NtDeviceLabel -State $State -Device $d; if ($n -eq '') { $n = [string](Get-NtDisplayName -State $State -Device $d -NoLabel).Name }; $sub = ('{0} ({1})' -f $n, $d.IP) } else { $sub = 'Internet' } } }
+        elseif ($null -ne $sel.Tag -and $null -ne $sel.Tag.PSObject -and $sel.Tag -is [hashtable] -and $sel.Tag.ContainsKey('UrlLabel')) { $sub = [string]$sel.Tag.UrlLabel.Text }
+    } catch { }
+    if ($sub -ne '') { [void]$parts.Add($sub) }
+    ($parts.ToArray() -join '  >  ')
+}
+
+# Main timer: refresh the path and remember where we have been (for back / forward).
+$script:NavText = ''
+function Update-NavBar {
+    if ($script:OmniEditing) {
+        if ($omniList.Visible) { Set-OmniListBounds }
+        return
+    }
+    $t = Get-NavPath
+    if ($t -ne $script:NavText) { $script:NavText = $t; $omni.Text = $t; $omni.SelectionStart = 0 }
+    $key = ('{0}|{1}' -f $tabs.SelectedIndex, $(if ($tabs.SelectedTab -eq $pageTools) { Get-NtToolsCurrentKey } else { '' }))
+    if ($script:NavJump) { $script:NavJump = $false }
+    elseif ($script:NavPos -lt 0 -or [string]$script:NavHist[$script:NavPos] -ne $key) {
+        while ($script:NavHist.Count -gt $script:NavPos + 1) { $script:NavHist.RemoveAt($script:NavHist.Count - 1) }
+        [void]$script:NavHist.Add($key)
+        while ($script:NavHist.Count -gt 50) { $script:NavHist.RemoveAt(0) }
+        $script:NavPos = $script:NavHist.Count - 1
+    }
+    $navBack.Enabled = ($script:NavPos -gt 0)
+    $navFwd.Enabled = ($script:NavPos -lt $script:NavHist.Count - 1)
+}
+
+function Invoke-NavStep {
+    param([int]$Step)
+    $to = $script:NavPos + $Step
+    if ($to -lt 0 -or $to -ge $script:NavHist.Count) { return }
+    $script:NavPos = $to
+    $script:NavJump = $true
+    $p = ([string]$script:NavHist[$to]).Split('|')
+    $i = [int]$p[0]
+    if ($i -ge 0 -and $i -lt $tabs.TabPages.Count) { $tabs.SelectedIndex = $i }
+    if ($p.Count -gt 1 -and $p[1] -ne '' -and $tabs.SelectedTab -eq $pageTools) { Show-NtTool -State $State -Key $p[1] }
+    $script:NavText = ''
+    Update-NavBar
+}
+
+$omni.Add_Enter({ try { if (-not $script:OmniEditing) { Show-Palette } } catch { Write-GuiError 'Address bar' $_ } })
+$omni.Add_MouseDown({ try { if (-not $script:OmniEditing) { Show-Palette } } catch { } })
+$omni.Add_TextChanged({ try { if ($script:OmniEditing) { Update-PaletteList; Set-OmniListBounds } } catch { } })
+$omni.Add_KeyDown({
+    param($sender, $e)
+    try {
+        if (-not $script:OmniEditing) { return }
+        $P = $script:Pal
+        if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Escape) { $e.Handled = $true; $e.SuppressKeyPress = $true; Exit-Omni }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) { $e.Handled = $true; $e.SuppressKeyPress = $true; Select-PaletteItem }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Down) { $e.Handled = $true; if ($P.List.SelectedIndex -lt $P.List.Items.Count - 1) { $P.List.SelectedIndex = $P.List.SelectedIndex + 1 } }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::Up) { $e.Handled = $true; if ($P.List.SelectedIndex -gt 0) { $P.List.SelectedIndex = $P.List.SelectedIndex - 1 } }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::PageDown) { $e.Handled = $true; $P.List.SelectedIndex = [Math]::Min($P.List.Items.Count - 1, $P.List.SelectedIndex + 10) }
+        elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::PageUp) { $e.Handled = $true; $P.List.SelectedIndex = [Math]::Max(0, $P.List.SelectedIndex - 10) }
+    } catch { }
+})
+# leaving the bar closes the list, unless the click went into the list itself
+$omni.Add_Leave({
+    try { $null = $form.BeginInvoke([Action]{ try { if ($script:OmniEditing -and -not $omniList.Focused -and -not $omni.Focused) { Exit-Omni } } catch { } }) } catch { }
+})
+$omniList.Add_MouseClick({ try { Select-PaletteItem } catch { } })
+$omniList.Add_Leave({ try { if ($script:OmniEditing -and -not $omni.Focused) { Exit-Omni } } catch { } })
+$navBack.Add_Click({ try { Invoke-NavStep -1 } catch { } })
+$navFwd.Add_Click({ try { Invoke-NavStep 1 } catch { } })
+$form.Add_Deactivate({ try { Exit-Omni } catch { } })
+$form.Add_Resize({ try { if ($script:OmniEditing) { Set-OmniListBounds } } catch { } })
 
 # Ctrl+L works from anywhere in the window, also inside text boxes that would otherwise take the
 # key for themselves: an application-wide message filter catches it before any control does.
-if (-not ('NtKeyFilterV1' -as [type])) {
+if (-not ('NtKeyFilterV2' -as [type])) {
     Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-public class NtKeyFilterV1 : IMessageFilter {
+public class NtKeyFilterV2 : IMessageFilter {
     [DllImport("user32.dll")] static extern short GetKeyState(int key);
     public Form Target;
     public event EventHandler Palette;
+    public event EventHandler Back;
+    public event EventHandler Forward;
     public bool PreFilterMessage(ref Message m) {
+        // mouse back / forward buttons (WM_XBUTTONDOWN) anywhere in the window
+        if (m.Msg == 0x20B && Target != null && Form.ActiveForm == Target) {
+            int b = (int)(((long)m.WParam >> 16) & 0xFFFF);
+            EventHandler x = b == 1 ? Back : (b == 2 ? Forward : null);
+            if (x != null) { Target.BeginInvoke(x, new object[] { this, EventArgs.Empty }); return true; }
+            return false;
+        }
         // WM_KEYDOWN, L, Ctrl down, Alt and Shift up, in our main window
         if (m.Msg != 0x100 || (int)m.WParam != 0x4C) return false;
         if (GetKeyState(0x11) >= 0 || GetKeyState(0x12) < 0 || GetKeyState(0x10) < 0) return false;
@@ -1752,9 +1894,11 @@ public class NtKeyFilterV1 : IMessageFilter {
 }
 '@
 }
-$script:KeyFilter = New-Object NtKeyFilterV1
+$script:KeyFilter = New-Object NtKeyFilterV2
 $script:KeyFilter.Target = $form
 $script:KeyFilter.add_Palette({ try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } })
+$script:KeyFilter.add_Back({ try { Invoke-NavStep -1 } catch { } })
+$script:KeyFilter.add_Forward({ try { Invoke-NavStep 1 } catch { } })
 [System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
 $State.Hooks.ShowCmdsTab = { $tabs.SelectedTab = $pageCmds }
 $State.Hooks.Palette = { try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } }
@@ -1772,6 +1916,8 @@ $form.Add_KeyDown({
         } elseif ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
             Reset-NtNameRetry -State $State
             Start-Scan $true
+        } elseif ($e.Alt -and -not $e.Control -and ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Right)) {
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left) { Invoke-NavStep -1 } else { Invoke-NavStep 1 }
         } elseif ($e.Control -and -not $e.Alt) {
             $k = [int]$e.KeyCode
             $isArrow = ($e.KeyCode -eq [System.Windows.Forms.Keys]::Left -or $e.KeyCode -eq [System.Windows.Forms.Keys]::Right)
@@ -2162,6 +2308,7 @@ $timer.Add_Tick({
 
         Update-NtInfoTab -State $State -Visible ($tabs.SelectedTab -eq $pageInfo)
         Update-NtToolsTab -State $State
+        try { Update-NavBar } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
         try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
         try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }

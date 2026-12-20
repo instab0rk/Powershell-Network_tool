@@ -708,3 +708,11 @@ TOOLS LIST
 QUICK COMMANDS TAB
   Quick commands has its own tab next to Tools (also via Ctrl+L or the Tools list,
   which jumps to the tab). Ctrl+E exports its output as text.
+
+ADDRESS BAR
+  Under the header, like a browser: < and > go back / forward through the tabs and
+  tools you visited (also Alt+Left / Alt+Right and the mouse side buttons). The bar
+  shows where you are: network > tab > the tool, setting, device or page inside it.
+  Click it or press Ctrl+L to search (tabs, tools, settings, quick commands,
+  devices, actions); results drop down under the bar. Enter opens, Esc goes back
+  to the path.

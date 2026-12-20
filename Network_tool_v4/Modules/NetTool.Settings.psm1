@@ -385,6 +385,11 @@ function Invoke-NtSettingsButton {
 }
 
 $script:Hl = $null
+$script:NavSetting = ''
+
+# For the address bar: the setting last jumped to with Ctrl+L ('' when none).
+function Get-NtSettingsNavText { $script:NavSetting }
+
 # Scrolls to a setting, puts the cursor in it and flashes its row for about 3 seconds.
 function Show-NtSetting {
     [CmdletBinding()]
@@ -392,6 +397,7 @@ function Show-NtSetting {
     $fld = $null
     foreach ($x in $script:Fields) { if ([string]$x.Spec.Key -eq $Key) { $fld = $x; break } }
     if ($null -eq $fld) { return }
+    $script:NavSetting = ('{0} > {1}' -f (([string]$fld.Section -replace '\s*\(.*$', '').Trim()), [string]$fld.Spec.Label)
     $ui = $script:TS.SettingsUi
     Stop-NtSettingHighlight
     try { $ui.Flow.ScrollControlIntoView($fld.Row) } catch { }
@@ -632,4 +638,4 @@ function Update-NtSettingsUi {
     Read-NtSettingsIntoUi
 }
 
-Export-ModuleMember -Function Get-NtSettingsCatalog, Get-NtSettingsActions, Invoke-NtSettingsButton, Show-NtSetting, Export-NtBackup, Import-NtBackup, Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi
+Export-ModuleMember -Function Get-NtSettingsNavText, Get-NtSettingsCatalog, Get-NtSettingsActions, Invoke-NtSettingsButton, Show-NtSetting, Export-NtBackup, Import-NtBackup, Get-NtDefaultSettings, Initialize-NtAppSettings, Save-NtAppSettings, New-NtSettingsTab, Set-NtSettingsInputStyle, Update-NtSettingsUi

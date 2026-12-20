@@ -1964,6 +1964,28 @@ function Invoke-NtTool {
     Invoke-NtToolAction -Key $Key -Action 'run'
 }
 
+# For the address bar: the tool shown in the Tools tab, or the chosen quick command.
+function Get-NtToolsNavText {
+    [CmdletBinding()]
+    param([ValidateSet('tools', 'cmds')][string]$Which = 'tools')
+    if ($Which -eq 'cmds') {
+        $ui = $script:UI['cmds']
+        $t = [string]$ui.Cmd.SelectedItem
+        $i = $t.IndexOf(' - ')
+        if ($i -gt 0) { $t = $t.Substring(0, $i) }
+        return $t
+    }
+    if ($script:LastToolIdx -ge 0 -and $script:LastToolIdx -lt $script:ToolList.Count) { return [string]$script:ToolList[$script:LastToolIdx][1] }
+    ''
+}
+
+function Get-NtToolsCurrentKey {
+    [CmdletBinding()]
+    param()
+    if ($script:LastToolIdx -ge 0 -and $script:LastToolIdx -lt $script:ToolList.Count) { return [string]$script:ToolList[$script:LastToolIdx][0] }
+    ''
+}
+
 # Moves the Quick commands panel into a tab of its own (it stays in the Tools list as a shortcut).
 function New-NtQuickCmdsTab {
     [CmdletBinding()]
@@ -2059,4 +2081,4 @@ function Stop-NtAllToolJobs {
     $script:Jobs.Clear()
 }
 
-Export-ModuleMember -Function New-NtQuickCmdsTab, Invoke-NtSchedules, Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs
+Export-ModuleMember -Function Get-NtToolsNavText, Get-NtToolsCurrentKey, New-NtQuickCmdsTab, Invoke-NtSchedules, Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

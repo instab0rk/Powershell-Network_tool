@@ -804,7 +804,14 @@ TOPOLOGY: HOVER AND RIGHT-CLICK
   room, note) for the clicked device.
 
 APP USAGE BOX (top right, left of AIKO)
-  Live view of what this tool itself uses, updated every second: network traffic now (with a
-  graph of the last minute), the speed-test web views separately, total traffic this session,
-  CPU, memory and open TCP connections. Network is measured from the process's socket I/O
-  (Windows counts it as "other I/O"), so it is a close estimate rather than a packet count.
+  Live view of what this tool itself uses, updated every second: download and upload now, each
+  with a graph of the last minute, total traffic this session, CPU, memory and open TCP
+  connections (and the speed-test web views when they are busy). Total traffic is measured from
+  the process's socket I/O. Run as administrator for an exact download / upload split (TCP
+  measured per connection); without it the split follows the PC's current traffic and is
+  marked with ~.
+  The button in the top right corner of the box pauses / resumes ALL monitoring: no pings,
+  scans, name lookups, port probes, health / Wi-Fi checks, watches (PoE, Bluetooth, route),
+  scheduled speed tests or scheduled tasks. Tools and tests you start yourself still work. The
+  paused time is treated like sleep: not counted as an outage or as devices being offline.
+  Also in the tray menu and the Ctrl+L search ("pause").

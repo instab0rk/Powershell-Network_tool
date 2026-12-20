@@ -505,14 +505,14 @@ function Invoke-NtDrawStats {
 # What this tool itself uses: network traffic (socket traffic, which Windows counts as "other" I/O
 # of the process; the speed-test web views are child processes and counted separately), CPU, RAM
 # and open TCP connections. Sampled once a second from the GUI timer.
-if (-not ('NtSelfStatsV1' -as [type])) {
+if (-not ('NtSelfStatsV2' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 
-public class NtSelfStatsV1 {
+public class NtSelfStatsV2 {
     [StructLayout(LayoutKind.Sequential)]
     struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
     [StructLayout(LayoutKind.Sequential)]
@@ -529,15 +529,26 @@ public class NtSelfStatsV1 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr snap, ref PE32 e);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snap, ref PE32 e);
     [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sort, int af, int cls, uint reserved);
+    [DllImport("iphlpapi.dll")] static extern uint SetPerTcpConnectionEStats(IntPtr row, int type, IntPtr rw, uint rwVer, uint rwSize, uint offset);
+    [DllImport("iphlpapi.dll")] static extern uint GetPerTcpConnectionEStats(IntPtr row, int type, IntPtr rw, uint rwVer, uint rwSize, IntPtr ros, uint rosVer, uint rosSize, IntPtr rod, uint rodVer, uint rodSize);
+    [DllImport("iphlpapi.dll")] static extern uint SetPerTcp6ConnectionEStats(IntPtr row, int type, IntPtr rw, uint rwVer, uint rwSize, uint offset);
+    [DllImport("iphlpapi.dll")] static extern uint GetPerTcp6ConnectionEStats(IntPtr row, int type, IntPtr rw, uint rwVer, uint rwSize, IntPtr ros, uint rosVer, uint rosSize, IntPtr rod, uint rodVer, uint rodSize);
 
     class Prev { public ulong Io; public long Cpu; }
     Dictionary<int, Prev> prev = new Dictionary<int, Prev>();
+    class Conn { public ulong In, Out; public int Seen; }
+    Dictionary<string, Conn> conns = new Dictionary<string, Conn>();
+    bool denied = false;
+    double tcpIn, tcpOut;
     List<int> kids = new List<int>();
     int self;
     int tick;
     DateTime last = DateTime.MinValue;
     bool first = true;
 
+    public double Down;          // bytes/s received (this process + children)
+    public double Up;            // bytes/s sent
+    public bool Exact;           // true: TCP split measured per connection (needs administrator)
     public double NetSelf;       // bytes/s, this process (socket traffic is counted as "other" I/O)
     public double NetKids;       // bytes/s, child processes (web views of the speed tests)
     public double SessionBytes;  // since the tool started
@@ -547,7 +558,7 @@ public class NtSelfStatsV1 {
     public int TcpOpen;
     public string Error = "";
 
-    public NtSelfStatsV1() { self = Process.GetCurrentProcess().Id; }
+    public NtSelfStatsV2() { self = Process.GetCurrentProcess().Id; }
 
     void RefreshKids() {
         var parent = new Dictionary<int, int>();
@@ -586,33 +597,87 @@ public class NtSelfStatsV1 {
         } finally { CloseHandle(h); }
     }
 
+    // ESTABLISHED connections of these processes; with administrator rights also the bytes in / out
+    // of each one (TCP extended statistics, switched on per connection).
     int CountTcp(HashSet<int> pids) {
         int n = 0;
+        tcpIn = 0; tcpOut = 0;
         int[] afs = new int[] { 2, 23 };
-        foreach (int af in afs) {
-            int size = 0;
-            GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, 5, 0);
-            if (size <= 0) continue;
-            IntPtr buf = Marshal.AllocHGlobal(size + 1024);
-            try {
-                size += 1024;
-                if (GetExtendedTcpTable(buf, ref size, false, af, 5, 0) != 0) continue;
-                int count = Marshal.ReadInt32(buf);
-                int rowSize = (af == 2) ? 24 : 56;
-                int pidOff = (af == 2) ? 20 : 52;
-                int stateOff = (af == 2) ? 0 : 48;
-                for (int i = 0; i < count; i++) {
-                    IntPtr row = new IntPtr(buf.ToInt64() + 4 + (long)i * rowSize);
-                    int state = Marshal.ReadInt32(row, stateOff);
-                    int pid = Marshal.ReadInt32(row, pidOff);
-                    if (state == 5 && pids.Contains(pid)) n++;
-                }
-            } finally { Marshal.FreeHGlobal(buf); }
+        IntPtr rw = Marshal.AllocHGlobal(8);
+        IntPtr rod = Marshal.AllocHGlobal(256);
+        IntPtr row = Marshal.AllocHGlobal(64);
+        try {
+            Marshal.WriteByte(rw, 1);
+            foreach (int af in afs) {
+                int size = 0;
+                GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, 5, 0);
+                if (size <= 0) continue;
+                size += 4096;
+                IntPtr buf = Marshal.AllocHGlobal(size);
+                try {
+                    if (GetExtendedTcpTable(buf, ref size, false, af, 5, 0) != 0) continue;
+                    int count = Marshal.ReadInt32(buf);
+                    int rowSize = (af == 2) ? 24 : 56;
+                    int pidOff = (af == 2) ? 20 : 52;
+                    int stateOff = (af == 2) ? 0 : 48;
+                    for (int i = 0; i < count; i++) {
+                        IntPtr r = new IntPtr(buf.ToInt64() + 4 + (long)i * rowSize);
+                        int state = Marshal.ReadInt32(r, stateOff);
+                        int pid = Marshal.ReadInt32(r, pidOff);
+                        if (state != 5 || !pids.Contains(pid)) continue;
+                        n++;
+                        if (denied) continue;
+                        // MIB_TCPROW (v4: the owner row without the pid) / MIB_TCP6ROW (state first, then the addresses)
+                        string key;
+                        uint rc;
+                        if (af == 2) {
+                            byte[] b = new byte[20]; Marshal.Copy(r, b, 0, 20); Marshal.Copy(b, 0, row, 20);
+                            key = "4:" + BitConverter.ToString(b, 4);
+                            rc = SetPerTcpConnectionEStats(row, 1, rw, 0, 1, 0);
+                        } else {
+                            // owner row: local addr 16, scope 4, port 4, remote addr 16, scope 4, port 4, state 4, pid 4
+                            byte[] b = new byte[48]; Marshal.Copy(r, b, 0, 48);
+                            byte[] t = new byte[52];
+                            BitConverter.GetBytes(5).CopyTo(t, 0);
+                            Array.Copy(b, 0, t, 4, 48);
+                            Marshal.Copy(t, 0, row, 52);
+                            key = "6:" + BitConverter.ToString(b);
+                            rc = SetPerTcp6ConnectionEStats(row, 1, rw, 0, 1, 0);
+                        }
+                        if (rc == 5) { denied = true; continue; }
+                        if (rc != 0) continue;
+                        for (int z = 0; z < 128; z++) Marshal.WriteByte(rod, z, 0);
+                        rc = (af == 2) ? GetPerTcpConnectionEStats(row, 1, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, rod, 0, 128)
+                                       : GetPerTcp6ConnectionEStats(row, 1, IntPtr.Zero, 0, 0, IntPtr.Zero, 0, 0, rod, 0, 128);
+                        if (rc != 0) continue;
+                        ulong o = (ulong)Marshal.ReadInt64(rod, 0);
+                        ulong inb = (ulong)Marshal.ReadInt64(rod, 16);
+                        Conn c;
+                        if (conns.TryGetValue(key, out c)) {
+                            if (inb >= c.In) tcpIn += inb - c.In;
+                            if (o >= c.Out) tcpOut += o - c.Out;
+                            c.In = inb; c.Out = o; c.Seen = tick;
+                        } else {
+                            // collection starts when it is switched on: what comes after counts
+                            conns[key] = new Conn { In = inb, Out = o, Seen = tick };
+                            tcpIn += inb; tcpOut += o;
+                        }
+                    }
+                } finally { Marshal.FreeHGlobal(buf); }
+            }
+        } finally { Marshal.FreeHGlobal(rw); Marshal.FreeHGlobal(rod); Marshal.FreeHGlobal(row); }
+        if (conns.Count > 0) {
+            var old = new List<string>();
+            foreach (var kv in conns) if (kv.Value.Seen < tick - 3) old.Add(kv.Key);
+            foreach (string k in old) conns.Remove(k);
         }
         return n;
     }
 
-    public void Sample() {
+    // pcDown / pcUp: the PC's adapter traffic now, used to split the tool's traffic when the exact
+    // per-connection numbers are not available (no administrator rights).
+    public void Sample() { Sample(0, 0); }
+    public void Sample(double pcDown, double pcUp) {
         try {
             DateTime now = DateTime.UtcNow;
             if (tick % 5 == 0) RefreshKids();
@@ -647,6 +712,19 @@ public class NtSelfStatsV1 {
             Children = alive;
             var set = new HashSet<int>(all);
             TcpOpen = CountTcp(set);
+            double total = (dSelf + dKids) / dt;
+            if (!denied) {
+                // exact TCP; the rest (pings, DNS, discovery) goes both ways about equally
+                Exact = true;
+                double tIn = tcpIn / dt, tOut = tcpOut / dt;
+                double rest = Math.Max(0, total - tIn - tOut);
+                Down = tIn + rest / 2; Up = tOut + rest / 2;
+            } else {
+                Exact = false;
+                double share = 0.5;
+                if (pcDown + pcUp > 2048) share = pcDown / (pcDown + pcUp);
+                Down = total * share; Up = total - Down;
+            }
             Error = "";
         } catch (Exception ex) { Error = ex.Message; }
     }
@@ -655,15 +733,26 @@ public class NtSelfStatsV1 {
 }
 
 $script:AppUse = $null
+$script:AppUsePaused = $false
+$script:AppUseToggle = $null
+$script:AppUseBtn = New-Object System.Drawing.Rectangle(158, 8, 22, 18)    # pause / resume button, design coordinates
+
+function Set-NtAppUsageToggle {
+    param([scriptblock]$Action, [bool]$Paused = $false)
+    if ($null -ne $Action) { $script:AppUseToggle = $Action }
+    $script:AppUsePaused = $Paused
+}
 
 function Update-NtAppUsage {
     [CmdletBinding()]
-    param()
-    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV1); Net = (New-Object System.Collections.ArrayList); Peak = 0.0 } }
+    param([double]$PcDown = 0, [double]$PcUp = 0)
+    if ($null -eq $script:AppUse) { $script:AppUse = @{ S = (New-Object NtSelfStatsV2); Down = (New-Object System.Collections.ArrayList); Up = (New-Object System.Collections.ArrayList) } }
     $u = $script:AppUse
-    $u.S.Sample()
-    [void]$u.Net.Add([double]($u.S.NetSelf + $u.S.NetKids))
-    while ($u.Net.Count -gt 60) { $u.Net.RemoveAt(0) }
+    $u.S.Sample($PcDown, $PcUp)
+    [void]$u.Down.Add([double]$u.S.Down)
+    [void]$u.Up.Add([double]$u.S.Up)
+    while ($u.Down.Count -gt 60) { $u.Down.RemoveAt(0) }
+    while ($u.Up.Count -gt 60) { $u.Up.RemoveAt(0) }
     $u
 }
 
@@ -675,43 +764,68 @@ function Format-NtUseBytes {
     ('{0:N0} B' -f $B)
 }
 
+function Format-NtUseRate {
+    param([double]$Bps)
+    if ($Bps -ge 1MB) { return ('{0:N1} MB/s' -f ($Bps / 1MB)) }
+    if ($Bps -ge 1KB) { return ('{0:N1} KB/s' -f ($Bps / 1KB)) }
+    ('{0:N0} B/s' -f $Bps)
+}
+
 # Draws the box at its design size 190 x 158 (the caller scales).
 function Invoke-NtDrawAppUsage {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [int]$Width = 190, [int]$Height = 158)
+    param([Parameter(Mandatory)][System.Drawing.Graphics]$Graphics, [int]$Width = 190, [int]$Height = 158, [bool]$BtnHover = $false)
     $g = $Graphics
     $g.Clear((Get-NtColor 'Back'))
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
     $pen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+    $penT = New-Object System.Drawing.Pen((Get-NtColor 'Text'), 1)
     $bT = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
     $bS = New-Object System.Drawing.SolidBrush((Get-NtColor 'Sub'))
     $bN = New-Object System.Drawing.SolidBrush((Get-NtColor 'Node'))
+    $bUp = New-Object System.Drawing.SolidBrush((Get-NtColor 'Gw'))
+    $bBad = New-Object System.Drawing.SolidBrush((Get-NtColor 'Bad'))
     $f = New-NtThemeFont 8.5
     $fb = New-NtThemeFont 8 $true
     try {
         $g.FillRectangle($bN, 4, 6, ($Width - 10), ($Height - 14))
         $g.DrawRectangle($pen, 4, 6, ($Width - 10), ($Height - 14))
+        $paused = [bool]$script:AppUsePaused
         $g.DrawString('APP USAGE', $fb, $bT, 10, 10)
+        if ($paused) { $g.DrawString('PAUSED', $fb, $bBad, 92, 10) }
+        # pause / resume button
+        $r = $script:AppUseBtn
+        if ($BtnHover) { $g.FillRectangle($bS, $r) }
+        $g.DrawRectangle($penT, $r)
+        $fg = $bT; if ($BtnHover) { $fg = $bN }
+        $cx = $r.X + $r.Width / 2.0; $cy = $r.Y + $r.Height / 2.0
+        if ($paused) {
+            $pts = [System.Drawing.PointF[]]@((New-Object System.Drawing.PointF(($cx - 4), ($cy - 5))), (New-Object System.Drawing.PointF(($cx - 4), ($cy + 5))), (New-Object System.Drawing.PointF(($cx + 5), $cy)))
+            $g.FillPolygon($fg, $pts)
+        } else {
+            $g.FillRectangle($fg, [single]($cx - 5), [single]($cy - 5), [single]3.5, [single]10)
+            $g.FillRectangle($fg, [single]($cx + 1.5), [single]($cy - 5), [single]3.5, [single]10)
+        }
         $u = $script:AppUse
         if ($null -eq $u) { $g.DrawString('measuring...', $f, $bS, 10, 30); return }
         $st = $u.S
         if ([string]$st.Error -ne '') { $g.DrawString(('n/a: ' + $st.Error), $f, $bS, ([System.Drawing.RectangleF]::new(10, 30, ($Width - 20), 60))); return }
-        $net = [double]$st.NetSelf + [double]$st.NetKids
-        $g.DrawString('NET', $f, $bS, 10, 28)
-        $g.DrawString((Format-NtRate $net), $f, $bT, 48, 28)
-        # sparkline of the last minute
-        $mx = 1024.0
-        foreach ($v in $u.Net) { if ([double]$v -gt $mx) { $mx = [double]$v } }
-        Invoke-NtDrawSpark -Graphics $g -X 10 -Y 46 -W ($Width - 22) -H 24 -Data $u.Net -ColorName 'Ok' -Max ($mx * 1.15)
-        $y = 74
-        if ([int]$st.Children -gt 0) {
-            $g.DrawString(('  web views {0}' -f (Format-NtRate ([double]$st.NetKids))), $f, $bS, 10, $y); $y += 15
-        }
-        $g.DrawString('SUM', $f, $bS, 10, $y); $g.DrawString((Format-NtUseBytes ([double]$st.SessionBytes)) + ' this session', $f, $bT, 48, $y); $y += 15
-        $g.DrawString('CPU', $f, $bS, 10, $y); $g.DrawString(('{0:N1} %' -f [double]$st.CpuPercent), $f, $bT, 48, $y); $y += 15
-        $g.DrawString('RAM', $f, $bS, 10, $y); $g.DrawString(('{0:N0} MB' -f [double]$st.RamMB), $f, $bT, 48, $y); $y += 15
-        if ($y -le $Height - 24) { $g.DrawString('TCP', $f, $bS, 10, $y); $g.DrawString(('{0} open' -f [int]$st.TcpOpen), $f, $bT, 48, $y) }
-    } finally { $pen.Dispose(); $bT.Dispose(); $bS.Dispose(); $bN.Dispose() }
+        $est = $(if ([bool]$st.Exact) { '' } else { ' ~' })
+        $g.DrawString('DOWN', $f, $bS, 10, 27)
+        $g.DrawString((Format-NtUseRate ([double]$st.Down)) + $est, $f, $bT, 52, 27)
+        $mx = 1024.0; foreach ($v in $u.Down) { if ([double]$v -gt $mx) { $mx = [double]$v } }
+        Invoke-NtDrawSpark -Graphics $g -X 10 -Y 42 -W ($Width - 22) -H 16 -Data $u.Down -ColorName 'Ok' -Max ($mx * 1.15)
+        $g.DrawString('UP', $f, $bS, 10, 60)
+        $g.DrawString((Format-NtUseRate ([double]$st.Up)) + $est, $f, $bUp, 52, 60)
+        $mx = 1024.0; foreach ($v in $u.Up) { if ([double]$v -gt $mx) { $mx = [double]$v } }
+        Invoke-NtDrawSpark -Graphics $g -X 10 -Y 75 -W ($Width - 22) -H 16 -Data $u.Up -ColorName 'Gw' -Max ($mx * 1.15)
+        $g.DrawString('SUM', $f, $bS, 10, 94); $g.DrawString((Format-NtUseBytes ([double]$st.SessionBytes)) + ' this session', $f, $bT, 52, 94)
+        $g.DrawString('CPU', $f, $bS, 10, 108); $g.DrawString(('{0:N1} %' -f [double]$st.CpuPercent), $f, $bT, 52, 108)
+        $g.DrawString('RAM', $f, $bS, 108, 108); $g.DrawString(('{0:N0} MB' -f [double]$st.RamMB), $f, $bT, 136, 108)
+        $tcp = ('{0} open' -f [int]$st.TcpOpen)
+        if ([int]$st.Children -gt 0 -and [double]$st.NetKids -ge 1KB) { $tcp += ('  web ' + (Format-NtUseRate ([double]$st.NetKids))) }
+        $g.DrawString('TCP', $f, $bS, 10, 122); $g.DrawString($tcp, $f, $bT, 52, 122)
+    } finally { $pen.Dispose(); $penT.Dispose(); $bT.Dispose(); $bS.Dispose(); $bN.Dispose(); $bUp.Dispose(); $bBad.Dispose() }
 }
 
 function New-NtAppUsagePanel {
@@ -720,17 +834,42 @@ function New-NtAppUsagePanel {
     $p = New-Object System.Windows.Forms.Panel
     $p.Size = New-Object System.Drawing.Size(190, 158)
     $p.BackColor = Get-NtColor 'Back'
+    $p.Tag = @{ Hover = $false }
     $p.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($p, $true, $null)
     $p.Add_Paint({
         param($sender, $e)
         try {
             $sc = [double]$sender.Width / 190.0
             $e.Graphics.ScaleTransform([single]$sc, [single]$sc)
-            Invoke-NtDrawAppUsage -Graphics $e.Graphics -Width 190 -Height ([int]($sender.Height / $sc))
+            Invoke-NtDrawAppUsage -Graphics $e.Graphics -Width 190 -Height ([int]($sender.Height / $sc)) -BtnHover ([bool]$sender.Tag.Hover)
+        } catch { }
+    })
+    $p.Add_MouseMove({
+        param($sender, $e)
+        try {
+            $sc = [double]$sender.Width / 190.0
+            $on = (Get-NtAppUsageBtn).Contains([int]($e.X / $sc), [int]($e.Y / $sc))
+            if ($on -ne [bool]$sender.Tag.Hover) {
+                $sender.Tag.Hover = $on
+                $sender.Cursor = $(if ($on) { [System.Windows.Forms.Cursors]::Hand } else { [System.Windows.Forms.Cursors]::Default })
+                $sender.Invalidate()
+            }
+        } catch { }
+    })
+    $p.Add_MouseLeave({ param($sender, $e) try { if ([bool]$sender.Tag.Hover) { $sender.Tag.Hover = $false; $sender.Cursor = [System.Windows.Forms.Cursors]::Default; $sender.Invalidate() } } catch { } })
+    $p.Add_MouseClick({
+        param($sender, $e)
+        try {
+            if ($e.Button -ne [System.Windows.Forms.MouseButtons]::Left) { return }
+            $sc = [double]$sender.Width / 190.0
+            if ((Get-NtAppUsageBtn).Contains([int]($e.X / $sc), [int]($e.Y / $sc))) { Invoke-NtAppUsageToggle; $sender.Invalidate() }
         } catch { }
     })
     $p
 }
 
-Export-ModuleMember -Function Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
+function Get-NtAppUsageBtn { $script:AppUseBtn }
+function Invoke-NtAppUsageToggle { if ($null -ne $script:AppUseToggle) { & $script:AppUseToggle } }
+
+Export-ModuleMember -Function Set-NtAppUsageToggle, Get-NtAppUsageBtn, Invoke-NtAppUsageToggle, Format-NtUseRate, Update-NtAppUsage, Format-NtUseBytes, Invoke-NtDrawAppUsage, New-NtAppUsagePanel, Invoke-NtDrawDeviceIcon, Get-NtLinkSummary, Invoke-NtDrawLinkBanner, Get-NtColor, New-NtRoundPath, Invoke-NtDrawTopology, Invoke-NtDrawSpark,
     Invoke-NtDrawRttBlock, Invoke-NtDrawStats

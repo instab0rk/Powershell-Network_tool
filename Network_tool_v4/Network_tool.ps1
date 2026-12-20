@@ -607,7 +607,7 @@ $navGap4.BackColor = $cBack
 $nav.Controls.AddRange(@($omniHost, $navGap2, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
 foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
 $tooltip.SetToolTip($topoLive, 'Back to connected network')
-$tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: network traffic (pings, scans, lookups, speed tests; ' + 'the speed-test web views are counted as "web views"), the last minute as a graph, total this session, CPU, memory and open TCP connections. ' + 'Network is measured from the process''s socket I/O, so it is a close estimate.'))
+$tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: download and upload (pings, scans, lookups, speed tests and the speed-test web views), ' + 'the last minute as graphs, total this session, CPU, memory and open TCP connections. The button top right pauses / resumes all monitoring. ' + 'Run as administrator for an exact download / upload split; without it (shown with ~) the split follows the PC''s current traffic.'))
 $topoNets.BackColor = (Get-NtPalette)['Input']
 $topoNets.ForeColor = $cText
 $topoNets.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
@@ -989,8 +989,35 @@ function Update-Canvas {
 
 function Sync-Paused {
     $onWebTab = ([bool]$chkPause.Checked -and (Test-NtWebTabPage $tabs.SelectedTab))
-    $State.Paused = ($onWebTab -or (Test-NtSpeedRunning $State))
+    $State.Paused = ($onWebTab -or (Test-NtSpeedRunning $State) -or $script:UserPaused)
 }
+
+# Stop / resume all monitoring (button in the APP USAGE box): no pings, scans, name lookups, port
+# probes, health / Wi-Fi checks, watches, scheduled tests or tasks while paused. Tools you start
+# yourself still work. The paused time is treated like sleep, so it is not counted as an outage
+# or as devices being offline.
+$script:UserPaused = $false
+$script:UserPausedAt = [DateTime]::MinValue
+function Set-MonitoringPaused {
+    param([bool]$Paused)
+    if ($Paused -eq $script:UserPaused) { return }
+    $script:UserPaused = $Paused
+    if ($Paused) {
+        $script:UserPausedAt = Get-Date
+        Add-NtAlert -State $State -Level 'info' -Text 'Monitoring paused (press the button in APP USAGE to resume)'
+    } else {
+        $from = $script:UserPausedAt
+        $to = Get-Date
+        try { if (($to - $from).TotalSeconds -ge 5) { Register-NtSleep -State $State -From $from -To $to } } catch { }
+        if ($State.HasData) { $State.NextScan = (Get-Date).AddSeconds(2) }
+        Add-NtAlert -State $State -Level 'info' -Text ('Monitoring resumed after {0}' -f (Format-NtDuration ([int]($to - $from).TotalSeconds)))
+    }
+    Sync-Paused
+    Set-NtAppUsageToggle -Paused $Paused
+    try { $miPauseMon.Checked = $Paused } catch { }
+    try { $appUsage.Invalidate() } catch { }
+}
+Set-NtAppUsageToggle -Action { try { Set-MonitoringPaused (-not $script:UserPaused) } catch { Write-GuiError 'Pause monitoring' $_ } } -Paused $false
 
 function Start-Scan {
     param([bool]$Manual)
@@ -1164,6 +1191,7 @@ function Start-Intel {
 function Start-Health {
     param([bool]$Force)
     if ($null -ne $script:HealthJob) { return }
+    if ($script:UserPaused -and -not $Force) { return }
     if (-not $Force -and (((Get-Date) - $script:LastHealth).TotalSeconds -lt 60)) { return }
     if (Test-NtSpeedRunning $State) { return }
     $script:LastHealth = Get-Date
@@ -1173,6 +1201,7 @@ function Start-Health {
 function Start-Checks {
     param([bool]$Force)
     if ($null -ne $script:ChecksJob) { return }
+    if ($script:UserPaused -and -not $Force) { return }
     if (-not $Force -and (((Get-Date) - $script:LastChecks).TotalSeconds -lt 300)) { return }
     if (Test-NtSpeedRunning $State) { return }
     $doMtu = $Force -or (((Get-Date) - $script:LastMtu).TotalHours -ge 6)
@@ -1184,6 +1213,7 @@ function Start-Checks {
 function Start-Wifi {
     param([bool]$ForceNets)
     if ($null -ne $script:WifiJob) { return }
+    if ($script:UserPaused -and -not $ForceNets) { return }
     if (-not $ForceNets -and (((Get-Date) - $script:LastWifi).TotalSeconds -lt 5)) { return }
     # nearby networks: every 60 s while the Wi-Fi tab is open, every 5 min in the background (evil-twin watch)
     $since = ((Get-Date) - $script:LastNets).TotalSeconds
@@ -1414,11 +1444,14 @@ $trayMenu.Add_Opening({
         }
     } catch { }
 })
+$miPauseMon = New-Object System.Windows.Forms.ToolStripMenuItem('Pause all monitoring')
+$miPauseMon.Add_Click({ try { Set-MonitoringPaused (-not $script:UserPaused) } catch { Write-GuiError 'Pause monitoring' $_ } })
 $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Start with Windows (minimized)')
 $miStartup.CheckOnClick = $true
 $miStartup.Checked = (Test-StartWithWindows)
 # keep the startup shortcut's icon in step with the theme
 if ($miStartup.Checked) { try { Set-StartWithWindows $true } catch { } }
+[void]$trayMenu.Items.Add($miPauseMon)
 [void]$trayMenu.Items.Add($miStartup)
 $miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
 $miMinTray.CheckOnClick = $true
@@ -2028,7 +2061,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2076,6 +2109,7 @@ function Invoke-PaletteEntry {
                 'tray'   { Hide-ToTray }
                 'admin'  { & $State.Tools.OnRestartAdmin }
                 'router' { $u = Get-NtRouterAdminUrl -State $State; if ($u -ne '') { Start-Process $u } }
+                'pausemon' { Set-MonitoringPaused (-not $script:UserPaused) }
             }
         }
     }
@@ -2559,7 +2593,9 @@ $timer.Add_Tick({
     try {
         if ($script:AppUseTick.ElapsedMilliseconds -ge 1000 -and $form.WindowState -ne [System.Windows.Forms.FormWindowState]::Minimized -and $form.Visible) {
             $script:AppUseTick.Restart()
-            try { [void](Update-NtAppUsage); $appUsage.Invalidate() } catch { }
+            $pcD = 0.0; $pcU = 0.0
+            try { if ($State.Down.Count -gt 0) { $pcD = [double]$State.Down[$State.Down.Count - 1]; $pcU = [double]$State.Up[$State.Up.Count - 1] } } catch { }
+            try { [void](Update-NtAppUsage -PcDown $pcD -PcUp $pcU); $appUsage.Invalidate() } catch { }
         }
         # sleep awareness: a long gap between ticks means the PC slept (or the tool was frozen)
         $nowWall = Get-Date
@@ -2595,6 +2631,8 @@ $timer.Add_Tick({
         if ($null -ne $script:ScanJob) {
             if (Test-NtWorkerDone $script:ScanJob) { Complete-Scan }
             else { $status.Text = 'Scanning... ' + [string]$State.Sync.Status }
+        } elseif ($script:UserPaused) {
+            $status.Text = $State.Summary + ('   |   MONITORING PAUSED since {0} - press the button in APP USAGE (top right) to resume' -f $script:UserPausedAt.ToString('HH:mm'))
         } elseif ($State.Paused) {
             $status.Text = $State.Summary + '   |   scanning paused while a test is running or a web test tab is open'
         } elseif ($chkAuto.Checked) {
@@ -2694,7 +2732,8 @@ $timer.Add_Tick({
     } catch { Write-GuiError ('Timer ({0})' -f 'live') $_ }
     try {
         # live pings and throughput
-        $changed = @(Update-NtLive -State $State) -contains $true
+        $changed = $false
+        if (-not $script:UserPaused) { $changed = @(Update-NtLive -State $State) -contains $true }
         if ($changed -and $tabs.SelectedTab -eq $pageTopo) {
             $canvas.Invalidate()
             $statsPanel.Invalidate()
@@ -2732,8 +2771,10 @@ $timer.Add_Tick({
         try { Update-NavBar } catch { }
         try { Update-ViewHistory } catch { }
         try { Update-NtSyslog -State $State } catch { Write-GuiError 'Router logs' $_ }
-        try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
-        try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }
+        if (-not $script:UserPaused) {
+            try { Update-NtSpikes -State $State -SpeedRunning (Test-NtSpeedRunning $State) } catch { Write-GuiError 'Spike hunter' $_ }
+            try { Invoke-NtSchedules -State $State } catch { Write-GuiError 'Scheduled tasks' $_ }
+        }
         if (((Get-Date) - $script:LastBookmark).TotalSeconds -ge 60) { $script:LastBookmark = Get-Date; try { Update-NtRouterBookmark -State $State } catch { } }
 
     } catch { Write-GuiError ('Timer ({0})' -f 'graph/alerts') $_ }
@@ -2782,13 +2823,15 @@ $timer.Add_Tick({
     } catch { Write-GuiError ('Timer ({0})' -f 'monitoring') $_ }
     try {
         # ---- monitoring: outage timeline, adapters, DNS/services, Wi-Fi, path
-        if (Update-NtPresence -State $State) { if ($tabs.SelectedTab -eq $pagePres) { $State.PresUi.Canvas.Invalidate() } }
-        if ($State.HasData) { try { Update-NtIotCheck -State $State } catch { Write-GuiError 'IoT check' $_ } }
-        try { Update-NtDeviceWatch -State $State } catch { Write-GuiError 'Device watch' $_ }
+        if (-not $script:UserPaused) {
+            if (Update-NtPresence -State $State) { if ($tabs.SelectedTab -eq $pagePres) { $State.PresUi.Canvas.Invalidate() } }
+            if ($State.HasData) { try { Update-NtIotCheck -State $State } catch { Write-GuiError 'IoT check' $_ } }
+            try { Update-NtDeviceWatch -State $State } catch { Write-GuiError 'Device watch' $_ }
+        }
         try { Update-NtEventsTab -State $State -Visible ($tabs.SelectedTab -eq $pageEvents) } catch { Write-GuiError 'Events' $_ }
         try { Update-NtDashboard -State $State } catch { Write-GuiError 'Phone dashboard' $_ }
         try { Update-NtMqtt -State $State } catch { Write-GuiError 'MQTT' $_ }
-        Update-NtOutages -State $State
+        if (-not $script:UserPaused) { Update-NtOutages -State $State }
         Update-NtNicStats -State $State
         if ($null -ne $script:HealthJob) {
             if (Test-NtWorkerDone $script:HealthJob) {
@@ -2873,6 +2916,7 @@ $timer.Add_Tick({
     try {
         # ---- scheduled speed + loss test (first run SpeedTestHours after launch, then every SpeedTestHours)
         $State.Mon.NextSpeed = $State.Sched.NextAutoSpeed
+        if ($script:UserPaused -and (Get-Date) -ge $State.Sched.NextAutoSpeed) { $State.Sched.NextAutoSpeed = (Get-Date).AddMinutes(5) }
         if ((Get-Date) -ge $State.Sched.NextAutoSpeed -and -not (Test-NtSpeedRunning $State)) {
             $script:SpeedTrigger = 'Scheduled'
             Start-NtSpeedRun -State $State

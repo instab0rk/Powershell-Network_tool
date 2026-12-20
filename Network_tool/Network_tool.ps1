@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.2'
+$script:AppVersion = '1.0.0'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -1178,13 +1178,15 @@ function Update-VpnWatch {
     $script:VpnJob = Start-NtWorker -Runspace $State.Runspaces.Guard -Modules @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Extras2.psm1')) -Command 'Get-NtPublicGeo'
 }
 
-# ---- updates from GitHub: checked in the background about 30 s after start and then once a day
-# (not while paused or on public Wi-Fi). If there is one you are asked; "Yes" updates (git pull,
+# ---- updates from GitHub: checked in the background about 20 s after every start (also when
+# monitoring is paused - it is one small HTTPS request to GitHub) and then once a day while the
+# tool runs (the daily repeat not while paused or on public Wi-Fi). If there is one you are asked; "Yes" updates (git pull,
 # or the latest release), and the tool restarts - as the exe it rebuilds NetworkTool.exe first.
 $script:UpdJob = $null
 $script:UpdApplyJob = $null
 $script:UpdInfo = $null
-$script:NextUpdCheck = (Get-Date).AddSeconds(30)
+$script:NextUpdCheck = (Get-Date).AddSeconds(20)
+$script:UpdStartDone = $false
 $script:UpdManual = $false
 function Get-UpdModules { @((Get-NtCoreModulePath), (Join-Path $appDir 'Modules\NetTool.Update.psm1')) }
 function Start-UpdateCheck {
@@ -1224,7 +1226,9 @@ function Update-UpdateCheck {
         Show-UpdatePrompt $i
         return
     }
-    if (-not [bool]$State.Settings['UpdateCheck'] -or $script:UserPaused -or $script:PublicMode -or (Get-Date) -lt $script:NextUpdCheck) { return }
+    if (-not [bool]$State.Settings['UpdateCheck'] -or (Get-Date) -lt $script:NextUpdCheck) { return }
+    if ($script:UpdStartDone -and ($script:UserPaused -or $script:PublicMode)) { return }
+    $script:UpdStartDone = $true
     $script:NextUpdCheck = (Get-Date).AddHours(24)
     Start-UpdateCheck $false
 }
@@ -1381,6 +1385,8 @@ $script:PauseKidsDone = $true
 $script:TcpResetAllowed = $true
 function Invoke-PauseSweep {
     if (-not $script:UserPaused -or (Get-Date) -lt $script:PauseSweepAt) { return }
+    # an update check or download in progress keeps its connection (it ends by itself)
+    if ($null -ne $script:UpdJob -or $null -ne $script:UpdApplyJob) { return }
     $script:PauseSweepAt = (Get-Date).AddSeconds(10)
     [void](Close-NtHttpPool -Paused $true)
     try { [GC]::Collect(); [GC]::WaitForPendingFinalizers() } catch { }

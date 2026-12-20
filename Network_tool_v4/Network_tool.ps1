@@ -2362,12 +2362,7 @@ $State.Tools.List.Add_MouseDown({
 $toolMenu.Add_Opening({ try { $k = Get-SelectedToolKey; $miPinTool.Checked = ($k -ne '' -and (Test-Pinned ('tool:' + $k))) } catch { } })
 $miPinTool.Add_Click({ try { $k = Get-SelectedToolKey; if ($k -ne '') { Switch-Pin ('tool:' + $k) } } catch { Write-GuiError 'Pin' $_ } })
 
-function Get-SelectedToolKey {
-    $i = $State.Tools.List.SelectedIndex
-    $cat = @(Get-NtToolCatalog)
-    if ($i -lt 0 -or $i -ge $cat.Count) { return '' }
-    [string]$cat[$i].Key
-}
+function Get-SelectedToolKey { [string](Get-NtToolsCurrentKey) }
 
 # ---- pins ("dev:<inventory key>" / "tool:<key>", in Settings -> Pins)
 function Get-Pins { @(([string]$State.Settings['Pins']).Split(';') | Where-Object { $_ -ne '' }) }

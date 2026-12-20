@@ -50,7 +50,7 @@ $script:ToolList = @(
     @('whois', 'IP / domain info'),
     @('subnet', 'Subnet calculator'),
     @('perf', 'LAN speed test'),
-    @('walk', 'Wi-Fi walk test'),
+    @('walk', 'Wi-Fi walk test + heat map'),
     @('capture', 'Packet capture'),
     @('conns', 'Connections (this PC)'),
     @('listen', 'Open ports (this PC)'),
@@ -88,8 +88,38 @@ $script:ToolList = @(
     @('svcboard', 'Service board (is it me or them?)')
 )
 
-# the list on the left is alphabetical
-$script:ToolList = @($script:ToolList | Sort-Object { [string]$_[1] })
+# The list on the left is grouped by where the tool's traffic goes, alphabetical inside a group.
+$script:ToolGroups = [ordered]@{
+    wifi  = 'WI-FI TESTS'
+    local = 'THIS PC  -  nothing leaves the PC'
+    lan   = 'LOCAL NETWORK  -  your devices'
+    inet  = 'INTERNET  -  external servers'
+}
+$script:ToolGroupOf = @{
+    walk = 'wifi'; roam = 'wifi'; wifilog = 'wifi'
+    subnet = 'local'; capture = 'local'; conns = 'local'; listen = 'local'; fixit = 'local'; ipplan = 'local'; cmds = 'local'; diag = 'local'
+    isp = 'local'; apps = 'local'; networks = 'local'; wifiqr = 'local'; ipv6 = 'local'; spikes = 'local'; schedule = 'local'; uptime = 'local'
+    wol = 'lan'; ports = 'lan'; perf = 'lan'; router = 'lan'; bt = 'lan'; shares = 'lan'; snmp = 'lan'; devreview = 'lan'; syslog = 'lan'
+    segment = 'lan'; swports = 'lan'; poe = 'lan'
+    dns = 'inet'; whois = 'inet'; nat = 'inet'; gameping = 'inet'; vpn = 'inet'; exposure = 'inet'; dnsfilter = 'inet'; hotspot = 'inet'
+    mtu = 'inet'; dnsbench = 'inet'; svcboard = 'inet'
+}
+function Get-NtToolGroup { param([string]$Key) if ($script:ToolGroupOf.ContainsKey($Key)) { [string]$script:ToolGroupOf[$Key] } else { 'local' } }
+$script:GroupRank = @{}
+$gi = 0; foreach ($g in $script:ToolGroups.Keys) { $script:GroupRank[$g] = $gi; $gi++ }
+$script:ToolList = @($script:ToolList | Sort-Object { $script:GroupRank[(Get-NtToolGroup ([string]$_[0]))] }, { [string]$_[1] })
+# list rows: a group header (-1) or the index of a tool in $script:ToolList
+$script:RowTool = New-Object System.Collections.ArrayList
+$script:ToolRow = @{}
+$script:RowHeader = @{}
+$lastG = ''
+for ($ti = 0; $ti -lt $script:ToolList.Count; $ti++) {
+    $g = Get-NtToolGroup ([string]$script:ToolList[$ti][0])
+    if ($g -ne $lastG) { $script:RowHeader[$script:RowTool.Count] = [string]$script:ToolGroups[$g]; [void]$script:RowTool.Add(-1); $lastG = $g }
+    $script:ToolRow[$ti] = $script:RowTool.Count
+    [void]$script:RowTool.Add($ti)
+}
+$script:LastRow = -1
 
 # Tools that can run on a schedule (key, name, what Target means or '').
 $script:SchedTools = @(
@@ -1647,11 +1677,25 @@ function New-NtToolsTab {
     $list.Font = New-NtThemeFont 10
     $list.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
     $list.ItemHeight = 28
-    foreach ($t in $script:ToolList) { [void]$list.Items.Add([string]$t[1]) }
+    for ($r = 0; $r -lt $script:RowTool.Count; $r++) {
+        $ti = [int]$script:RowTool[$r]
+        if ($ti -lt 0) { [void]$list.Items.Add([string]$script:RowHeader[$r]) } else { [void]$list.Items.Add([string]$script:ToolList[$ti][1]) }
+    }
     $list.Add_DrawItem({
         param($sender, $e)
         try {
             if ($e.Index -lt 0) { return }
+            if ([int]$script:RowTool[$e.Index] -lt 0) {
+                # group header
+                $hb = New-Object System.Drawing.SolidBrush((Get-NtColor 'Back'))
+                try { $e.Graphics.FillRectangle($hb, $e.Bounds) } finally { $hb.Dispose() }
+                $lp = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
+                try { $e.Graphics.DrawLine($lp, $e.Bounds.Left, ($e.Bounds.Bottom - 2), $e.Bounds.Right, ($e.Bounds.Bottom - 2)) } finally { $lp.Dispose() }
+                $hf = New-NtThemeFont 8 $true
+                [System.Windows.Forms.TextRenderer]::DrawText($e.Graphics, (' ' + [string]$sender.Items[$e.Index]), $hf, $e.Bounds, (Get-NtColor 'Sub'),
+                    ([System.Windows.Forms.TextFormatFlags]::Bottom -bor [System.Windows.Forms.TextFormatFlags]::Left -bor [System.Windows.Forms.TextFormatFlags]::EndEllipsis))
+                return
+            }
             $sel = (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0)
             $bg = Get-NtColor 'Node'; $fg = Get-NtColor 'Text'
             if ($sel) { $bg = Get-NtColor 'Text'; $fg = Get-NtColor 'Back' }
@@ -1667,6 +1711,10 @@ function New-NtToolsTab {
     $wMax = 150
     foreach ($t in $script:ToolList) {
         $tw = [System.Windows.Forms.TextRenderer]::MeasureText(('  ' + [string]$t[1]), $list.Font).Width + 28
+        if ($tw -gt $wMax) { $wMax = $tw }
+    }
+    foreach ($h in $script:RowHeader.Values) {
+        $tw = [System.Windows.Forms.TextRenderer]::MeasureText((' ' + [string]$h), (New-NtThemeFont 8 $true)).Width + 20
         if ($tw -gt $wMax) { $wMax = $tw }
     }
     $list.Width = $wMax
@@ -1736,7 +1784,7 @@ function New-NtToolsTab {
     $script:UI['perf'] = $u
 
     # ---- Wi-Fi walk test
-    $u = New-NtToolPanel 'walk' 'Wi-Fi walk test' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
+    $u = New-NtToolPanel 'walk' 'Wi-Fi walk test + heat map' 'Carry the laptop around: name the spot, press Measure (about 10 s) and repeat in each room. Builds a table of signal, link rate, latency and loss per spot.'
     $u.Location = New-NtTBox '' 220
     $u.Bar.Controls.AddRange(@((New-NtTLabel 'Spot / room'), $u.Location, (New-NtTButton 'Measure here' 'walk' 'run'), (New-NtTButton 'Open CSV' 'walk' 'opencsv'), (New-NtTButton 'Load floor plan...' 'walk' 'loadmap'), (New-NtTButton 'Clear map spots' 'walk' 'clearmap'), (New-NtTButton 'Save heat map PNG' 'walk' 'savemap')))
     # floor-plan heat map, right half of the walk-test panel
@@ -2045,12 +2093,27 @@ function New-NtToolsTab {
     }
     $list.Add_SelectedIndexChanged({
         param($sender, $e)
-        try { Show-NtToolPanel -Index $sender.SelectedIndex } catch { }
+        try {
+            $r = [int]$sender.SelectedIndex
+            if ($r -lt 0) { return }
+            $ti = [int]$script:RowTool[$r]
+            if ($ti -lt 0) {
+                # a group header cannot be chosen: move on to the tool in the direction you went
+                $dir = $(if ($r -lt $script:LastRow) { -1 } else { 1 })
+                $n = $r + $dir
+                if ($n -lt 0 -or $n -ge $script:RowTool.Count) { $n = $r - $dir }
+                if ($n -ge 0 -and $n -lt $script:RowTool.Count -and [int]$script:RowTool[$n] -lt 0) { $n = $n + $dir }
+                if ($n -ge 0 -and $n -lt $script:RowTool.Count) { $sender.SelectedIndex = $n }
+                return
+            }
+            $script:LastRow = $r
+            Show-NtToolPanel -Index $ti
+        } catch { }
     })
     $State.Tools.List = $list
     $State.Tools.Split = $split
     $State.Tools.Page = $page
-    $list.SelectedIndex = 0
+    $list.SelectedIndex = [int]$script:ToolRow[0]
     $page
 }
 
@@ -2061,7 +2124,7 @@ function Show-NtToolPanel {
     if ($key -eq 'cmds' -and $null -ne $script:CmdsTab) {
         # Quick commands has its own tab: go there and keep the Tools tab on the tool it showed
         try { if ($null -ne $script:TS.Hooks.ShowCmdsTab) { & $script:TS.Hooks.ShowCmdsTab } } catch { }
-        if ($script:LastToolIdx -ge 0 -and $script:LastToolIdx -ne $Index) { $script:TS.Tools.List.SelectedIndex = $script:LastToolIdx }
+        if ($script:LastToolIdx -ge 0 -and $script:LastToolIdx -ne $Index) { $script:TS.Tools.List.SelectedIndex = [int]$script:ToolRow[$script:LastToolIdx] }
         return
     }
     $script:LastToolIdx = $Index
@@ -2181,7 +2244,7 @@ function Show-NtTool {
     $idx = -1
     for ($i = 0; $i -lt $script:ToolList.Count; $i++) { if ([string]$script:ToolList[$i][0] -eq $Key) { $idx = $i } }
     if ($idx -lt 0) { return }
-    $State.Tools.List.SelectedIndex = $idx
+    $State.Tools.List.SelectedIndex = [int]$script:ToolRow[$idx]
     Show-NtToolPanel -Index $idx
     $ui = $script:UI[$Key]
     switch ($Key) {
@@ -2245,7 +2308,7 @@ function New-NtQuickCmdsTab {
 function Get-NtToolCatalog {
     [CmdletBinding()]
     param()
-    @($script:ToolList | ForEach-Object { [pscustomobject]@{ Key = [string]$_[0]; Name = [string]$_[1] } })
+    @($script:ToolList | ForEach-Object { [pscustomobject]@{ Key = [string]$_[0]; Name = [string]$_[1]; Group = [string]$script:ToolGroups[(Get-NtToolGroup ([string]$_[0]))] } })
 }
 
 # Quick command names and whether they need a target (for the palette).

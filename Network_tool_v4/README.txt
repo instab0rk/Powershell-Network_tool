@@ -703,7 +703,18 @@ AIKO
   "Quiet AIKO" only speaks up about warnings, problems and speed tests.
 
 TOOLS LIST
-  Sorted alphabetically; drag the bar next to it to make it wider or narrower.
+  Grouped by where the tool's traffic goes, alphabetical inside each group:
+    WI-FI TESTS     Wi-Fi walk test + heat map, Wi-Fi roaming test, Wi-Fi drops and roaming
+    THIS PC         nothing leaves the PC: connections / open ports / programs of this PC,
+                    Fix-it, IPv6 overview, subnet calculator, IP planner, packet capture,
+                    diagnostics, ISP report, spike hunter, uptime, scheduled tasks ...
+    LOCAL NETWORK   talks to your own devices: Wake-on-LAN, port scan, LAN speed test, router
+                    info, shared folders, SNMP / switch / PoE, VLAN check, Bluetooth, device
+                    security review, router logs
+    INTERNET        talks to servers outside: DNS lookup, IP / domain info, NAT type, game
+                    server ping, VPN leak test, what the internet sees, DNS filtering, DNS
+                    benchmark, service board, MTU finder, hotspot check
+  Drag the bar next to the list to make it wider or narrower.
 
 QUICK COMMANDS TAB
   Quick commands has its own tab next to Tools (also via Ctrl+L or the Tools list,

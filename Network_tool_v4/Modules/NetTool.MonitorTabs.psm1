@@ -103,6 +103,8 @@ function Invoke-NtLineGraph {
     try {
         $G.FillRectangle((Get-NtMBrush 'Node'), $X, $Y, $W, $H)
         $G.DrawRectangle($box, $X, $Y, $W, $H)
+        $sep = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(70, (Get-NtColor 'Line')), 1)
+        try { $G.DrawLine($sep, ($X + 1), ($Y + 17), ($X + $W - 1), ($Y + 17)) } finally { $sep.Dispose() }
         $vals = @($Values)
         if ($Max -le 0) {
             foreach ($v in $vals) { if ([double]$v -gt $Max) { $Max = [double]$v } }
@@ -116,7 +118,8 @@ function Invoke-NtLineGraph {
                 $v = [double]$vals[$i]
                 if ($v -lt 0) { $prev = $null; continue }
                 $px = [single]($X + $i * $step)
-                $py = [single]($Y + $H - 2 - ($H - 4) * [Math]::Min(1.0, $v / $Max))
+                # the top 18 px hold the title and scale: the line stays below them
+                $py = [single]($Y + $H - 3 - ($H - 22) * [Math]::Min(1.0, $v / $Max))
                 if ($null -ne $prev) { $G.DrawLine($pen, $prev[0], $prev[1], $px, $py) }
                 $prev = @($px, $py)
             }

@@ -93,42 +93,110 @@ function Invoke-NtDrawCard {
     }
 }
 
+# A "nice" axis top and step for a peak value: steps of 1, 2, 2.5 or 5 x 10^n, 4 - 6 grid lines.
+function Get-NtNiceAxis {
+    param([double]$Peak)
+    if ($Peak -le 0) { $Peak = 1 }
+    $raw = $Peak * 1.1 / 5.0
+    $pow = [Math]::Pow(10, [Math]::Floor([Math]::Log10($raw)))
+    $step = $pow
+    foreach ($m in 1, 2, 2.5, 5, 10) { if ($m * $pow -ge $raw) { $step = $m * $pow; break } }
+    $top = [Math]::Ceiling(($Peak * 1.05) / $step) * $step
+    if ($top -le 0) { $top = $step }
+    @{ Top = [double]$top; Step = [double]$step }
+}
+
+# Live graph of one transfer: Mbps axis scaled to the fastest sample (nice round steps), time
+# axis in seconds, average line, peak marker. $Avg: the test's measured speed (dashed line).
 function Invoke-NtDrawSeries {
     param(
         [System.Drawing.Graphics]$G, [System.Drawing.Rectangle]$Rect,
-        [string]$Title, $Data, [string]$ColorName
+        [string]$Title, $Data, [string]$ColorName, [double]$Avg = -1, [double]$SampleSec = 0.25
     )
     $nodeBrush = New-Object System.Drawing.SolidBrush((Get-NtColor 'Node'))
     $subBrush  = New-Object System.Drawing.SolidBrush((Get-NtColor 'Sub'))
     $textBrush = New-Object System.Drawing.SolidBrush((Get-NtColor 'Text'))
-    $pen = New-Object System.Drawing.Pen((Get-NtColor $ColorName), 2)
+    $lineCol = Get-NtColor $ColorName
+    $pen = New-Object System.Drawing.Pen($lineCol, 2)
+    $fill = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(45, $lineCol))
+    $grid = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(90, (Get-NtColor 'Line')), 1)
+    $grid.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dot
+    $avgPen = New-Object System.Drawing.Pen((Get-NtColor 'Hi'), 1.2)
+    $avgPen.DashStyle = [System.Drawing.Drawing2D.DashStyle]::Dash
     try {
         $G.FillRectangle($nodeBrush, $Rect)
         $G.DrawString($Title, $script:Fonts['Head'], $textBrush, [single]($Rect.X + 10), [single]($Rect.Y + 6))
-        $values = @($Data)
+        $values = @($Data | ForEach-Object { [double]$_ })
         $n = $values.Count
         if ($n -lt 2) {
             $G.DrawString('no data yet', $script:Fonts['Sub'], $subBrush, [single]($Rect.X + 10), [single]($Rect.Y + 30))
             return
         }
-        $mx = 1.0
-        foreach ($v in $values) { if ([double]$v -gt $mx) { $mx = [double]$v } }
-        $gx = $Rect.X + 10
+        $peak = ($values | Measure-Object -Maximum).Maximum
+        $peakIdx = [Array]::IndexOf($values, $peak)
+        $mean = ($values | Measure-Object -Average).Average
+        if ($Avg -le 0) { $Avg = $mean }
+        $ax = Get-NtNiceAxis $peak
+        $top = $ax.Top
+        # plot area: room for the axis numbers on the left and the seconds below
+        $lw = [int][Math]::Max(46, $G.MeasureString(('{0:N0}' -f $top), $script:Fonts['Sub']).Width + 10)
+        $gx = $Rect.X + $lw
         $gy = $Rect.Y + 30
-        $gw = $Rect.Width - 20
-        $gh = $Rect.Height - 40
-        if ($gh -lt 20) { return }
-        $slots = [Math]::Max($n, 40)
+        $gw = $Rect.Width - $lw - 14
+        $gh = $Rect.Height - 30 - 24
+        if ($gh -lt 30 -or $gw -lt 60) { return }
+        # horizontal grid with Mbps numbers
+        for ($v = 0.0; $v -le $top + 0.001; $v += $ax.Step) {
+            $yy = [single]($gy + $gh - ($v / $top) * $gh)
+            $G.DrawLine($grid, [single]$gx, $yy, [single]($gx + $gw), $yy)
+            $lbl = $(if ($ax.Step -lt 1) { '{0:N1}' -f $v } else { '{0:N0}' -f $v })
+            $sz = $G.MeasureString($lbl, $script:Fonts['Sub'])
+            $G.DrawString($lbl, $script:Fonts['Sub'], $subBrush, [single]($gx - $sz.Width - 4), [single]($yy - $sz.Height / 2))
+        }
+        $G.DrawString('Mbps', $script:Fonts['Sub'], $subBrush, [single]($Rect.X + 6), [single]($gy - 16))
+        # time axis: the test runs at least ~10 s; samples every $SampleSec
+        $slots = [Math]::Max($n, [int](10 / $SampleSec))
+        $totalSec = ($slots - 1) * $SampleSec
+        $tStep = 1; foreach ($c in 1, 2, 5, 10, 15, 30, 60) { if ($totalSec / $c -le 10) { $tStep = $c; break } }
+        for ($t = 0; $t -le $totalSec + 0.001; $t += $tStep) {
+            $xx = [single]($gx + $gw * ($t / $totalSec))
+            $G.DrawLine($grid, $xx, [single]$gy, $xx, [single]($gy + $gh))
+            $G.DrawString(('{0} s' -f $t), $script:Fonts['Sub'], $subBrush, [single]($xx - 8), [single]($gy + $gh + 4))
+        }
+        # the curve, filled below
         $pts = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
         for ($i = 0; $i -lt $n; $i++) {
             $x = $gx + $gw * ($i / [double]($slots - 1))
-            $y = $gy + $gh - ([double]$values[$i] / $mx) * $gh
+            $y = $gy + $gh - ([Math]::Min($top, $values[$i]) / $top) * $gh
             $pts.Add([System.Drawing.PointF]::new([single]$x, [single]$y))
         }
+        $poly = New-Object 'System.Collections.Generic.List[System.Drawing.PointF]'
+        $poly.AddRange($pts)
+        $poly.Add([System.Drawing.PointF]::new($pts[$n - 1].X, [single]($gy + $gh)))
+        $poly.Add([System.Drawing.PointF]::new($pts[0].X, [single]($gy + $gh)))
+        $G.FillPolygon($fill, $poly.ToArray())
         $G.DrawLines($pen, $pts.ToArray())
-        $G.DrawString(('peak {0} Mbps' -f (Format-SpNum $mx 'N0')), $script:Fonts['Sub'], $subBrush, [single]($Rect.Right - 110), [single]($Rect.Y + 8))
+        # average (the measured result) as a dashed line
+        $ay = [single]($gy + $gh - ([Math]::Min($top, $Avg) / $top) * $gh)
+        $G.DrawLine($avgPen, [single]$gx, $ay, [single]($gx + $gw), $ay)
+        $albl = ('avg {0}' -f (Format-SpNum $Avg 'N1'))
+        $asz = $G.MeasureString($albl, $script:Fonts['Sub'])
+        $G.FillRectangle($nodeBrush, [single]($gx + $gw - $asz.Width - 4), [single]($ay - $asz.Height - 1), [single]($asz.Width + 2), [single]$asz.Height)
+        $G.DrawString($albl, $script:Fonts['Sub'], $textBrush, [single]($gx + $gw - $asz.Width - 3), [single]($ay - $asz.Height - 1))
+        # peak marker
+        $pp = $pts[$peakIdx]
+        $G.FillEllipse($textBrush, [single]($pp.X - 3.5), [single]($pp.Y - 3.5), 7, 7)
+        $plbl = ('peak {0}' -f (Format-SpNum $peak 'N0'))
+        $psz = $G.MeasureString($plbl, $script:Fonts['Sub'])
+        $px = [Math]::Min([double]($pp.X + 6), [double]($gx + $gw - $psz.Width))
+        $py = [Math]::Max([double]$gy, [double]($pp.Y - $psz.Height - 2))
+        $G.DrawString($plbl, $script:Fonts['Sub'], $textBrush, [single]$px, [single]$py)
+        # summary top right
+        $sum = ('avg {0}   peak {1}   low {2} Mbps' -f (Format-SpNum $Avg 'N0'), (Format-SpNum $peak 'N0'), (Format-SpNum (($values | Select-Object -Skip ([Math]::Min(4, $n - 1)) | Measure-Object -Minimum).Minimum) 'N0'))
+        $ssz = $G.MeasureString($sum, $script:Fonts['Sub'])
+        $G.DrawString($sum, $script:Fonts['Sub'], $subBrush, [single]($Rect.Right - $ssz.Width - 10), [single]($Rect.Y + 8))
     } finally {
-        $pen.Dispose(); $nodeBrush.Dispose(); $subBrush.Dispose(); $textBrush.Dispose()
+        $pen.Dispose(); $nodeBrush.Dispose(); $subBrush.Dispose(); $textBrush.Dispose(); $fill.Dispose(); $grid.Dispose(); $avgPen.Dispose()
     }
 }
 
@@ -429,8 +497,11 @@ function Invoke-NtDrawSpeedTab {
         $uTitle = 'Upload speed over time'
         if ($dSrv) { $dTitle += '  -  ' + $dSrv }
         if ($uSrv) { $uTitle += '  -  ' + $uSrv }
-        Invoke-NtDrawSeries $g $rd $dTitle $sync.Down.ToArray() 'Ok'
-        Invoke-NtDrawSeries $g $ru $uTitle $sync.Up.ToArray() 'Pc'
+        $dAvg = -1.0; $uAvg = -1.0
+        try { $v = Get-SpValue $res @('Down', 'Mbps') $null; if ($null -ne $v) { $dAvg = [double]$v } } catch { }
+        try { $v = Get-SpValue $res @('Up', 'Mbps') $null; if ($null -ne $v) { $uAvg = [double]$v } } catch { }
+        Invoke-NtDrawSeries $g $rd $dTitle $sync.Down.ToArray() 'Ok' $dAvg
+        Invoke-NtDrawSeries $g $ru $uTitle $sync.Up.ToArray() 'Pc' $uAvg
     }
 }
 

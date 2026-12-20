@@ -186,7 +186,10 @@ function Invoke-NtDrawPingGraph {
     $gw = $W - $gx - 16
     $rowH = 66
     $y = 34
-    $cols = [Math]::Max(60, [int]($gw / 2))
+    # one column per sample at most (1 per second, or 1 per minute for the 24-hour view): with more
+    # columns than samples most columns are empty and the line falls apart into dots
+    $maxCols = $(if ($win -gt 3600) { [int]($win / 60) } else { $win })
+    $cols = [Math]::Max(30, [Math]::Min([int]($gw / 2), $maxCols))
     $colW = $gw / [double]$cols
     $linePen = New-Object System.Drawing.Pen((Get-NtColor 'Ok'), 1.4)
     $gridPen = New-Object System.Drawing.Pen((Get-NtColor 'Line'), 1)
@@ -216,14 +219,17 @@ function Invoke-NtDrawPingGraph {
             if ($avgs.Count -gt 0) { $scale = [Math]::Max(20.0, 1.3 * [double]$avgs[[int][Math]::Floor(0.95 * ($avgs.Count - 1))]) }
             $gh = $rowH - 12
             $prev = $null
+            $gap = 0
             for ($i = 0; $i -lt $cols; $i++) {
                 $c = $b[$i]
-                $x = [single]($gx + $i * $colW)
-                if ($null -eq $c) { $prev = $null; continue }
+                $x = [single]($gx + $i * $colW + $colW / 2)
+                # a missing sample or two (a late reply) keeps the line; a longer gap breaks it
+                if ($null -eq $c) { $gap++; if ($gap -gt 2) { $prev = $null }; continue }
+                $gap = 0
                 if ($c.Lost -gt 0) {
                     $frac = $c.Lost / [double]($c.Ok + $c.Lost)
                     $hh = [single][Math]::Max(3, $gh * $frac)
-                    $g.FillRectangle((Get-NtPBrush 'Bad'), $x, [single]($y + $gh + 2 - $hh), [single][Math]::Max(1.5, $colW), $hh)
+                    $g.FillRectangle((Get-NtPBrush 'Bad'), [single]($x - $colW / 2), [single]($y + $gh + 2 - $hh), [single][Math]::Max(1.5, $colW), $hh)
                 }
                 if ($c.Ok -gt 0) {
                     $avg = $c.Sum / [double]$c.Ok

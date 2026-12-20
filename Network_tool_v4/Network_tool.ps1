@@ -524,7 +524,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageTools, $pageCmds, $pageConns, $pageSettings))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageTools, $pageCmds, $pageConns, $pageSettings, $pageLog))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)

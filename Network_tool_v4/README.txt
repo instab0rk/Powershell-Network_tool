@@ -925,6 +925,12 @@ NEW NETWORKS START PAUSED
   Pause and start are remembered per network (also between sessions): pause on network A, move
   to network B where monitoring was started -> it runs there; come back to A -> it is paused
   again, until you press start on A. (Data\settings.json: MonitoredNetworks, PausedNetworks)
+  KNOWN NETWORKS window: the "Networks" button in the address bar (also Ctrl+L -> "known
+  networks" and the tray menu) lists every network the tool knows - from the data folders and the
+  lists above - with Monitored / PAUSED / Not started (new), which one you are connected to now,
+  the number of known devices and when it was last seen. Select one or more and press Start
+  monitoring, Pause monitoring or Forget (count as new); double-click toggles. The network you are
+  on changes at once, the others the next time you connect. "Open data folder" opens its folder.
   Networks that already had data from earlier versions count as known. Ctrl+L -> "forget this
   network" makes it count as new again (starts paused, nothing remembered). Switch the whole thing off in Settings ->
   NEW NETWORKS.

@@ -581,9 +581,20 @@ $navGap4 = New-Object System.Windows.Forms.Panel
 $navGap4.Dock = [System.Windows.Forms.DockStyle]::Left
 $navGap4.Width = 4
 $navGap4.BackColor = $cBack
-$nav.Controls.AddRange(@($omniHost, $navGap2, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
+$navNets = New-Object System.Windows.Forms.Button
+$navNets.Text = 'Networks'
+$navNets.Dock = [System.Windows.Forms.DockStyle]::Left
+$navNets.Width = 92
+$navGap5 = New-Object System.Windows.Forms.Panel
+$navGap5.Dock = [System.Windows.Forms.DockStyle]::Left
+$navGap5.Width = 4
+$navGap5.BackColor = $cBack
+$nav.Controls.AddRange(@($omniHost, $navGap2, $navNets, $navGap5, $topoNets, $navGap4, $topoLive, $navGap, $navFwd, $navBack))
 foreach ($b in @($navBack, $navFwd, $topoLive)) { Set-NtThemeControl -Control $b; $b.Font = New-NtThemeFont 10 $true; $b.TabStop = $false }
+Set-NtThemeControl -Control $navNets; $navNets.Font = New-NtThemeFont 9; $navNets.TabStop = $false
+$navNets.Add_Click({ try { Show-KnownNetworks } catch { Write-GuiError 'Known networks' $_ } })
 $tooltip.SetToolTip($topoLive, 'Back to connected network')
+$tooltip.SetToolTip($navNets, 'Known networks: which are monitored and which are paused; start or pause monitoring per network')
 $tooltip.SetToolTip($appUsage, ('What this tool itself uses right now: download and upload (pings, scans, lookups, speed tests and the speed-test web views), ' + 'the last minute as graphs, total this session, CPU, memory and open TCP connections. The button top right pauses / resumes all monitoring. ' + 'Run as administrator for an exact download / upload split; without it (shown with ~) the split follows the PC''s current traffic.'))
 $topoNets.BackColor = (Get-NtPalette)['Input']
 $topoNets.ForeColor = $cText
@@ -1313,6 +1324,142 @@ function Update-MonitorGate {
     try { Set-NtAssistantSay -State $State -Text ('New network: {0}! I am not scanning anything here until you press start (top right). After that I will remember it.' -f $nm) -Mood 'normal' -HoldMs 15000 } catch { }
 }
 
+# ---- Known networks window: every network the tool knows, whether monitoring runs or is paused
+# there, and buttons to start / pause / forget. For the network you are on now the change happens
+# at once; for the others it applies the next time you connect to them.
+function Get-KnownNetworkRows {
+    $mon = @(Get-KnownMonitorNetworks)
+    $pau = @(Get-NetKeyList 'PausedNetworks')
+    $cur = Get-CurrentNetKey
+    $rows = New-Object System.Collections.ArrayList
+    $seen = @{}
+    try {
+        foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path ([string]$State.Mon.RootDir) 'Networks') -Directory -ErrorAction SilentlyContinue)) {
+            $o = $null
+            try { $o = [System.IO.File]::ReadAllText((Join-Path $d.FullName 'network.json')) | ConvertFrom-Json } catch { }
+            if ($null -eq $o) { continue }
+            $k = Get-NtNetworkKey @{ Kind = [string]$o.Kind; Ssid = [string]$o.Ssid; GwMac = [string]$o.GwMac }
+            if ($k -eq '' -or $k -eq 'Wi-Fi|' -or $k -eq 'Ethernet|' -or $seen.ContainsKey($k)) { continue }
+            $seen[$k] = $true
+            $nDev = 0
+            try { $nDev = @(([System.IO.File]::ReadAllText((Join-Path $d.FullName 'devices.json')) | ConvertFrom-Json) | ForEach-Object { $_ }).Count } catch { }
+            $lbl = [string]$o.Label; if ($lbl -eq '') { $lbl = $d.Name }
+            [void]$rows.Add([pscustomobject]@{ Key = $k; Name = $lbl; Kind = [string]$o.Kind; LastSeen = [string]$o.LastSeen; Devices = $nDev; Dir = $d.FullName })
+        }
+    } catch { }
+    foreach ($k in @($mon + $pau)) {
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        $kind = ($k -split '\|')[0]
+        [void]$rows.Add([pscustomobject]@{ Key = $k; Name = $(if ($kind -eq 'Wi-Fi') { 'Wi-Fi - ' + ($k -split '\|', 2)[1] } else { 'Ethernet - router ' + ($k -split '\|', 2)[1] }); Kind = $kind; LastSeen = ''; Devices = 0; Dir = '' })
+    }
+    foreach ($r in $rows) {
+        $st = 'Not started (new)'
+        if ($pau -contains $r.Key) { $st = 'PAUSED' } elseif ($mon -contains $r.Key) { $st = 'Monitored' }
+        elseif (-not [bool]$State.Settings['AskOnNewNetwork']) { $st = 'Monitored (new networks start automatically)' }
+        $r | Add-Member -NotePropertyName State -NotePropertyValue $st
+        $r | Add-Member -NotePropertyName Current -NotePropertyValue ($r.Key -eq $cur)
+    }
+    @($rows | Sort-Object @{ Expression = { -not $_.Current } }, @{ Expression = { $_.LastSeen }; Descending = $true })
+}
+
+function Set-KnownNetworkState {
+    param([string]$Key, [string]$What)
+    $cur = Get-CurrentNetKey
+    if ($Key -ne '' -and $Key -eq $cur) {
+        # the network you are on: act now (this also remembers it)
+        if ($What -eq 'start') { Set-MonitoringPaused $false }
+        elseif ($What -eq 'pause') { Set-MonitoringPaused $true }
+        elseif ($What -eq 'forget') { Remove-KnownMonitorNetwork }
+        return
+    }
+    $mon = @(Get-KnownMonitorNetworks)
+    $pau = @(Get-NetKeyList 'PausedNetworks')
+    switch ($What) {
+        'start'  { Set-NetKeyList 'PausedNetworks' @($pau | Where-Object { $_ -ne $Key }); if ($mon -notcontains $Key) { Set-NetKeyList 'MonitoredNetworks' (@($mon) + $Key) } }
+        'pause'  { if ($pau -notcontains $Key) { Set-NetKeyList 'PausedNetworks' (@($pau) + $Key) } }
+        'forget' { Set-NetKeyList 'PausedNetworks' @($pau | Where-Object { $_ -ne $Key }); Set-NetKeyList 'MonitoredNetworks' @($mon | Where-Object { $_ -ne $Key }) }
+    }
+    Write-NtLog ('Known networks: {0} -> {1}' -f $Key, $What)
+}
+
+function Show-KnownNetworks {
+    $s = Get-NtUiScale
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = 'Known networks'
+    $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterParent
+    $dlg.ClientSize = New-Object System.Drawing.Size([int](900 * $s), [int](440 * $s))
+    $dlg.MinimizeBox = $false
+    $dlg.ShowInTaskbar = $false
+    $dlg.BackColor = $cBack
+    if ($script:AppIconPath -ne '') { try { $dlg.Icon = New-Object System.Drawing.Icon($script:AppIconPath) } catch { } }
+    $info = New-Object System.Windows.Forms.Label
+    $info.Dock = [System.Windows.Forms.DockStyle]::Top
+    $info.Height = [int](44 * $s)
+    $info.Padding = New-Object System.Windows.Forms.Padding(8, 6, 8, 0)
+    $info.ForeColor = $cSub
+    $info.BackColor = $cBack
+    $info.Text = 'Monitoring follows the network: it runs on "Monitored" networks, stays off on "PAUSED" ones and on new networks until you start it. Changes to the network you are on apply at once; the others apply the next time you connect.'
+    $lv = New-Object System.Windows.Forms.ListView
+    $lv.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $lv.View = [System.Windows.Forms.View]::Details
+    $lv.FullRowSelect = $true
+    $lv.MultiSelect = $true
+    $lv.HideSelection = $false
+    $lv.GridLines = $true
+    $lv.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+    $lv.Font = New-NtThemeFont 9.5
+    foreach ($c in @(@('Network', 330), @('Monitoring', 170), @('Now', 110), @('Devices', 70), @('Last seen', 150))) { [void]$lv.Columns.Add([string]$c[0], [int]([int]$c[1] * $s)) }
+    Enable-NtThemeList -List $lv
+    $bar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bar.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $bar.Height = [int](42 * $s)
+    $bar.Padding = New-Object System.Windows.Forms.Padding(6, 6, 6, 0)
+    $bar.BackColor = $cNode
+    $mk = { param($t) $b = New-Object System.Windows.Forms.Button; $b.Text = $t; $b.AutoSize = $true; Set-NtThemeControl -Control $b; $b }
+    $bStart = & $mk 'Start monitoring'
+    $bPause = & $mk 'Pause monitoring'
+    $bForget = & $mk 'Forget (count as new)'
+    $bFolder = & $mk 'Open data folder'
+    $bClose = & $mk 'Close'
+    $bar.Controls.AddRange(@($bStart, $bPause, $bForget, $bFolder, $bClose))
+    $dlg.Controls.AddRange(@($lv, $info, $bar))
+    $fill = {
+        $sel = @{}
+        foreach ($it in $lv.SelectedItems) { $sel[[string]$it.Tag.Key] = $true }
+        $lv.BeginUpdate()
+        try {
+            $lv.Items.Clear()
+            foreach ($r in @(Get-KnownNetworkRows)) {
+                $it = New-Object System.Windows.Forms.ListViewItem([string]$r.Name)
+                [void]$it.SubItems.Add([string]$r.State)
+                [void]$it.SubItems.Add($(if ($r.Current) { 'connected now' } else { '' }))
+                [void]$it.SubItems.Add($(if ([int]$r.Devices -gt 0) { [string]$r.Devices } else { '' }))
+                [void]$it.SubItems.Add([string]$r.LastSeen)
+                $it.Tag = $r
+                [void]$lv.Items.Add($it)
+                if ($sel.ContainsKey([string]$r.Key)) { $it.Selected = $true }
+            }
+        } finally { $lv.EndUpdate() }
+    }
+    $act = {
+        param($what)
+        $keys = @($lv.SelectedItems | ForEach-Object { [string]$_.Tag.Key })
+        if ($keys.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show('Select one or more networks first.', 'Known networks'); return }
+        foreach ($k in $keys) { Set-KnownNetworkState -Key $k -What $what }
+        & $fill
+    }
+    $bStart.Add_Click({ try { & $act 'start' } catch { Write-GuiError 'Known networks' $_ } })
+    $bPause.Add_Click({ try { & $act 'pause' } catch { Write-GuiError 'Known networks' $_ } })
+    $bForget.Add_Click({ try { & $act 'forget' } catch { Write-GuiError 'Known networks' $_ } })
+    $bFolder.Add_Click({ try { $it = @($lv.SelectedItems)[0]; $d = $(if ($null -ne $it -and [string]$it.Tag.Dir -ne '') { [string]$it.Tag.Dir } else { Join-Path ([string]$State.Mon.RootDir) 'Networks' }); Start-Process -FilePath 'explorer.exe' -ArgumentList ('"{0}"' -f $d) } catch { } })
+    $bClose.Add_Click({ $dlg.Close() })
+    $lv.Add_DoubleClick({ try { $it = @($lv.SelectedItems)[0]; if ($null -ne $it) { & $act $(if ([string]$it.Tag.State -eq 'Monitored') { 'pause' } else { 'start' }) } } catch { } })
+    & $fill
+    [void]$dlg.ShowDialog($form)
+    $dlg.Dispose()
+}
+
 Set-NtAppUsageToggle -Action { try { Set-MonitoringPaused (-not $script:UserPaused) } catch { Write-GuiError 'Pause monitoring' $_ } } -Paused $false
 
 function Start-Scan {
@@ -1772,6 +1919,8 @@ $trayMenu.Add_Opening({
     } catch { }
 })
 $miPauseMon = New-Object System.Windows.Forms.ToolStripMenuItem('Pause all monitoring')
+$miKnownNets = New-Object System.Windows.Forms.ToolStripMenuItem('Known networks...')
+$miKnownNets.Add_Click({ try { Show-FromTray; Show-KnownNetworks } catch { Write-GuiError 'Known networks' $_ } })
 $miPauseMon.Add_Click({ try { Set-MonitoringPaused (-not $script:UserPaused) } catch { Write-GuiError 'Pause monitoring' $_ } })
 $miStartup = New-Object System.Windows.Forms.ToolStripMenuItem('Start with Windows (minimized)')
 $miStartup.CheckOnClick = $true
@@ -1779,6 +1928,7 @@ $miStartup.Checked = (Test-StartWithWindows)
 # keep the startup shortcut's icon in step with the theme
 if ($miStartup.Checked) { try { Set-StartWithWindows $true } catch { } }
 [void]$trayMenu.Items.Add($miPauseMon)
+[void]$trayMenu.Items.Add($miKnownNets)
 [void]$trayMenu.Items.Add($miStartup)
 $miMinTray = New-Object System.Windows.Forms.ToolStripMenuItem('Minimize to tray')
 $miMinTray.CheckOnClick = $true
@@ -2384,7 +2534,7 @@ function Get-PaletteEntries {
     $i = 0
     foreach ($pg in @($tabs.TabPages)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tab'; Text = [string]$pg.Text; Arg = $i }); $i++ }
     foreach ($a in @(@('scan', 'Scan now (F5)'), @('speed', 'Speed + loss test (Ctrl+T)'), @('export', 'Export the current tab (Ctrl+E)'), @('keys', 'Keyboard shortcuts (F1)'),
-                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'))) {
+                     @('find', 'Search devices (Ctrl+F)'), @('folder', 'Open the data folder of this network'), @('tray', 'Minimize to the tray (Ctrl+M)'), @('admin', 'Restart as administrator'), @('router', 'Open the router admin page'), @('pausemon', 'Pause / resume all monitoring'), @('public', 'Public Wi-Fi mode on / off for this network'), @('forgetnet', 'Forget this network (start paused here next time)'), @('knownnets', 'Known networks (monitored / paused)'))) {
         [void]$list.Add([pscustomobject]@{ Kind = 'Action'; Text = [string]$a[1]; Arg = [string]$a[0] })
     }
     foreach ($t in @(Get-NtToolCatalog)) { [void]$list.Add([pscustomobject]@{ Kind = 'Tool'; Text = [string]$t.Name; Arg = [string]$t.Key }) }
@@ -2435,6 +2585,7 @@ function Invoke-PaletteEntry {
                 'pausemon' { Set-MonitoringPaused (-not $script:UserPaused) }
                 'public' { Switch-PublicModeHere }
                 'forgetnet' { Remove-KnownMonitorNetwork }
+                'knownnets' { Show-KnownNetworks }
             }
         }
     }

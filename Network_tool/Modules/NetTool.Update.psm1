@@ -11,7 +11,7 @@
 
 Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 
-$script:CodeItems = @('Network_tool.ps1', 'Modules', 'Launcher', 'Build-Exe.ps1', 'speed-servers.json')
+$script:CodeItems = @('Network_tool.ps1', 'Modules', 'Launcher', 'Build-Exe.ps1', 'README.md', 'speed-servers.json')
 
 function Get-NtGitExe {
     $c = Get-Command git.exe -ErrorAction SilentlyContinue

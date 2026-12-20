@@ -42,7 +42,7 @@ param(
 # code is unpacked to a cache folder and $root is the exe's folder, so the exe and the script share
 # the same Data folder when the exe sits next to the script.
 # version of this tool; compared with GitHub release tags (v1.2.3) by the update check
-$script:AppVersion = '1.0.5'
+$script:AppVersion = '1.0.4'
 # The GitHub repository (owner/name) whose releases this copy checks for updates. Built into the
 # code so that a freshly downloaded copy (with no Data folder yet) knows where to look; the
 # setting Settings -> UPDATES -> repository overrides it when filled in.
@@ -1269,7 +1269,7 @@ function Restart-AfterUpdate {
             'try { Wait-Process -Id $p -Timeout 60 -ErrorAction SilentlyContinue } catch { }',
             ('$exe = ''{0}''' -f $script:ExePath.Replace("'", "''")),
             ('$build = ''{0}''' -f $build.Replace("'", "''")),
-            'if (Test-Path -LiteralPath $build) { & (Join-Path $env:SystemRoot ''System32\WindowsPowerShell\v1.0\powershell.exe'') -NoProfile -ExecutionPolicy Bypass -File $build -NoStartMenu *> (Join-Path $env:TEMP ''nettool-update-build.log'') }',
+            'if (Test-Path -LiteralPath $build) { & (Join-Path $env:SystemRoot ''System32\WindowsPowerShell\v1.0\powershell.exe'') -NoProfile -ExecutionPolicy Bypass -File $build -NoStartMenu -NoPrompt *> (Join-Path $env:TEMP ''nettool-update-build.log'') }',
             'Start-Process -FilePath $exe',
             'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue'
         )

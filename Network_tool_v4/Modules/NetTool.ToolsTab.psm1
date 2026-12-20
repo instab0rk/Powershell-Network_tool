@@ -33,6 +33,8 @@ $script:ToolModules = @(
 
 $script:TS = $null            # the shared $State
 $script:LastDiag = ''
+$script:CmdsTab = $null        # Quick commands lives in its own tab once New-NtQuickCmdsTab ran
+$script:LastToolIdx = -1
 $script:SyslogShownVer = -1
 $script:QrText = ''
 $script:UI = @{}              # tool key -> controls
@@ -1822,7 +1824,17 @@ function Show-NtToolPanel {
     param([int]$Index)
     if ($Index -lt 0) { return }
     $key = [string]$script:ToolList[$Index][0]
-    foreach ($t in $script:ToolList) { $script:UI[[string]$t[0]].Panel.Visible = ([string]$t[0] -eq $key) }
+    if ($key -eq 'cmds' -and $null -ne $script:CmdsTab) {
+        # Quick commands has its own tab: go there and keep the Tools tab on the tool it showed
+        try { if ($null -ne $script:TS.Hooks.ShowCmdsTab) { & $script:TS.Hooks.ShowCmdsTab } } catch { }
+        if ($script:LastToolIdx -ge 0 -and $script:LastToolIdx -ne $Index) { $script:TS.Tools.List.SelectedIndex = $script:LastToolIdx }
+        return
+    }
+    $script:LastToolIdx = $Index
+    foreach ($t in $script:ToolList) {
+        if ([string]$t[0] -eq 'cmds' -and $null -ne $script:CmdsTab) { continue }
+        $script:UI[[string]$t[0]].Panel.Visible = ([string]$t[0] -eq $key)
+    }
     $ui = $script:UI[$key]
     $st = $script:TS
     # fill drop-downs with what the tool knows right now
@@ -1952,6 +1964,22 @@ function Invoke-NtTool {
     Invoke-NtToolAction -Key $Key -Action 'run'
 }
 
+# Moves the Quick commands panel into a tab of its own (it stays in the Tools list as a shortcut).
+function New-NtQuickCmdsTab {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$State)
+    $page = New-Object System.Windows.Forms.TabPage
+    $page.Text = 'Quick commands'
+    $page.BackColor = Get-NtColor 'Back'
+    $p = $script:UI['cmds'].Panel
+    $p.Parent.Controls.Remove($p)
+    $page.Controls.Add($p)
+    $p.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $p.Visible = $true
+    $script:CmdsTab = $page
+    $page
+}
+
 # Tool keys and names (for the Ctrl+L palette).
 function Get-NtToolCatalog {
     [CmdletBinding()]
@@ -1986,8 +2014,10 @@ function Invoke-NtQuickCommand {
 # Output of the tool that is currently visible (for "Export TXT").
 function Get-NtToolOutput {
     [CmdletBinding()]
-    param()
+    param([string]$Key = '')
+    if ($Key -ne '') { return @{ Key = $Key; Text = [string]$script:UI[$Key].Out.Text } }
     foreach ($t in $script:ToolList) {
+        if ([string]$t[0] -eq 'cmds' -and $null -ne $script:CmdsTab) { continue }
         $ui = $script:UI[[string]$t[0]]
         if ($ui.Panel.Visible) { return @{ Key = [string]$t[0]; Text = [string]$ui.Out.Text } }
     }
@@ -2029,4 +2059,4 @@ function Stop-NtAllToolJobs {
     $script:Jobs.Clear()
 }
 
-Export-ModuleMember -Function Invoke-NtSchedules, Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs
+Export-ModuleMember -Function New-NtQuickCmdsTab, Invoke-NtSchedules, Get-NtToolCatalog, Get-NtQuickCommandList, Invoke-NtQuickCommand, Update-NtToolsNetwork, New-NtToolsTab, Update-NtToolsTab, Show-NtTool, Invoke-NtTool, Get-NtToolOutput, Set-NtToolInputStyle, Stop-NtAllToolJobs

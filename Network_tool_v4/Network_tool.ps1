@@ -324,6 +324,7 @@ $pageEvents = New-NtEventsTab -State $State
 
 # tools tab: Wake-on-LAN, port scan, DNS, IP info, subnet calc, LAN speed, walk test, capture
 $pageTools = New-NtToolsTab -State $State
+$pageCmds = New-NtQuickCmdsTab -State $State
 
 # web tabs (Edge / WebView2)
 $pageSpeed  = New-NtWebTab -State $State -Title '(Webview - Edge) speedtest.net' -Url 'https://www.speedtest.net/'
@@ -346,7 +347,7 @@ $pageLog.Controls.Add($logBox)
 
 $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
-$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageTools, $pageSettings))
+$tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pageEvents, $pagePing, $pagePath, $pageWifi, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageTools, $pageCmds, $pageSettings))
 
 # all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
 # (the sides then show the plain background)
@@ -1728,6 +1729,36 @@ function Show-Palette {
     if ($null -ne $pick) { try { Invoke-PaletteEntry $pick } catch { Write-GuiError ('Go to: ' + $pick.Text) $_ } }
 }
 
+# Ctrl+L works from anywhere in the window, also inside text boxes that would otherwise take the
+# key for themselves: an application-wide message filter catches it before any control does.
+if (-not ('NtKeyFilterV1' -as [type])) {
+    Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public class NtKeyFilterV1 : IMessageFilter {
+    [DllImport("user32.dll")] static extern short GetKeyState(int key);
+    public Form Target;
+    public event EventHandler Palette;
+    public bool PreFilterMessage(ref Message m) {
+        // WM_KEYDOWN, L, Ctrl down, Alt and Shift up, in our main window
+        if (m.Msg != 0x100 || (int)m.WParam != 0x4C) return false;
+        if (GetKeyState(0x11) >= 0 || GetKeyState(0x12) < 0 || GetKeyState(0x10) < 0) return false;
+        if (Target == null || Form.ActiveForm != Target) return false;
+        EventHandler h = Palette;
+        if (h != null) Target.BeginInvoke(h, new object[] { this, EventArgs.Empty });
+        return true;
+    }
+}
+'@
+}
+$script:KeyFilter = New-Object NtKeyFilterV1
+$script:KeyFilter.Target = $form
+$script:KeyFilter.add_Palette({ try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } })
+[System.Windows.Forms.Application]::AddMessageFilter($script:KeyFilter)
+$State.Hooks.ShowCmdsTab = { $tabs.SelectedTab = $pageCmds }
+$State.Hooks.Palette = { try { Show-Palette } catch { Write-GuiError 'Go to (Ctrl+L)' $_ } }
+
 function Show-Hotkeys {
     [void][System.Windows.Forms.MessageBox]::Show($form, $script:HotkeyHelp, 'Keyboard shortcuts', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information)
 }
@@ -1766,7 +1797,7 @@ $form.Add_KeyDown({
                 switch ($e.KeyCode) {
                     ([System.Windows.Forms.Keys]::E) { if ($btnExport.Enabled) { $btnExport.PerformClick() } }
                     ([System.Windows.Forms.Keys]::T) { $script:SpeedTrigger = 'Manual'; $tabs.SelectedTab = $pageSuite; Start-NtSpeedRun -State $State }
-                    ([System.Windows.Forms.Keys]::L) { Show-Palette }
+                    ([System.Windows.Forms.Keys]::L) { }      # handled by the message filter (works in text boxes too)
                     ([System.Windows.Forms.Keys]::G) { $tabs.SelectedTab = $pageLog }
                     ([System.Windows.Forms.Keys]::H) { $tabs.SelectedTab = $pageHealth }
                     ([System.Windows.Forms.Keys]::D) { $tabs.SelectedTab = $pageInfo }
@@ -1874,6 +1905,7 @@ function Get-ExportTarget {
     if ($sel -eq $pageSuite) { return 'Speed test' }
     if ($sel -eq $pageLog)   { return 'Log' }
     if ($sel -eq $pageTools) { return 'ToolsTxt' }
+    if ($sel -eq $pageCmds) { return 'CmdsTxt' }
     if ($sel -eq $pageHealth) { return 'Health' }
     if ($sel -eq $pagePath)  { return 'Path' }
     if ($sel -eq $pageWifi)  { return 'Wifi' }
@@ -1886,7 +1918,7 @@ function Get-ExportTarget {
 function Update-ExportButton {
     $t = Get-ExportTarget
     $btnExport.Enabled = ($t -ne '')
-    if ($t -eq 'Log' -or $t -eq 'ToolsTxt') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
+    if ($t -eq 'Log' -or $t -eq 'ToolsTxt' -or $t -eq 'CmdsTxt') { $btnExport.Text = 'Export TXT' } else { $btnExport.Text = 'Export PNG' }
 }
 
 $btnExport.Add_Click({
@@ -1895,8 +1927,8 @@ $btnExport.Add_Click({
         if ($target -eq '') { return }
         if ($target -eq 'Topology' -and -not $State.HasData) { return }
         $stamp = (Get-Date).ToString('yyyy-MM-dd_HHmm')
-        if ($target -eq 'ToolsTxt') {
-            $o = Get-NtToolOutput
+        if ($target -eq 'ToolsTxt' -or $target -eq 'CmdsTxt') {
+            $o = $(if ($target -eq 'CmdsTxt') { Get-NtToolOutput -Key 'cmds' } else { Get-NtToolOutput })
             $dlg = New-Object System.Windows.Forms.SaveFileDialog
             $dlg.Filter = 'Text file|*.txt'
             $dlg.FileName = ('{0}_{1}.txt' -f $o.Key, $stamp)

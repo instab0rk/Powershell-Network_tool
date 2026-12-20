@@ -555,6 +555,7 @@ GO TO ANYTHING (Ctrl+L)
   Type a few letters to jump to a tab, a tool, a quick command, a device (by
   name, IP, MAC or vendor) or an action (scan, speed test, export, restart as
   admin ...). Up/Down choose, Enter goes, Esc closes. The Log tab moved to Ctrl+G.
+  Ctrl+L works anywhere in the window: in text boxes, output boxes and the web tabs.
   Settings are searchable too, also by words that are not in the label
   ("notifications", "alerts", "autostart", "dark", "plan", "vlan", "home
   assistant" ...): Enter opens the Settings tab, scrolls to the option, puts the
@@ -703,3 +704,7 @@ AIKO
 
 TOOLS LIST
   Sorted alphabetically; drag the bar next to it to make it wider or narrower.
+
+QUICK COMMANDS TAB
+  Quick commands has its own tab next to Tools (also via Ctrl+L or the Tools list,
+  which jumps to the tab). Ctrl+E exports its output as text.

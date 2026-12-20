@@ -338,6 +338,17 @@ function New-NtWebView {
             }
         } catch { }
     }.GetNewClosure())
+    # Ctrl+L inside the web page opens the tool's "Go to" box (the page runs in Edge's own process,
+    # so the window's key filter never sees these keys)
+    $wv.add_KeyDown({
+        param($sender, $e)
+        try {
+            if ($e.Control -and -not $e.Alt -and -not $e.Shift -and $e.KeyCode -eq [System.Windows.Forms.Keys]::L -and $null -ne $State.Hooks -and $null -ne $State.Hooks.Palette) {
+                $e.Handled = $true
+                $null = $sender.BeginInvoke([Action]{ & $State.Hooks.Palette }.GetNewClosure())
+            }
+        } catch { }
+    }.GetNewClosure())
     $wv.add_SourceChanged({
         param($sender, $e)
         try { $urlLabel.Text = [string]$sender.Source } catch { }

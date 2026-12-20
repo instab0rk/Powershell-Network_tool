@@ -852,13 +852,15 @@ function New-NtToolsTab {
     $map.Width = 520
     $map.BackColor = Get-NtColor 'Back'
     $map.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($map, $true, $null)
-    $map.Add_Paint({ param($sender, $e) try { Invoke-NtDrawWalkMap -G $e.Graphics -W $sender.ClientSize.Width -H $sender.ClientSize.Height } catch { Write-NtLog -Level Error -Message ('Paint (heat map): {0}' -f $_.Exception.Message) } })
+    $map.Add_Paint({ param($sender, $e) try { $s = Get-NtUiScale; $e.Graphics.ScaleTransform([single]$s, [single]$s); Invoke-NtDrawWalkMap -G $e.Graphics -W ([int]($sender.ClientSize.Width / $s)) -H ([int]($sender.ClientSize.Height / $s)) } catch { Write-NtLog -Level Error -Message ('Paint (heat map): {0}' -f $_.Exception.Message) } })
     $map.Add_MouseClick({
         param($sender, $e)
         try {
             $r = $script:Map.Rect
-            if ($null -eq $script:Map.Image -or $r.Width -le 0 -or -not $r.Contains($e.Location)) { return }
-            $px = ($e.X - $r.X) / [double]$r.Width; $py = ($e.Y - $r.Y) / [double]$r.Height
+            $s = Get-NtUiScale
+            $lp = New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s))
+            if ($null -eq $script:Map.Image -or $r.Width -le 0 -or -not $r.Contains($lp)) { return }
+            $px = ($lp.X - $r.X) / [double]$r.Width; $py = ($lp.Y - $r.Y) / [double]$r.Height
             if ($null -ne $script:Map.Unplaced) {
                 $u0 = $script:Map.Unplaced
                 [void]$script:Map.Points.Add([pscustomobject]@{ X = $px; Y = $py; Signal = [double]$u0.Signal; Location = [string]$u0.Location; RouterMs = [string]$u0.RouterMs; Loss = [string]$u0.Loss })

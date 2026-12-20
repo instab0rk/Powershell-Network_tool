@@ -4,6 +4,7 @@
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+Import-Module (Join-Path $PSScriptRoot 'NetTool.Core.psm1') -DisableNameChecking
 
 function ConvertFrom-NtThemeHex {
     param([string]$Hex)
@@ -139,7 +140,10 @@ function Invoke-NtDrawCheckGlyph {
     param([Parameter(Mandatory)][System.Windows.Forms.CheckBox]$Box, [Parameter(Mandatory)][System.Drawing.Graphics]$Graphics)
     $p = $script:Palette
     $size = 13
-    $y = [int](($Box.ClientSize.Height - $size) / 2)
+    $sc = 1.0
+    try { $sc = Get-NtUiScale } catch { }
+    $Graphics.ScaleTransform([single]$sc, [single]$sc)
+    $y = [int](($Box.ClientSize.Height / $sc - $size) / 2)
     $bg = $p['Node']
     if ($null -ne $Box.Parent) { $bg = $Box.Parent.BackColor }
     $g = $Graphics

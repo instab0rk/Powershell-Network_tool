@@ -64,7 +64,24 @@ foreach ($m in 'Core', 'Models', 'Discovery', 'Resolver', 'Theme', 'Live', 'Inte
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
+# DPI aware: Windows no longer stretches (blurs) the window at 125/150 % display scaling; the tool
+# scales itself instead (see "UI scale" below). Must happen before the first window exists.
+try {
+    if (-not ('NtDpiV1' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NtDpiV1 {
+    [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+'@
+    }
+    try { [void][NtDpiV1]::SetProcessDpiAwareness(1) } catch { [void][NtDpiV1]::SetProcessDPIAware() }
+} catch { }
 [System.Windows.Forms.Application]::EnableVisualStyles()
+$script:DpiScale = 1.0
+try { $gfx = [System.Drawing.Graphics]::FromHwnd([IntPtr]::Zero); $script:DpiScale = [double]$gfx.DpiX / 96.0; $gfx.Dispose() } catch { }
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 # ------------------------------------------------------------------ state
@@ -155,8 +172,10 @@ $cSub  = Get-NtColor 'Sub'
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'NETWORK TOOL // root@lan'
-$form.Size = New-Object System.Drawing.Size(1280, 820)
-$form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+$startScreen = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position)
+$form.Bounds = $startScreen.WorkingArea                 # windowed, but as big as the screen (taskbar stays visible)
+$form.MinimumSize = New-Object System.Drawing.Size([int](900 * $script:DpiScale), [int](600 * $script:DpiScale))
 $form.BackColor = $cBack
 
 # top toolbar
@@ -292,7 +311,12 @@ $tabs = New-Object System.Windows.Forms.TabControl
 $tabs.Dock = [System.Windows.Forms.DockStyle]::Fill
 $tabs.TabPages.AddRange(@($pageTopo, $pageInfo, $pagePres, $pageHealth, $pagePing, $pagePath, $pageWifi, $pageTools, $pageSuite, $pageSpeed, $pagePacket, $pageLog, $pageSettings))
 
-$form.Controls.AddRange(@($tabs, $status))              # Fill control first; the header is added after theming
+# all content lives on a "stage" panel: full width on normal screens, centred on ultrawide ones
+# (the sides then show the plain background)
+$stage = New-Object System.Windows.Forms.Panel
+$stage.BackColor = $cBack
+$stage.Controls.AddRange(@($tabs, $status))             # Fill control first; the header is added after theming
+$form.Controls.Add($stage)
 
 # tray icon for alert balloons
 $notify = New-Object System.Windows.Forms.NotifyIcon
@@ -360,35 +384,143 @@ function Update-HeaderLayout {
 $header.Add_Resize({
     try { Update-HeaderLayout } catch { Write-GuiError 'Header layout' $_ }
 })
-$form.Controls.Add($header)
+$stage.Controls.Add($header)
 Update-HeaderLayout
 $assistant.BringToFront()
 
-# Keep the window wide enough for the toolbar and every tab button next to the assistant box.
-# Runs at startup and whenever tabs are added or renamed; never wider than the screen.
+# Header fit: the toolbar and the tab buttons wrap onto extra rows when the space next to the
+# assistant box is too narrow, and the header grows to hold them. Runs at start-up, on resize and
+# whenever tabs are added or renamed.
+$script:FitKey = ''
 function Update-FormFit {
-    $empty = [System.Drawing.Size]::Empty
-    $tabsW = [int]$strip.GetPreferredSize($empty).Width
-    $toolW = [int]$top.GetPreferredSize($empty).Width
-    $needClient = [Math]::Max($tabsW, $toolW) + [int]$assistant.Width + 12
-    $chrome = [int]($form.Width - $form.ClientSize.Width)
-    $minW = $needClient + $chrome
-    try {
-        $screenW = [int][System.Windows.Forms.Screen]::FromControl($form).WorkingArea.Width
-        if ($minW -gt $screenW) {
-            # not enough room for one row of tabs: wrap them onto two rows
-            if (-not $strip.WrapContents) { $strip.WrapContents = $true; $strip.Height = 60 }
-            $minW = [Math]::Min($screenW, $toolW + [int]$assistant.Width + 12 + $chrome)
-        } elseif ($strip.WrapContents) {
-            $strip.WrapContents = $false; $strip.Height = 30
-        }
-    } catch { }
-    if ($form.MinimumSize.Width -ne $minW) {
-        $form.MinimumSize = New-Object System.Drawing.Size($minW, 600)
-        if ($form.Width -lt $minW) { $form.Width = $minW }
-    }
+    $s = Get-NtUiScale
+    $avail = [Math]::Max(200, [int]$headerLeft.ClientSize.Width - 4)
+    $key = ('{0}|{1:F3}|{2}' -f $avail, $s, $strip.Controls.Count)
+    foreach ($b in $strip.Controls) { $key += '|' + $b.Text }
+    if ($key -eq $script:FitKey) { return }
+    $script:FitKey = $key
+    $strip.WrapContents = $true
+    $top.WrapContents = $true
+    $hs = [int]$strip.GetPreferredSize((New-Object System.Drawing.Size($avail, 0))).Height
+    $ht = [int]$top.GetPreferredSize((New-Object System.Drawing.Size($avail, 0))).Height
+    $hs = [Math]::Max([int](30 * $s), $hs + [int](3 * $s))
+    $ht = [Math]::Max([int](38 * $s), $ht + [int](2 * $s))
+    if ($strip.Height -ne $hs) { $strip.Height = $hs }
+    if ($top.Height -ne $ht) { $top.Height = $ht }
+    # banner needs ~2 lines of its font; the header is at least as tall as the assistant box
+    $bannerH = [int]($banner.Font.GetHeight() * 2.4)
+    $hh = [Math]::Max([int]$assistant.Height, $ht + $hs + $bannerH)
+    if ($header.Height -ne $hh) { $header.Height = $hh }
 }
-Update-FormFit
+
+# ------------------------------------------------------------------ UI scale
+# Scale = screen DPI x a factor from the window size (designed for about 1700 x 950 logical px),
+# so text stays readable from small laptops to 4K screens. Standard controls get scaled fonts,
+# sizes, margins and column widths (from their design values, remembered on first use);
+# custom-drawn pages zoom with Graphics.ScaleTransform.
+$script:UiBase = New-Object 'System.Collections.Generic.Dictionary[object,object]'
+$script:UiFonts = @{}
+$script:UiApplied = 0.0
+
+function Get-UiFont {
+    param([System.Drawing.Font]$Base, [double]$Scale)
+    $size = [Math]::Max(6.0, [Math]::Round($Base.SizeInPoints * $Scale * 2) / 2)
+    $k = ('{0}|{1}|{2}' -f $Base.FontFamily.Name, $size, [int]$Base.Style)
+    if (-not $script:UiFonts.ContainsKey($k)) { $script:UiFonts[$k] = New-Object System.Drawing.Font($Base.FontFamily, [single]$size, $Base.Style, [System.Drawing.GraphicsUnit]::Point) }
+    $script:UiFonts[$k]
+}
+
+function Save-UiBase {
+    param([System.Windows.Forms.Control]$C)
+    if (-not $script:UiBase.ContainsKey($C)) {
+        $cols = $null
+        if ($C -is [System.Windows.Forms.ListView]) { $cols = @($C.Columns | ForEach-Object { [int]$_.Width }) }
+        $itemH = 0
+        if ($C -is [System.Windows.Forms.ListBox] -and [string]$C.DrawMode -ne 'Normal') { $itemH = [int]$C.ItemHeight }
+        $script:UiBase[$C] = @{ Font = $C.Font; W = $C.Width; H = $C.Height; Margin = $C.Margin; Padding = $C.Padding; Cols = $cols; ItemH = $itemH }
+    }
+    foreach ($ch in $C.Controls) { Save-UiBase $ch }
+}
+
+function Scale-Pad {
+    param([System.Windows.Forms.Padding]$P, [double]$S)
+    New-Object System.Windows.Forms.Padding([int]($P.Left * $S), [int]($P.Top * $S), [int]($P.Right * $S), [int]($P.Bottom * $S))
+}
+
+function Set-UiScaleOn {
+    param([System.Windows.Forms.Control]$C, [double]$S)
+    if (-not $script:UiBase.ContainsKey($C)) { Save-UiBase $C }
+    $b = $script:UiBase[$C]
+    try {
+        $C.Font = Get-UiFont $b.Font $S
+        $C.Margin = Scale-Pad $b.Margin $S
+        $C.Padding = Scale-Pad $b.Padding $S
+        $dock = [string]$C.Dock
+        $isHost = ($C -is [System.Windows.Forms.Form] -or $C -is [System.Windows.Forms.TabControl] -or $C -is [System.Windows.Forms.TabPage])
+        if (-not $isHost) {
+            if ($dock -eq 'Top' -or $dock -eq 'Bottom') { $C.Height = [int]($b.H * $S) }
+            elseif ($dock -eq 'Left' -or $dock -eq 'Right') { $C.Width = [int]($b.W * $S) }
+            elseif ($dock -eq 'None' -and -not $C.AutoSize -and -not ($C -is [System.Windows.Forms.Panel])) {
+                $C.Size = New-Object System.Drawing.Size([int]($b.W * $S), [int]($b.H * $S))
+            }
+        }
+        if ([int]$b.ItemH -gt 0) { $C.ItemHeight = [Math]::Min(255, [int]($b.ItemH * $S)) }
+        if ($null -ne $b.Cols) { for ($i = 0; $i -lt $C.Columns.Count -and $i -lt @($b.Cols).Count; $i++) { $C.Columns[$i].Width = [int]($b.Cols[$i] * $S) } }
+    } catch { }
+    foreach ($ch in $C.Controls) { Set-UiScaleOn $ch $S }
+}
+
+# Centres the stage and works out the scale; re-applies it when it changed noticeably.
+function Update-UiScale {
+    param([switch]$Force)
+    if ($form.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) { return }
+    $cw = [int]$form.ClientSize.Width; $ch = [int]$form.ClientSize.Height
+    if ($cw -lt 50 -or $ch -lt 50) { return }
+    # ultrawide: no wider than about 16:9 (+ a little), centred
+    $sw = [int][Math]::Min($cw, [Math]::Round($ch * 1.9))
+    $stage.Bounds = New-Object System.Drawing.Rectangle([int](($cw - $sw) / 2), 0, $sw, $ch)
+    $d = [double]$script:DpiScale
+    $f = [Math]::Min(($sw / $d) / 1700.0, ($ch / $d) / 950.0)
+    $f = [Math]::Max(0.85, [Math]::Min(1.6, $f))
+    $s = [Math]::Round($d * $f, 2)
+    if (-not $Force -and [Math]::Abs($s - $script:UiApplied) -lt 0.04) { return }
+    $script:UiApplied = $s
+    Set-NtUiScale $s
+    # suspend layout on every container while fonts and sizes change, then lay out once
+    $boxes = New-Object System.Collections.ArrayList
+    $walk = { param($c) if ($c.Controls.Count -gt 0) { [void]$boxes.Add($c); foreach ($x in $c.Controls) { & $walk $x } } }
+    & $walk $stage
+    foreach ($b in $boxes) { $b.SuspendLayout() }
+    try {
+        Set-UiScaleOn $stage $s
+        $assistant.Size = New-Object System.Drawing.Size([int](380 * $s), [int](158 * $s))
+    } finally {
+        for ($i = $boxes.Count - 1; $i -ge 0; $i--) { $boxes[$i].ResumeLayout($false) }
+        $stage.PerformLayout()
+    }
+    $script:FitKey = ''
+    Update-HeaderLayout
+    Update-FormFit
+    Update-HeaderLayout
+    if ($State.HasData) { try { Update-Canvas } catch { } }
+    foreach ($c in @($canvas, $statsPanel, $assistant)) { try { $c.Invalidate() } catch { } }
+    try { $tabs.SelectedTab.Invalidate($true) } catch { }
+}
+# While the window edge is being dragged the content is frozen (no re-layout, no repainting of
+# the drawn pages, which PowerShell renders slowly); it is laid out and redrawn once on release.
+# Maximize / restore / snap apply at once.
+$form.Add_Resize({ try { if (-not $script:InSizeMove) { Update-UiScale } } catch { Write-GuiError 'Scale' $_ } })
+$script:InSizeMove = $false
+$form.Add_ResizeBegin({ $script:InSizeMove = $true; try { $stage.SuspendLayout() } catch { } })
+$form.Add_ResizeEnd({
+    $script:InSizeMove = $false
+    try { $stage.ResumeLayout($false) } catch { }
+    try { Update-UiScale } catch { Write-GuiError 'Scale' $_ }
+})
+# fewer flickers: double-buffer the form and the stage
+foreach ($c in @($form, $stage)) { try { $c.GetType().GetProperty('DoubleBuffered', [System.Reflection.BindingFlags]'Instance,NonPublic').SetValue($c, $true, $null) } catch { } }
+Save-UiBase $stage
+Update-UiScale -Force
 
 # ------------------------------------------------------------------ actions
 function Write-GuiError {
@@ -397,11 +529,13 @@ function Write-GuiError {
 }
 
 function Update-Canvas {
-    $w = [Math]::Max(400, $scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+    $s = Get-NtUiScale
+    $wPx = [Math]::Max(300, $scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+    $w = [int][Math]::Max(400, $wPx / $s)              # logical width for the layout
     $res = @(Update-NtLayout -State $State -Width $w)
     $h = 120
     if ($res.Count -gt 0) { $h = ConvertTo-NtInt $res[$res.Count - 1] 120 }
-    $canvas.Size = New-Object System.Drawing.Size($w, ([Math]::Max($h, $scroll.ClientSize.Height)))
+    $canvas.Size = New-Object System.Drawing.Size([int]($w * $s), ([Math]::Max([int]($h * $s), $scroll.ClientSize.Height)))
 
     # keep the selection across refreshes
     $State.Selected = $null
@@ -589,18 +723,27 @@ function Start-Resolve {
 # ------------------------------------------------------------------ events
 $canvas.Add_Paint({
     param($sender, $e)
-    try { Invoke-NtDrawTopology -State $State -Graphics $e.Graphics } catch { Write-GuiError 'Paint (topology)' $_ }
+    try {
+        $s = Get-NtUiScale
+        $e.Graphics.ScaleTransform([single]$s, [single]$s)
+        Invoke-NtDrawTopology -State $State -Graphics $e.Graphics
+    } catch { Write-GuiError 'Paint (topology)' $_ }
 })
 
 $statsPanel.Add_Paint({
     param($sender, $e)
-    try { Invoke-NtDrawStats -State $State -Graphics $e.Graphics -Width $statsPanel.Width } catch { Write-GuiError 'Paint (stats)' $_ }
+    try {
+        $s = Get-NtUiScale
+        $e.Graphics.ScaleTransform([single]$s, [single]$s)
+        Invoke-NtDrawStats -State $State -Graphics $e.Graphics -Width ([int]($statsPanel.Width / $s))
+    } catch { Write-GuiError 'Paint (stats)' $_ }
 })
 
 $canvas.Add_MouseMove({
     param($sender, $e)
     try {
-        $n = Find-NtNode -State $State -Point $e.Location
+        $s = Get-NtUiScale
+        $n = Find-NtNode -State $State -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
         if (-not [object]::ReferenceEquals($n, $State.Hover)) {
             $State.Hover = $n
             if ($null -ne $n) {
@@ -617,7 +760,8 @@ $canvas.Add_MouseMove({
 $canvas.Add_MouseClick({
     param($sender, $e)
     try {
-        $State.Selected = Find-NtNode -State $State -Point $e.Location
+        $s = Get-NtUiScale
+        $State.Selected = Find-NtNode -State $State -Point (New-Object System.Drawing.Point([int]($e.X / $s), [int]($e.Y / $s)))
         $State.SelKey = ''
         if ($null -ne $State.Selected) { $State.SelKey = [string]$State.Selected.Key }
         $State.LastDetail = Get-NtNodeDetail -State $State -Node $State.Selected
@@ -1162,11 +1306,12 @@ function New-PanelBitmap {
 function New-TopologyExport {
     $cw = [int]$canvas.Width; $ch = [int]$canvas.Height
     $sw = [int]$statsPanel.Width; $sh = [int]$statsPanel.Height
-    $topo = New-PanelBitmap $cw $ch { param($g) Invoke-NtDrawTopology -State $State -Graphics $g }
-    $stats = New-PanelBitmap $sw $sh { param($g) Invoke-NtDrawStats -State $State -Graphics $g -Width $sw }
+    $us = Get-NtUiScale
+    $topo = New-PanelBitmap $cw $ch { param($g) $g.ScaleTransform([single]$us, [single]$us); Invoke-NtDrawTopology -State $State -Graphics $g }
+    $stats = New-PanelBitmap $sw $sh { param($g) $g.ScaleTransform([single]$us, [single]$us); Invoke-NtDrawStats -State $State -Graphics $g -Width ([int]($sw / $us)) }
     try {
         $lines = @(([string]$details.Text) -split "`r?`n")
-        $font = New-NtThemeFont 9
+        $font = New-NtThemeFont (9 * $us)
         try {
             $lineH = [int][Math]::Ceiling($font.GetHeight()) + 1
             $detH = 16 + $lines.Count * $lineH
@@ -1259,11 +1404,11 @@ $btnExport.Add_Click({
         switch ($target) {
             'Topology'    { $bmp = New-TopologyExport }
             'LAN details' { $bmp = New-NtInfoBitmap -State $State }
-            'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, $mon.Health.Canvas.Width)) }
-            'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, $mon.Path.Canvas.Width)) }
-            'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, $State.PGUi.Canvas.Width)) }
-            'Device timeline' { $bmp = New-NtPresenceBitmap -State $State -Width ([Math]::Max(1000, $State.PresUi.Canvas.Width)) }
-            'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, $mon.Wifi.Canvas.Width)) }
+            'Health'      { $bmp = New-NtMonitorBitmap -State $State -Which 'Health' -Width ([Math]::Max(900, [int]($mon.Health.Canvas.Width / (Get-NtUiScale)))) }
+            'Path'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Path' -Width ([Math]::Max(900, [int]($mon.Path.Canvas.Width / (Get-NtUiScale)))) }
+            'Ping graph'  { $bmp = New-NtPingGraphBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PGUi.Canvas.Width / (Get-NtUiScale)))) }
+            'Device timeline' { $bmp = New-NtPresenceBitmap -State $State -Width ([Math]::Max(1000, [int]($State.PresUi.Canvas.Width / (Get-NtUiScale)))) }
+            'Wifi'        { $bmp = New-NtMonitorBitmap -State $State -Which 'Wifi' -Width ([Math]::Max(900, [int]($mon.Wifi.Canvas.Width / (Get-NtUiScale)))) }
             'Speed test'  {
                 $sc = $State.Speed.Canvas
                 $w = [int]$sc.ClientSize.Width; $h = [int]$sc.ClientSize.Height

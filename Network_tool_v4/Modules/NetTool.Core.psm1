@@ -256,7 +256,15 @@ function Test-NtPrivateMac {
     $Mac.Substring(1, 1).ToUpper() -in '2', '6', 'A', 'E'
 }
 
-Export-ModuleMember -Function New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
+# ---------------------------------------------------------------------------- UI scale
+# One zoom factor for the whole window (screen DPI x window size). Custom-drawn canvases apply it
+# with Graphics.ScaleTransform and draw at "logical" size = pixels / scale; mouse positions are
+# divided by it. Standard controls get scaled fonts and sizes from the main script.
+$script:UiScale = 1.0
+function Get-NtUiScale { [double]$script:UiScale }
+function Set-NtUiScale { param([double]$Scale) if ($Scale -gt 0.3 -and $Scale -lt 6) { $script:UiScale = $Scale } }
+
+Export-ModuleMember -Function Get-NtUiScale, Set-NtUiScale, New-NtLogSink, Set-NtLogSink, Get-NtLogSink, Write-NtLog, Get-NtLog, Get-NtLogVersion,
     Invoke-NtSafe, New-NtRunspace, Get-NtCoreModulePath, Start-NtWorker, Test-NtWorkerDone, Complete-NtWorker,
     Stop-NtWorker, Set-NtSyncStatus, Get-NtProp, ConvertTo-NtInt, ConvertTo-NtString, Test-NtIPv4,
     ConvertTo-NtIPLong, ConvertFrom-NtIPLong, Format-NtRate, Get-NtOsHint, Test-NtPrivateMac

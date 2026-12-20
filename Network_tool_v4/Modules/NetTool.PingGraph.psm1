@@ -316,9 +316,13 @@ function New-NtPingGraphTab {
         try {
             $st = $script:PGState
             $ui = $st.PGUi
-            $w = [Math]::Max(600, $ui.Scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
-            $h = Invoke-NtDrawPingGraph -State $st -Graphics $e.Graphics -Width $w -Height $ui.Scroll.ClientSize.Height
-            $h = [Math]::Max([int]$h, $ui.Scroll.ClientSize.Height)
+            $s = Get-NtUiScale
+            $wPx = [Math]::Max(400, $ui.Scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+            $wl = [int][Math]::Max(600, $wPx / $s)
+            $e.Graphics.ScaleTransform([single]$s, [single]$s)
+            $h = Invoke-NtDrawPingGraph -State $st -Graphics $e.Graphics -Width $wl -Height ([int]($ui.Scroll.ClientSize.Height / $s))
+            $w = [int]($wl * $s)
+            $h = [Math]::Max([int]([int]$h * $s), $ui.Scroll.ClientSize.Height)
             if ($sender.Width -ne $w -or $sender.Height -ne $h) { $sender.Size = New-Object System.Drawing.Size($w, $h) }
         } catch { Write-NtLog -Level Error -Message ('Paint (ping graph): {0}' -f $_.Exception.Message) }
     })

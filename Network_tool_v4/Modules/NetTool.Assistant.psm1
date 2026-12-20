@@ -487,7 +487,10 @@ function New-NtAssistantPanel {
     $panel.Add_Paint({
         param($sender, $e)
         try {
-            Invoke-NtDrawAssistant -State $State -Graphics $e.Graphics -Width $sender.Width -Height $sender.Height
+            # the box is designed at 380 x 158 and zoomed with the rest of the window
+            $s = [double]$sender.Width / 380.0
+            $e.Graphics.ScaleTransform([single]$s, [single]$s)
+            Invoke-NtDrawAssistant -State $State -Graphics $e.Graphics -Width 380 -Height 158
             if (-not $State.Assistant.Painted) {
                 $State.Assistant.Painted = $true
                 Write-NtLog -Message 'Assistant: first paint ok'

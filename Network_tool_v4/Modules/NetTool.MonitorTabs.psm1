@@ -1060,14 +1060,18 @@ function Invoke-NtPaintMonitorCanvas {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$State, [Parameter(Mandatory)]$Ui, [string]$Which, [System.Drawing.Graphics]$Graphics)
     $canvas = $Ui.Canvas
-    $w = [Math]::Max(600, $Ui.Scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+    $s = Get-NtUiScale
+    $wPx = [Math]::Max(400, $Ui.Scroll.ClientSize.Width - [System.Windows.Forms.SystemInformation]::VerticalScrollBarWidth)
+    $w = [int][Math]::Max(600, $wPx / $s)              # logical width the page is laid out for
+    $Graphics.ScaleTransform([single]$s, [single]$s)
     $h = 0
     switch ($Which) {
         'Path'   { $h = Invoke-NtDrawPath -State $State -Graphics $Graphics -Width $w }
         'Health' { $h = Invoke-NtDrawHealth -State $State -Graphics $Graphics -Width $w }
         'Wifi'   { $h = Invoke-NtDrawWifi -State $State -Graphics $Graphics -Width $w }
     }
-    $h = [Math]::Max([int]$h, $Ui.Scroll.ClientSize.Height)
+    $w = [int]($w * $s)
+    $h = [Math]::Max([int]([int]$h * $s), $Ui.Scroll.ClientSize.Height)
     if ($canvas.Width -ne $w -or $canvas.Height -ne $h) {
         $canvas.Size = New-Object System.Drawing.Size($w, $h)
     }

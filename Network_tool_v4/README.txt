@@ -433,3 +433,12 @@ AIKO REACTS
   AIKO now comments on events as they happen: new or watched devices, outages and
   recoveries, cable/Wi-Fi changes, security alerts, failing services, and the
   results of each speed test.
+
+WINDOW SIZE AND SCALING
+  The window opens as large as the screen it starts on (windowed, taskbar visible).
+  Everything scales with the window and the Windows display scaling: text, buttons,
+  lists and all drawn pages (topology, health, speed, graphs, AIKO). The tool is
+  DPI aware, so text stays sharp at 125 / 150 / 200 %. Scale is re-applied when you
+  finish resizing, maximize or restore. On ultrawide screens the content stays
+  about 16:9-wide and centred; the sides show plain background. The toolbar and
+  the tab buttons wrap onto extra rows when space runs out.

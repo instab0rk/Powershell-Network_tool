@@ -263,6 +263,8 @@ public class WlanScanner : IDisposable {
                 if (k.Connected) {
                     ScanResult s = new ScanResult(); s.Start = t; s.End = DateTime.UtcNow;
                     ApReading r = new ApReading(); r.Ssid = k.Ssid; r.Bssid = k.Bssid; r.Rssi = k.Rssi;
+                    ScanResult last = LastScan;             // band and width come from the full scan
+                    if (last != null) foreach (ApReading q in last.Readings) if (q.Bssid == k.Bssid) { r.FreqMHz = q.FreqMHz; r.Channel = q.Channel; r.Band = q.Band; r.WidthMHz = q.WidthMHz; }
                     s.Readings.Add(r); Results.Enqueue(s);
                 }
             } catch { }

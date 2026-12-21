@@ -12,7 +12,7 @@ if (-not ('WifiMap.HeatEngine' -as [type])) { Add-Type -Path @(Get-ChildItem -Li
 $data = Join-Path ([IO.Path]::GetTempPath()) ('WifiHeatmapTest_' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 [void](New-Item -ItemType Directory -Path $data)
 $global:WmApp = @{ DataDir = $data; Settings = @{}; Project = $null; Demo = $false; Rec = $null; LastPos = $null; BestRuns = $null; Errors = (New-Object System.Collections.ArrayList); View = @{ Run = 0 }; Scale = 1.0 }
-foreach ($m in 'Core\Settings', 'Core\Project', 'Wifi\Scanner', 'Wifi\Channels', 'Heatmap\Survey', 'Heatmap\Field', 'Planner\Planner', 'UI\Controls') { Import-Module (Join-Path $root ('src\{0}.psm1' -f $m)) -DisableNameChecking -Global -Force }
+foreach ($m in 'Core\Settings', 'Core\Project', 'Wifi\Scanner', 'Wifi\Channels', 'Heatmap\Survey', 'Heatmap\Field', 'Planner\Speed', 'Planner\Planner', 'UI\Controls') { Import-Module (Join-Path $root ('src\{0}.psm1' -f $m)) -DisableNameChecking -Global -Force }
 try {
     Import-WmSettings; Reset-WmRecorder
     Check 'channel 36' ([WifiMap.WlanScanner]::FreqToChannel(5180) -eq 36)
@@ -57,7 +57,7 @@ try {
     Check 'blank far from any measurement' ([single]::IsNaN($f[9999]))
 
     # placement: both halves behind concrete need their own access point
-    $global:WmApp.Settings.TargetDbm = -60
+    $global:WmApp.Settings.UplinkMbps = 700; $global:WmApp.Settings.SpeedPct = 80; $global:WmApp.Settings.CoverPct = 95
     Start-WmPlan; while (-not (Get-WmPlanJob).Done) { Start-Sleep -Milliseconds 20 }
     $c = Complete-WmPlan; $x = @($p.Aps | ForEach-Object { $_.X / $k } | Sort-Object)
     Check 'one access point on each side of the wall' ($p.Aps.Count -eq 2 -and $x[0] -lt 10 -and $x[1] -gt 10 -and $c -ge 0.95) ($x -join ' ')
@@ -66,8 +66,26 @@ try {
     # calibration finds the values the data was made with
     $rng = New-Object System.Random 1; $d = @(); $wl = @(); $v = @()
     foreach ($i in 1..60) { $a = 1 + 14 * $rng.NextDouble(); $b = @(0, 4, 8, 22)[$i % 4]; $d += $a; $wl += $b; $v += -32 - 27 * [Math]::Log10($a) - 1.4 * $b + 4 * ($rng.NextDouble() - 0.5) }
-    $r = [WifiMap.HeatEngine]::Calibrate([double[]]$d, [double[]]$wl, [double[]]$v, 2.2)
-    Check 'calibration' ([Math]::Abs($r[1] - 2.7) -lt 0.25 -and [Math]::Abs($r[2] - 1.4) -lt 0.1) ($r -join ' ')
+    $r = [WifiMap.HeatEngine]::Calibrate([double[]]$d, [double[]]$wl, [double[]]$v, (New-Object 'int[]' 60), 1, 2.2)
+    Check 'calibration' ([Math]::Abs($r[0] - 2.7) -lt 0.25 -and [Math]::Abs($r[1] - 1.4) -lt 0.1) ($r -join ' ')
+
+    # two transmitters of different strength in the same building
+    $gr = [int[]]@(0..59 | ForEach-Object { $_ % 2 }); for ($i = 1; $i -lt 60; $i += 2) { $v[$i] -= 12 }
+    $r = [WifiMap.HeatEngine]::Calibrate([double[]]$d, [double[]]$wl, [double[]]$v, $gr, 2, 2.2)
+    Check 'calibration tells transmitters apart' ([Math]::Abs($r[0] - 2.7) -lt 0.25 -and [Math]::Abs(($r[3] - $r[4]) - 12) -lt 1.5) ($r -join ' ')
+
+    # speed goal
+    $sm = Get-WmSpeedModel; $need = Get-WmTargetDbm
+    Check 'the needed signal gives the wanted speed' ([Math]::Abs($sm.Mbps($need, 80) - 560) -lt 1) $need
+    Check 'more signal is never slower' (@(-95..-20 | Where-Object { $sm.Mbps($_ + 1, 80) -lt $sm.Mbps($_, 80) }).Count -eq 0)
+    $global:WmApp.Settings.UplinkMbps = 5000; $msg = ''; try { Start-WmPlan } catch { $msg = $_.Exception.Message }
+    Check 'an impossible goal is refused with the reason' ($msg -like 'Not possible*') $msg
+
+    # a locked access point stays, the search adds one on the other side
+    $global:WmApp.Settings.UplinkMbps = 700; $p.Aps.Clear(); [void]$p.Aps.Add(@{ X = 3 * $k; Y = 5 * $k; Name = ''; Auto = $false; Channel = 0; Main = $true })
+    Start-WmPlan; while (-not (Get-WmPlanJob).Done) { Start-Sleep -Milliseconds 20 }
+    [void](Complete-WmPlan)
+    Check 'the fixed access point does not move' ($p.Aps[0].Main -and [Math]::Abs($p.Aps[0].X / $k - 3) -lt 0.01 -and $p.Aps.Count -eq 2 -and $p.Aps[1].X / $k -gt 10) $p.Aps.Count
 } finally { Remove-Item -LiteralPath $data -Recurse -Force -ErrorAction SilentlyContinue }
 Write-Output ''
 Write-Output $(if ($script:Bad -eq 0) { 'All tests passed.' } else { "$($script:Bad) test(s) failed." })

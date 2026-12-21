@@ -54,6 +54,39 @@ public class Model {
     }
 }
 
+// Expected real speed for one device that has the air to itself.
+public class SpeedModel {
+    public int Generation = 6;          // Wi-Fi 5, 6 or 7
+    public int Streams = 2;             // antennas of the client: 2 in nearly every phone and laptop
+    public double UplinkMbps = 500;
+    // signal-to-noise a rate step needs (dB, with 3 dB reserve) and its rate for 80 MHz and one stream
+    static readonly double[] Snr = { 5, 8, 12, 14, 18, 21, 23, 28, 32, 34, 37, 39, 42, 45 };
+    static readonly double[] Rate = { 36, 72, 108, 144, 216, 288, 324, 360, 432, 480, 540, 600, 648, 721 };
+    const double Real = 0.65;           // what is left for data after Wi-Fi's own traffic
+    int Steps { get { return Generation >= 7 ? 14 : (Generation == 6 ? 12 : 10); } }
+    static double Noise(int width) { return -174 + 10 * Math.Log10(width * 1e6) + 7; }
+    double Factor(int width) { return Streams * Real * (Generation <= 5 ? 0.9 : 1) * width / 80.0; }
+    public double Mbps(double rssi, int width) {
+        double s = rssi - Noise(width); int n = Steps;
+        if (s < Snr[0]) return 0;
+        for (int i = 1; i < n; i++) if (s < Snr[i]) return Factor(width) * (Rate[i - 1] + (Rate[i] - Rate[i - 1]) * (s - Snr[i - 1]) / (Snr[i] - Snr[i - 1]));
+        return Factor(width) * Rate[n - 1];
+    }
+    // Weakest signal that gives this speed. 0 when it is out of reach.
+    public double NeedDbm(double mbps, int width) {
+        if (Mbps(-20, width) < mbps) return 0;
+        double lo = -110, hi = -20;
+        for (int i = 0; i < 40; i++) { double m = (lo + hi) / 2; if (Mbps(m, width) >= mbps) hi = m; else lo = m; }
+        return hi;
+    }
+    public double Share(double rssi, int width) { return Math.Min(100, 100 * Mbps(rssi, width) / UplinkMbps); }
+    public float[] ShareField(float[] dbm, int width) {
+        float[] o = new float[dbm.Length];
+        for (int i = 0; i < o.Length; i++) o[i] = float.IsNaN(dbm[i]) ? float.NaN : (float)Share(dbm[i], width);
+        return o;
+    }
+}
+
 public class PlanJob {
     // input
     public WallSet Walls = new WallSet();
@@ -61,6 +94,7 @@ public class PlanJob {
     public double[] CellX, CellY;           // places that need coverage
     public double[] CandX, CandY;           // places where an access point may be put
     public double[] FixedX = new double[0], FixedY = new double[0];     // access points that stay
+    public double[] FixedRssi = new double[0];      // known signal per cell of the locked access point
     public double Target = -67;
     public double Goal = 0.95;              // stop when this share of the cells is covered
     public int MaxAps = 6;
@@ -100,7 +134,7 @@ public class PlanJob {
                 m[a] = r; Progress = 70 * (a + 1) / Math.Max(1, na);
             }
             double[] fixedBest = new double[nc];
-            for (int i = 0; i < nc; i++) { fixedBest[i] = -200; for (int f = 0; f < FixedX.Length; f++) fixedBest[i] = Math.Max(fixedBest[i], Model.Rssi(Walls, FixedX[f], FixedY[f], CellX[i], CellY[i])); }
+            for (int i = 0; i < nc; i++) { fixedBest[i] = FixedRssi.Length == nc ? FixedRssi[i] : -200; for (int f = 0; f < FixedX.Length; f++) fixedBest[i] = Math.Max(fixedBest[i], Model.Rssi(Walls, FixedX[f], FixedY[f], CellX[i], CellY[i])); }
             double[] best = (double[])fixedBest.Clone();
             while (Covered(best) < Goal && Picked.Count < MaxAps && na > 0) {
                 if (Cancel) return;
@@ -185,7 +219,7 @@ public static class HeatEngine {
     }
     // {share >= limits[0], share >= limits[1], .., lowest value, average, cells}
     public static double[] Stats(float[] v, double[] limits) {
-        double[] o = new double[limits.Length + 3]; double min = 0, sum = 0; int n = 0;
+        double[] o = new double[limits.Length + 3]; double min = double.MaxValue, sum = 0; int n = 0;
         for (int i = 0; i < v.Length; i++) { if (float.IsNaN(v[i])) continue; n++; sum += v[i]; if (v[i] < min) min = v[i]; for (int k = 0; k < limits.Length; k++) if (v[i] >= limits[k]) o[k]++; }
         if (n > 0) { for (int k = 0; k < limits.Length; k++) o[k] /= n; o[limits.Length] = min; o[limits.Length + 1] = sum / n; }
         o[limits.Length + 2] = n;
@@ -227,28 +261,35 @@ public static class HeatEngine {
             }
     }
 
-    // Fits rssi = A - n * 10 log10(d) - k * wall to measured points. The start values (n0, k = 1)
-    // pull weakly, so a few points or a building without walls cannot give wild answers.
-    // Returns {A, n, k, typical error in dB}.
-    public static double[] Calibrate(double[] dist, double[] wall, double[] rssi, double n0) {
-        int m = dist.Length; double[,] a = new double[3, 4];
-        double wn = 6, wk = 60;                                 // strength of the start values
+    // Measured values where there are any, the prediction elsewhere.
+    public static float[] Overlay(float[] predicted, float[] measured) {
+        float[] o = (float[])predicted.Clone();
+        for (int i = 0; i < o.Length; i++) if (!float.IsNaN(measured[i])) o[i] = measured[i];
+        return o;
+    }
+
+    // Fits rssi = A - n * 10 log10(d) - k * wall to measured points. Every transmitter (group) has
+    // its own strength A; n and k belong to the building and are shared. The start values (n0,
+    // k = 1) pull weakly, so a few points or a building without walls cannot give wild answers.
+    // Returns {n, k, typical error in dB, A of group 0, A of group 1, ..}.
+    public static double[] Calibrate(double[] dist, double[] wall, double[] rssi, int[] group, int groups, double n0) {
+        int m = dist.Length;
+        double[] f = new double[m], cnt = new double[groups], mf = new double[groups], mw = new double[groups], mr = new double[groups];
+        for (int i = 0; i < m; i++) { f[i] = 10 * Math.Log10(Math.Max(0.5, dist[i])); int g = group[i]; cnt[g]++; mf[g] += f[i]; mw[g] += wall[i]; mr[g] += rssi[i]; }
+        for (int g = 0; g < groups; g++) if (cnt[g] > 0) { mf[g] /= cnt[g]; mw[g] /= cnt[g]; mr[g] /= cnt[g]; }
+        double pn = 60, pk = 60;                                // strength of the start values
+        double aa = pn, ab = 0, bb = pk, ar = pn * n0, br = pk;
         for (int i = 0; i < m; i++) {
-            double[] f = { 1, -10 * Math.Log10(Math.Max(0.5, dist[i])), -wall[i] };
-            for (int r = 0; r < 3; r++) { for (int c = 0; c < 3; c++) a[r, c] += f[r] * f[c]; a[r, 3] += f[r] * rssi[i]; }
+            int g = group[i]; double x = f[i] - mf[g], w = wall[i] - mw[g], r = mr[g] - rssi[i];
+            aa += x * x; ab += x * w; bb += w * w; ar += x * r; br += w * r;
         }
-        a[1, 1] += wn * 10; a[1, 3] += wn * 10 * n0; a[2, 2] += wk; a[2, 3] += wk;
-        for (int i = 0; i < 3; i++) {
-            int p = i; for (int r = i + 1; r < 3; r++) if (Math.Abs(a[r, i]) > Math.Abs(a[p, i])) p = r;
-            for (int c = 0; c < 4; c++) { double t = a[i, c]; a[i, c] = a[p, c]; a[p, c] = t; }
-            for (int r = 0; r < 3; r++) if (r != i) { double q = a[r, i] / a[i, i]; for (int c = i; c < 4; c++) a[r, c] -= q * a[i, c]; }
-        }
-        double A = a[0, 3] / a[0, 0], n = a[1, 3] / a[1, 1], k = a[2, 3] / a[2, 2];
-        n = Math.Max(1.5, Math.Min(5, n)); k = Math.Max(0.2, Math.Min(3, k));
-        double s = 0; for (int i = 0; i < m; i++) s += rssi[i] + 10 * n * Math.Log10(Math.Max(0.5, dist[i])) + k * wall[i];
-        A = s / m; double e = 0;
-        for (int i = 0; i < m; i++) { double x = rssi[i] - (A - 10 * n * Math.Log10(Math.Max(0.5, dist[i])) - k * wall[i]); e += x * x; }
-        return new double[] { A, n, k, Math.Sqrt(e / m) };
+        double det = aa * bb - ab * ab;
+        double n = Math.Max(1.5, Math.Min(5, (ar * bb - ab * br) / det)), k = Math.Max(0.2, Math.Min(3, (aa * br - ab * ar) / det));
+        double[] o = new double[3 + groups]; o[0] = n; o[1] = k;
+        for (int g = 0; g < groups; g++) o[3 + g] = mr[g] + n * mf[g] + k * mw[g];
+        double e = 0; for (int i = 0; i < m; i++) { double x = rssi[i] - (o[3 + group[i]] - n * f[i] - k * wall[i]); e += x * x; }
+        o[2] = Math.Sqrt(e / Math.Max(1, m));
+        return o;
     }
 }
 }

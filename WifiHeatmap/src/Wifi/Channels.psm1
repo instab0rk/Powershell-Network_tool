@@ -6,10 +6,26 @@ $script:Sets = @{
     '6'   = @(@{ Ch = 5; Lo = 5945; Hi = 6025 }, @{ Ch = 21; Lo = 6025; Hi = 6105 }, @{ Ch = 37; Lo = 6105; Hi = 6185 }, @{ Ch = 53; Lo = 6185; Hi = 6265 }, @{ Ch = 69; Lo = 6265; Hi = 6345 }, @{ Ch = 85; Lo = 6345; Hi = 6425 })
 }
 
+# At 160 MHz two neighbouring blocks are used as one.
+function Get-WmChannelSet {
+    param([string]$Band)
+    $set = @($script:Sets[$Band])
+    if ($Band -eq '2.4' -or [int]$global:WmApp.Settings.WidthMHz -lt 160) { return $set }
+    for ($i = 0; $i -lt $set.Count; $i += 2) { @{ Ch = $set[$i].Ch; Lo = $set[$i].Lo; Hi = $set[$i + 1].Hi } }
+}
+
+# The block a channel number lies in (44 is in the block of 36).
+function Get-WmChannelBlock {
+    param([string]$Band, [int]$Channel)
+    $f = $(if ($Band -eq '2.4') { 2407 + 5 * $Channel } elseif ($Band -eq '6') { 5950 + 5 * $Channel } else { 5000 + 5 * $Channel })
+    foreach ($c in (Get-WmChannelSet $Band)) { if ($f -ge $c.Lo -and $f -le $c.Hi) { return $c.Ch } }
+    0
+}
+
 # For every channel block: how many access points reach into it and the strongest of them.
 function Get-WmChannelLoad {
     param([string]$Band, $Readings)
-    foreach ($c in $script:Sets[$Band]) {
+    foreach ($c in (Get-WmChannelSet $Band)) {
         $mw = 0.0; $n = 0; $top = -100
         foreach ($r in @($Readings)) {
             if ($null -eq $r -or $r.Band -ne $Band) { continue }
@@ -30,8 +46,9 @@ function Get-WmNeighbours {
         foreach ($r in $s.R) { if (-not $best.ContainsKey($r.Bssid) -or $best[$r.Bssid].Rssi -lt $r.Rssi) { $best[$r.Bssid] = $r } }
     }
     if ($best.Count -eq 0) { $l = Get-WmLastScan; if ($null -ne $l) { return @($l.Readings) } }
-    # the test hotspot is not a neighbour
+    # the test hotspot and your own network are not neighbours
     $own = @($global:WmApp.Project.Runs | ForEach-Object { [string]$_.Ssid } | Where-Object { $_ -ne '' })
+    if ($null -ne $global:WmApp.Project.Model -and [string]$global:WmApp.Project.Model.MainSsid -ne '') { $own += [string]$global:WmApp.Project.Model.MainSsid }
     @($best.Values | Where-Object { $own -notcontains $_.Ssid })
 }
 
@@ -45,10 +62,12 @@ function Set-WmPlanChannels {
     $m = Get-WmModel $Band; $w = Get-WmWallSet $Band
     $done = New-Object System.Collections.ArrayList
     foreach ($a in $p.Aps) {
+        # the locked access point keeps the channel it was heard on
+        if ($a.Main -and $null -ne $p.Model -and [string]$p.Model.MainBand -eq $Band) { $a.Channel = [int]$p.Model.MainChannel; [void]$done.Add($a); continue }
         $bestCh = 0; $bestMw = [double]::MaxValue
         foreach ($c in $load) {
             $mw = $c.Power
-            foreach ($o in $done) { if ($o.Channel -eq $c.Channel) { $mw += [Math]::Pow(10, $m.Rssi($w, $o.X, $o.Y, $a.X, $a.Y) / 10.0) } }
+            foreach ($o in $done) { if ((Get-WmChannelBlock $Band $o.Channel) -eq $c.Channel) { $mw += [Math]::Pow(10, $m.Rssi($w, $o.X, $o.Y, $a.X, $a.Y) / 10.0) } }
             if ($mw -lt $bestMw) { $bestMw = $mw; $bestCh = $c.Channel }
         }
         $a.Channel = $bestCh

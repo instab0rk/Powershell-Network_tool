@@ -4,6 +4,10 @@ $script:U = @{}
 
 function Get-WmBandItems { param([bool]$All) if ($All) { @{ Text = 'All bands'; Value = 'all' } }; @{ Text = '2.4 GHz'; Value = '2.4' }; @{ Text = '5 GHz'; Value = '5' }; @{ Text = '6 GHz'; Value = '6' } }
 
+# The speed goal, colours and suggestion controls are the same in both panels.
+function New-WmGoalButton { New-WmButton 'Goal' { Read-WmGoal } 262 'Speed of the internet line, and how much of it you want everywhere' }
+function New-WmColourDrop { New-WmDrop { @{ Text = 'Colours: speed (% of uplink)'; Value = 'speed' }; @{ Text = 'Colours: signal (dBm)'; Value = 'signal' } } { [string]$global:WmApp.Settings.ColourBy } { param($v) $global:WmApp.Settings.ColourBy = $v; Update-WmPanels; Update-WmMap -Now } }
+
 function New-WmSurveyPanel {
     $app = $global:WmApp
     $side = New-WmSide
@@ -22,14 +26,18 @@ function New-WmSurveyPanel {
     $script:U.SNet = New-WmDrop { Get-WmNetItems } { $global:WmApp.View.Net } { param($v) $global:WmApp.View.Net = $v; $global:WmApp.View.Bssid = ''; Update-WmPanels; Update-WmMap -Now }
     $script:U.SAp = New-WmDrop { Get-WmApItems } { $global:WmApp.View.Bssid } { param($v) $global:WmApp.View.Bssid = $v; Update-WmMap -Now }
     $script:U.SBand = New-WmDrop { Get-WmBandItems $true } { $global:WmApp.View.Band } { param($v) $global:WmApp.View.Band = $v; $global:WmApp.View.Bssid = ''; Update-WmPanels; Update-WmMap -Now }
-    $script:U.SMap = New-WmDrop { @{ Text = 'Signal strength'; Value = 'signal' }; @{ Text = 'Strongest access point'; Value = 'serving' }; @{ Text = 'Number of access points'; Value = 'count' } } { $global:WmApp.View.Map } { param($v) $global:WmApp.View.Map = $v; Update-WmMap -Now }
-    Add-WmSection $side '3  SHOW' @($script:U.SMap, $script:U.SNet, $script:U.SBand, $script:U.SAp,
+    $script:U.SMap = New-WmDrop { @{ Text = 'Coverage'; Value = 'signal' }; @{ Text = 'Strongest access point'; Value = 'serving' }; @{ Text = 'Number of access points'; Value = 'count' } } { $global:WmApp.View.Map } { param($v) $global:WmApp.View.Map = $v; Update-WmMap -Now }
+    $script:U.SCol = New-WmColourDrop
+    Add-WmSection $side '3  SHOW' @($script:U.SCol, $script:U.SMap, $script:U.SNet, $script:U.SBand, $script:U.SAp,
         (New-WmRow @(
             (New-WmCheck 'heat' { $global:WmApp.View.Heat } { param($v) $global:WmApp.View.Heat = $v; Update-WmMap }),
             (New-WmCheck 'points' { $global:WmApp.View.Points } { param($v) $global:WmApp.View.Points = $v; Update-WmMap }),
             (New-WmCheck 'walls' { $global:WmApp.View.Walls } { param($v) $global:WmApp.View.Walls = $v; Update-WmMap }))))
     $script:U.SStats = New-WmLabel '' ''; $script:U.SStats.MaximumSize = New-Object System.Drawing.Size (Get-WmPx 272), 0
-    Add-WmSection $side '4  RESULT' @($script:U.SStats, (New-WmRow @((New-WmButton 'Save picture' { Export-WmPicture }), (New-WmButton 'Save CSV' { Export-WmCsv }))))
+    $script:U.SGoal = New-WmGoalButton
+    $script:U.SMain = New-WmButton 'Fixed AP' { Switch-WmTool 'main' } 0 'Click where the first access point (router) is. It stays there; the others are planned around it.'
+    $script:U.SGo = New-WmButton 'Suggest places' { Start-WmSuggest } 0 'Where access points should go to reach the goal everywhere, based on this survey'
+    Add-WmSection $side '4  RESULT' @($script:U.SGoal, (New-WmRow @($script:U.SMain, $script:U.SGo)), $script:U.SStats, (New-WmRow @((New-WmButton 'Save picture' { Export-WmPicture }), (New-WmButton 'Save CSV' { Export-WmCsv }))))
     $side
 }
 
@@ -53,18 +61,22 @@ function New-WmPlannerPanel {
         (New-WmRow @((New-WmButton 'Compare' { Invoke-WmCompare } 0 'Which of the tried positions, or which combination, covers the floor'), (New-WmButton 'Calibrate' { Invoke-WmCalibrateUi } 0 'Teach the prediction how much this building dampens, from your test walks'), (New-WmButton 'Undo' { Invoke-WmUndo }))),
         $script:U.TState)
 
-    $script:U.PBand = New-WmDrop { Get-WmBandItems $false } { [string]$global:WmApp.Settings.PlanBand } { param($v) $global:WmApp.Settings.PlanBand = $v; Set-WmPlanChannels $v; Update-WmDrop $script:U.PMat; Update-WmMap -Now }
-    $script:U.PGo = New-WmButton 'Suggest places' { Start-WmPlanUi } 0 'Finds the fewest access points that reach the goal. Those you placed by hand stay.'
+    $script:U.PBand = New-WmDrop { Get-WmBandItems $false } { [string]$global:WmApp.Settings.PlanBand } { param($v) $global:WmApp.Settings.PlanBand = $v; Update-WmDrop $script:U.PMat; Update-WmGoalChange }
+    $script:U.PGo = New-WmButton 'Suggest places' { Start-WmSuggest } 0 'Finds the fewest access points that reach the goal. Those you placed by hand stay.'
     $script:U.PAdd = New-WmButton 'Add AP' { Switch-WmTool 'ap' } 0 'Place an access point yourself. Drag it to move it.'
-    Add-WmSection $side '3  ACCESS POINTS' @($script:U.PBand,
-        (New-WmStepper 'Wanted signal' { [int]$global:WmApp.Settings.TargetDbm } { param($v) $global:WmApp.Settings.TargetDbm = [int]$v; $global:WmApp.StatsDirty = $true } 1 -80 -50 'dBm' 140 '-67 dBm: video calls and streaming. -72: browsing. -60: top speed.'),
-        (New-WmStepper 'Area covered' { [int]$global:WmApp.Settings.GoalPct } { param($v) $global:WmApp.Settings.GoalPct = [int]$v } 5 50 100 '%' 140),
-        (New-WmStepper 'At most' { [int]$global:WmApp.Settings.MaxAps } { param($v) $global:WmApp.Settings.MaxAps = [int]$v } 1 1 20 'APs' 140),
-        (New-WmRow @($script:U.PGo, $script:U.PAdd, (New-WmButton 'Clear' { Clear-WmAps }))))
+    $script:U.PWidth = New-WmDrop { foreach ($w in 20, 40, 80, 160) { @{ Text = ('{0} MHz wide channels' -f $w); Value = $w } } } { [int]$global:WmApp.Settings.WidthMHz } { param($v) $global:WmApp.Settings.WidthMHz = [int]$v; Update-WmGoalChange } 262 'Wider is faster but there are fewer free channels. 2.4 GHz always uses 20 MHz.'
+    $script:U.PGoal = New-WmGoalButton
+    $script:U.PNeed = New-WmLabel '' 'sub'; $script:U.PNeed.MaximumSize = New-Object System.Drawing.Size (Get-WmPx 268), 0
+    $script:U.PMain = New-WmButton 'Fixed AP' { Switch-WmTool 'main' } 0 'Click where the first access point (router) is, if there is one that cannot be moved.'
+    Add-WmSection $side '3  ACCESS POINTS' @($script:U.PGoal, $script:U.PNeed, $script:U.PBand, $script:U.PWidth,
+        (New-WmStepper 'Of the floor' { [int]$global:WmApp.Settings.CoverPct } { param($v) $global:WmApp.Settings.CoverPct = [int]$v } 1 50 100 '%' 140 'How much of the floor must reach the goal. The last few percent are often corners behind a wall and can cost an extra access point.'),
+        (New-WmStepper 'At most' { [int]$global:WmApp.Settings.MaxAps } { param($v) $global:WmApp.Settings.MaxAps = [int]$v } 1 1 20 'APs' 140 'Including the fixed one'),
+        (New-WmRow @($script:U.PMain, $script:U.PAdd, (New-WmButton 'Clear' { Clear-WmAps }), $script:U.PGo)))
 
-    $script:U.PMap = New-WmDrop { @{ Text = 'Predicted signal'; Value = 'signal' }; @{ Text = 'Predicted: strongest AP'; Value = 'areas' }; @{ Text = 'Measured: chosen test position'; Value = 'test' }; @{ Text = 'Measured: best combination'; Value = 'best' } } { $global:WmApp.View.PlanMap } { param($v) $global:WmApp.View.PlanMap = $v; if ($v -eq 'best') { [void](Update-WmBestRuns) }; Update-WmPanels; Update-WmMap -Now }
+    $script:U.PMap = New-WmDrop { @{ Text = 'Predicted coverage'; Value = 'signal' }; @{ Text = 'Predicted: strongest AP'; Value = 'areas' }; @{ Text = 'Measured: chosen test position'; Value = 'test' }; @{ Text = 'Measured: best combination'; Value = 'best' } } { $global:WmApp.View.PlanMap } { param($v) $global:WmApp.View.PlanMap = $v; if ($v -eq 'best') { [void](Update-WmBestRuns) }; Update-WmPanels; Update-WmMap -Now }
     $script:U.PStats = New-WmLabel '' ''; $script:U.PStats.MaximumSize = New-Object System.Drawing.Size (Get-WmPx 272), 0
-    Add-WmSection $side '4  RESULT' @($script:U.PMap, $script:U.PStats, (New-WmRow @((New-WmButton 'Save picture' { Export-WmPicture }), (New-WmButton 'Copy list' { Copy-WmApList }))))
+    $script:U.PCol = New-WmColourDrop
+    Add-WmSection $side '4  RESULT' @($script:U.PCol, $script:U.PMap, $script:U.PStats, (New-WmRow @((New-WmButton 'Save picture' { Export-WmPicture }), (New-WmButton 'Copy list' { Copy-WmApList }))))
     $side
 }
 
@@ -103,7 +115,7 @@ function Switch-WmTool { param([string]$Name) if ((Get-WmTool) -eq $Name) { Set-
 function Switch-WmMeasure {
     param([string]$Mode, [int]$Run)
     $app = $global:WmApp
-    if ($app.Rec.Mode -eq $Mode) { Stop-WmMeasure; Save-WmNow; Set-WmTool ''; Update-WmMap -Now; return }
+    if ($app.Rec.Mode -eq $Mode) { Complete-WmMeasure; return }
     if ($app.Page -eq 'plan') {
         $r = Get-WmActiveRun
         if ($null -eq $r) { throw 'First press New position and click where the test device stands.' }
@@ -135,11 +147,82 @@ function Clear-WmSurvey {
     Update-WmPanels; Update-WmMap -Now
 }
 
-function Clear-WmAps { $global:WmApp.Project.Aps.Clear(); $global:WmApp.Dirty = $true; Update-WmPanels; Update-WmMap -Now }
+function Clear-WmAps { foreach ($a in @($global:WmApp.Project.Aps | Where-Object { -not $_.Main })) { $global:WmApp.Project.Aps.Remove($a) }; Update-WmApNames; $global:WmApp.Dirty = $true; Update-WmPanels; Update-WmMap -Now }
+
+# ---------------------------------------------------------------- goal and automatic suggestion
+function Read-WmGoal {
+    $s = $global:WmApp.Settings
+    $r = Read-WmInput 'Speed goal' 'The speed one device should get everywhere on the floor.' @(@{ Key = 'U'; Label = 'Internet line (uplink), Mbps'; Value = $s.UplinkMbps }, @{ Key = 'P'; Label = 'Wanted everywhere, percent of it'; Value = $s.SpeedPct })
+    if ($null -eq $r) { return $false }
+    $u = ConvertTo-WmNumber $r.U; $q = ConvertTo-WmNumber $r.P
+    if ($null -eq $u -or $u -lt 1 -or $u -gt 100000 -or $null -eq $q -or $q -lt 5 -or $q -gt 100) { throw 'Type the speed in Mbps and a percentage from 5 to 100.' }
+    $s.UplinkMbps = [int]$u; $s.SpeedPct = [int]$q; $s.UplinkSet = $true
+    Export-WmSettings; Update-WmGoalChange
+}
+
+# Goal, band or width changed: colours follow at once, and suggestions are searched again.
+function Update-WmGoalChange {
+    $app = $global:WmApp
+    & $app.SetReadout ''
+    Update-WmPanels; Update-WmMap -Now
+    if (-not (Get-WmGoal).Possible) { & $app.SetStatus (Get-WmGoalText) 'Bad'; return }
+    if (@($app.Project.Aps | Where-Object { $_.Auto }).Count -gt 0) { Start-WmSuggest }
+    elseif ($app.Project.Aps.Count -gt 0) { Set-WmPlanChannels ([string]$app.Settings.PlanBand) }
+}
+
+# End of a walk or of standing readings.
+function Complete-WmMeasure {
+    $n = $global:WmApp.Rec.Count
+    Stop-WmMeasure; Save-WmNow; Set-WmTool ''; Update-WmMap -Now
+    if ($n -gt 0 -and $global:WmApp.Settings.AutoSuggest) { Start-WmSuggest }
+}
+
+# The click on the map for the access point that cannot be moved.
+function Set-WmMainAp {
+    param($Q)
+    $app = $global:WmApp; $p = $app.Project
+    $old = Get-WmMainAp; if ($null -ne $old) { $p.Aps.Remove($old) }
+    $p.Aps.Insert(0, @{ X = $Q.X; Y = $Q.Y; Name = ''; Auto = $false; Channel = 0; Main = $true })
+    Update-WmApNames; Set-WmTool ''; $app.Dirty = $true
+    if ($null -ne $p.Model) { foreach ($k in 'MainBssid', 'MainSsid', 'MainBand', 'MainA', 'MainChannel') { $p.Model.Remove($k) } }
+    Set-WmPlanChannels ([string]$app.Settings.PlanBand)
+    Update-WmMap -Now
+    if ($app.Settings.AutoSuggest -and @($p.Samples | Where-Object { $_.Full }).Count -gt 0) { Start-WmSuggest }
+}
+
+# Learns from the readings, then searches. Asks only for what it cannot know.
+function Start-WmSuggest {
+    $app = $global:WmApp; $p = $app.Project
+    if ($null -ne (Get-WmPlanJob)) { Stop-WmPlan; Update-WmPanels; return }
+    if ($p.Mpp -le 0) { Set-WmTool 'scale'; & $app.SetStatus 'Set the scale first, then press Suggest places.' 'Gw'; return }
+    # asking for the uplink starts this again by itself only when suggestions exist already
+    if (-not $app.Settings.UplinkSet) { if ((Read-WmGoal) -eq $false) { & $app.SetStatus 'No suggestion yet: set the speed goal first.' 'Gw'; return }; if ($null -ne (Get-WmPlanJob)) { return } }
+    if ($app.Page -eq 'survey' -and $null -eq (Get-WmMainAp)) {
+        Set-WmTool 'main'; & $app.SetStatus 'Readings saved. One click left: where is the first access point?' 'Gw'; return
+    }
+    Set-WmTool ''
+    $why = ''
+    try { [void](Invoke-WmCalibration) } catch { if (@($p.Samples).Count -gt 0) { $why = ' (typical wall values)' } }
+    $app.Dirty = $true; $app.PlanNote = $why
+    if ($app.Page -eq 'survey') {
+        # judge your own network, not the neighbours'
+        if ($null -ne $p.Model -and [string]$p.Model.MainSsid -ne '' -and $app.View.Net -eq '*any') { $app.View.Net = [string]$p.Model.MainSsid }
+        $f = Get-WmMeasuredField (Get-WmSampleValues 0 $app.View.Net '' 'all' -Speed)
+        if ($null -ne $f) {
+            Set-WmAreaMask $f (Get-WmGrid) $true
+            $ok = [WifiMap.HeatEngine]::Stats($f, [double[]]@([double]$app.Settings.SpeedPct))[0]
+            if ($ok -ge $app.Settings.CoverPct / 100.0) {
+                foreach ($a in @($p.Aps | Where-Object { $_.Auto })) { $p.Aps.Remove($a) }
+                & $app.SetStatus ('The goal is already met on {0:N0}% of what you walked. No change needed.' -f (100 * $ok)) 'Ok'
+                Update-WmPanels; Update-WmMap -Now; return
+            }
+        }
+    }
+    Start-WmPlanUi
+}
 
 function Start-WmPlanUi {
-    if ($null -ne (Get-WmPlanJob)) { Stop-WmPlan; Update-WmPanels; return }
-    Set-WmTool ''; Start-WmPlan
+    Start-WmPlan
     $global:WmApp.View.PlanMap = 'signal'
     Update-WmPanels
 }
@@ -148,12 +231,14 @@ function Start-WmPlanUi {
 function Update-WmPlanUi {
     $j = Get-WmPlanJob
     if ($null -eq $j) { return }
-    if (-not $j.Done) { $script:U.PGo.Text = 'Stop ({0}%)' -f $j.Progress; return }
+    if (-not $j.Done) { $script:U.PGo.Text = 'Stop ({0}%)' -f $j.Progress; $script:U.SGo.Text = $script:U.PGo.Text; return }
     $c = Complete-WmPlan
     $global:WmApp.Dirty = $true
-    $goal = $global:WmApp.Settings.GoalPct / 100.0
-    if ($c -ge $goal) { & $global:WmApp.SetStatus ('Done: {0} access point(s) cover {1:N0}%.' -f $global:WmApp.Project.Aps.Count, (100 * $c)) 'Ok' }
-    else { & $global:WmApp.SetStatus ('{0} access point(s) reach {1:N0}%. Allow more APs, or a weaker signal.' -f $global:WmApp.Project.Aps.Count, (100 * $c)) 'Gw' }
+    $app = $global:WmApp; $new = @($app.Project.Aps | Where-Object { $_.Auto }).Count; $all = $app.Project.Aps.Count
+    $what = $(if ($all -gt $new) { '{0} new access point(s), {1} kept' -f $new, ($all - $new) } else { '{0} access point(s)' -f $new })
+    $end = [string]$app.PlanNote + $(if ($app.Page -eq 'survey') { '. Result: Planner tab.' } else { '' })
+    if ($c -ge $app.Settings.CoverPct / 100.0) { & $app.SetStatus ('Suggested: {0}. {1:N0}% of the floor at goal{2}' -f $what, [Math]::Floor(100 * $c), $end) 'Ok' }
+    else { & $app.SetStatus ('{0}: only {1:N0}% of the floor at goal. Allow more APs{2}' -f $what, [Math]::Floor(100 * $c), $end) 'Gw' }
     Update-WmPanels; Update-WmMap -Now
 }
 
@@ -188,6 +273,7 @@ function Get-WmHint {
         'scale' { return 'SCALE: click two points with a known distance, for example both ends of a wall.' }
         'wall' { return 'WALLS: click corner to corner. Right-click or Esc ends the line.' }
         'area' { return 'AREA: drag a box around what needs coverage.' }
+        'main' { return 'FIXED AP: click where the first access point (router) is. It stays there; the rest is planned around it.' }
         'ap' { return 'ADD AP: click where the access point goes. Esc when done.' }
         'test' { return 'NEW POSITION: click where the phone hotspot or spare router stands.' }
         'erase' { return 'ERASE: click what to remove. Esc when done.' }
@@ -217,26 +303,36 @@ function Get-WmPlanText {
 function Update-WmStats {
     $app = $global:WmApp; $app.StatsDirty = $false
     $m = Get-WmMap; $t = 'Nothing to show yet.'
-    if ($null -ne $m) {
+    if ($null -ne $m -and $m.Kind -eq 'speed') {
+        $g = [double]$app.Settings.SpeedPct; $u = [double]$app.Settings.UplinkMbps; $p = $app.Project
+        $s = [WifiMap.HeatEngine]::Stats($m.Field, [double[]]@($g, ($g / 2)))
+        $t = "{0,3:N0}%  of the floor at goal`n{1,3:N0}%  at half of it or more`nweakest {2:N0}% = {3:N0} Mbps" -f [Math]::Floor(100 * $s[0]), [Math]::Floor(100 * $s[1]), $s[2], ($s[2] / 100 * $u)
+        $lo = [WifiMap.HeatEngine]::LowestCell($m.Field)
+        if ($p.Mpp -gt 0 -and $lo -ge 0) { $t += "`n     at {0:N1} m, {1:N1} m" -f ((($lo % $m.W) + 0.5) / $m.W * $p.Width * $p.Mpp), (([Math]::Floor($lo / $m.W) + 0.5) / $m.H * $p.Height * $p.Mpp) }
+    } elseif ($null -ne $m) {
         if ($m.Kind -eq 'signal') {
             $s = Get-WmFieldStats $m.Field; $p = $app.Project
             $lo = [WifiMap.HeatEngine]::LowestCell($m.Field)
             $where = ''
             if ($p.Mpp -gt 0 -and $lo -ge 0) { $where = "`n     at {0:N1} m, {1:N1} m" -f ((($lo % $m.W) + 0.5) / $m.W * $p.Width * $p.Mpp), (([Math]::Floor($lo / $m.W) + 0.5) / $m.H * $p.Height * $p.Mpp) }
             $t = "{0,3:N0}%  good    from -60 dBm`n{1,3:N0}%  OK      from -67 dBm`n{2,3:N0}%  usable  from -75 dBm`nweakest {3:N0} dBm{4}" -f (100 * $s.Good), (100 * $s.Ok), (100 * $s.Slow), $s.Min, $where
-            if ($app.Page -eq 'plan') { $t = ("{0,3:N0}%  reaches {1} dBm`n" -f (100 * $s.Target), $app.Settings.TargetDbm) + $t }
+            if ($app.Page -eq 'plan') { $t = ("{0,3:N0}%  reaches {1} dBm`n" -f (100 * $s.Target), [Math]::Ceiling((Get-WmTargetDbm))) + $t }
         } else { $t = $m.Title }
     }
-    if ($app.Page -eq 'survey') { Set-WmBlock $script:U.SStats $t }
+    if ($app.Page -eq 'survey') {
+        $new = @($app.Project.Aps | Where-Object { $_.Auto })
+        if ($new.Count -gt 0) { $t += "`nSuggested places:"; foreach ($a in $new) { $t += "`n{0,-5}{1:N1} m, {2:N1} m  ch {3}" -f $a.Name, ($a.X * $app.Project.Mpp), ($a.Y * $app.Project.Mpp), $a.Channel } }
+        Set-WmBlock $script:U.SStats $t
+    }
     else {
         $b = $app.BestRuns
         if ($app.View.PlanMap -eq 'best' -and $null -ne $b) {
-            $t = "Reaches {0} dBm where walked:`n" -f $app.Settings.TargetDbm
+            $t = "Reaches {0:N0} Mbps where walked:`n" -f (Get-WmGoal).Mbps
             foreach ($x in ($b.Single | Sort-Object Share -Descending)) { $t += "{0,3:N0}%  {1}`n" -f (100 * $x.Share), $x.Name }
             $t += "Best: {0}  ({1:N0}%)" -f $b.Names, (100 * $b.Share)
         } elseif ($app.View.PlanMap -in 'signal', 'areas' -and $app.Project.Aps.Count -gt 0 -and $app.Project.Mpp -gt 0) {
             $t += "`n"
-            foreach ($a in $app.Project.Aps) { $t += "`n{0,-5}{1:N1} m, {2:N1} m  ch {3}" -f $a.Name, ($a.X * $app.Project.Mpp), ($a.Y * $app.Project.Mpp), $a.Channel }
+            foreach ($a in $app.Project.Aps) { $t += "`n{0,-5}{1:N1} m, {2:N1} m  ch {3}" -f $a.Name.Replace(' fixed', '*'), ($a.X * $app.Project.Mpp), ($a.Y * $app.Project.Mpp), $a.Channel }
             $t += "`n(from the top left corner)"
         }
         Set-WmBlock $script:U.PStats $t
@@ -248,6 +344,10 @@ function Update-WmPanels {
     if ($null -eq $script:U.SPlan -or $null -eq $script:U.PGo) { return }
     $tool = Get-WmTool
     if ($app.SetHint) { & $app.SetHint (Get-WmHint) }
+    foreach ($b in $script:U.SGoal, $script:U.PGoal) { $b.Text = 'Goal: {0}% of {1:N0} Mbps ..' -f $app.Settings.SpeedPct, $app.Settings.UplinkMbps }
+    if ($null -eq (Get-WmPlanJob)) { $script:U.PGo.Text = 'Suggest places'; $script:U.SGo.Text = 'Suggest places' }
+    Set-WmButtonOn $script:U.SMain ($tool -eq 'main')
+    $script:U.PNeed.Text = Get-WmGoalText
     if ($app.Page -eq 'survey') {
         $n = @($p.Samples | Where-Object { $_.Run -eq 0 -and $_.Full }).Count
         $k = @($p.Samples | Where-Object { $_.Run -eq 0 -and -not $_.Full }).Count
@@ -255,15 +355,14 @@ function Update-WmPanels {
         $script:U.SState.Text = '{0} scans, {1} readings of your connection' -f $n, $k
         Set-WmButtonOn $script:U.SWalk ($rec.Mode -eq 'walk'); Set-WmButtonOn $script:U.SStand ($rec.Mode -eq 'stand')
         $script:U.SWalk.Text = $(if ($rec.Mode -eq 'walk') { 'Finish' } else { 'Walk' }); $script:U.SStand.Text = $(if ($rec.Mode -eq 'stand') { 'Finish' } else { 'Stand' })
-        foreach ($d in 'SMap', 'SNet', 'SBand', 'SAp') { Update-WmDrop $script:U[$d] }
+        foreach ($d in 'SCol', 'SMap', 'SNet', 'SBand', 'SAp') { Update-WmDrop $script:U[$d] }
     } elseif ($app.Page -eq 'plan') {
-        foreach ($q in @(@('PWall', 'wall'), @('PArea', 'area'), @('PErase', 'erase'), @('PScale', 'scale'), @('TNew', 'test'), @('PAdd', 'ap'))) { Set-WmButtonOn $script:U[$q[0]] ($tool -eq $q[1]) }
+        foreach ($q in @(@('PWall', 'wall'), @('PArea', 'area'), @('PErase', 'erase'), @('PScale', 'scale'), @('TNew', 'test'), @('PAdd', 'ap'), @('PMain', 'main'))) { Set-WmButtonOn $script:U[$q[0]] ($tool -eq $q[1]) }
         Set-WmButtonOn $script:U.TWalk ($rec.Mode -eq 'walk'); Set-WmButtonOn $script:U.TStand ($rec.Mode -eq 'stand')
         $script:U.TWalk.Text = $(if ($rec.Mode -eq 'walk') { 'Finish' } else { 'Walk' }); $script:U.TStand.Text = $(if ($rec.Mode -eq 'stand') { 'Finish' } else { 'Stand' })
         $script:U.PPlan.Text = '{0}, {1} walls, {2}' -f (Get-WmPlanText), $p.Walls.Count, $(if ($p.Areas.Count -gt 0) { '{0} area(s)' -f $p.Areas.Count } else { 'whole building' })
         $script:U.TState.Text = $(if ($null -ne $p.Model) { 'Calibrated: distance {0:N1}, walls x{1:N1}, {2:N0} dB off' -f $p.Model.N, $p.Model.K, $p.Model.Err } else { 'Not calibrated: typical values are used' })
-        if ($null -eq (Get-WmPlanJob)) { $script:U.PGo.Text = 'Suggest places' }
-        foreach ($d in 'PMat', 'TRun', 'TNet', 'PBand', 'PMap') { Update-WmDrop $script:U[$d] }
+        foreach ($d in 'PMat', 'TRun', 'TNet', 'PBand', 'PWidth', 'PCol', 'PMap') { Update-WmDrop $script:U[$d] }
     }
     $app.StatsDirty = $true
 }

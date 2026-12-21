@@ -34,18 +34,25 @@ function Get-WmRadiusPx {
 # The value of each sample for a network choice. Returns X, Y, V arrays.
 #   Net: '*link' this PC's connection, '*any' every network, else a network name
 function Get-WmSampleValues {
-    param([int]$Run = 0, [string]$Net = '*any', [string]$Bssid = '', [string]$Band = 'all', [switch]$Count)
+    param([int]$Run = 0, [string]$Net = '*any', [string]$Bssid = '', [string]$Band = 'all', [switch]$Count, [switch]$Speed)
+    $sm = $null; if ($Speed) { $sm = Get-WmSpeedModel }
+    $off = $(if ($Run -gt 0) { [double]$global:WmApp.Settings.TestOffset } else { 0.0 })
     $xs = New-Object System.Collections.Generic.List[double]; $ys = New-Object System.Collections.Generic.List[double]; $vs = New-Object System.Collections.Generic.List[double]
     foreach ($s in $global:WmApp.Project.Samples) {
         if ($s.Run -ne $Run) { continue }
         if (($Net -eq '*link') -eq [bool]$s.Full) { continue }
-        $v = $script:Unheard; $n = 0
+        $v = $(if ($Speed) { 0.0 } else { $script:Unheard }); $n = 0
         foreach ($r in $s.R) {
             if ($Net[0] -ne '*' -and $r.Ssid -cne $Net) { continue }
             if ($Bssid -ne '' -and $r.Bssid -ne $Bssid) { continue }
             if ($Band -ne 'all' -and $Net -ne '*link' -and $r.Band -ne $Band) { continue }
             if ($r.Rssi -ge -75) { $n++ }
-            if ($r.Rssi -gt $v) { $v = $r.Rssi }
+            if ($Speed) {
+                $b = [string]$r.Band; if ($b -eq '' -or $b -eq '?') { $b = [string]$global:WmApp.Settings.PlanBand }
+                # a test hotspot stands in for a real access point, so there the planned width counts
+                $x = $sm.Share($r.Rssi + $off, (Get-WmWidth $b $(if ($Run -gt 0) { 0 } else { $r.WidthMHz })))
+                if ($x -gt $v) { $v = $x }
+            } elseif ($r.Rssi -gt $v) { $v = $r.Rssi }
         }
         $xs.Add($s.X); $ys.Add($s.Y)
         if ($Count) { $vs.Add($n) } else { $vs.Add($v) }
@@ -95,7 +102,9 @@ function New-WmMap {
             $m.Field = Get-WmMeasuredField (Get-WmSampleValues 0 $net '' $View.Band -Count)
             $m.Kind = 'count'; $m.Title = 'Access points at -75 dBm or better'
         } else {
-            $m.Field = Get-WmMeasuredField (Get-WmSampleValues 0 $View.Net $View.Bssid $View.Band)
+            $sp = $global:WmApp.Settings.ColourBy -eq 'speed'
+            $m.Field = Get-WmMeasuredField (Get-WmSampleValues 0 $View.Net $View.Bssid $View.Band -Speed:$sp)
+            if ($sp) { $m.Kind = 'speed' }
             $m.Title = $(if ($View.Net -eq '*link') { "Signal of this PC's connection" } elseif ($View.Net -eq '*any') { 'Strongest signal, any network' } else { 'Signal of ' + $View.Net })
             if ($View.Bssid -ne '') { $m.Title += ' (' + $View.Bssid + ')' }
         }
@@ -124,10 +133,15 @@ function New-WmMap {
         }
     }
     if ($null -eq $m.Field) { return $null }
+    if ($Source -ne 'survey' -and $m.Kind -eq 'signal' -and $global:WmApp.Settings.ColourBy -eq 'speed') {
+        $m.Field = (Get-WmSpeedModel).ShareField($m.Field, (Get-WmWidth ([string]$global:WmApp.Settings.PlanBand))); $m.Kind = 'speed'
+        $m.Title = $m.Title.Replace('Predicted signal', 'Predicted speed')
+    }
+    if ($m.Kind -eq 'speed') { $m.Title = ($m.Title -creplace '^Signal', 'Speed' -creplace '^Strongest signal', 'Speed') + (' - % of {0:N0} Mbps' -f [double]$global:WmApp.Settings.UplinkMbps) }
     Set-WmAreaMask $m.Field $g ($Source -ne 'survey')
     if ($m.Kind -eq 'areas') { $m.Bmp = [WifiMap.HeatEngine]::Paint($m.Field, $g.W, $g.H, $null, $script:Areas, $true) }
     else {
-        $sc = $(if ($m.Kind -eq 'count') { $script:CountScale } else { Get-WmScale })
+        $sc = $(if ($m.Kind -eq 'count') { $script:CountScale } elseif ($m.Kind -eq 'speed') { Get-WmSpeedScale } else { Get-WmScale })
         $m.Bmp = [WifiMap.HeatEngine]::Paint($m.Field, $g.W, $g.H, $sc.Stops, $sc.Rgb, $false)
     }
     $m
@@ -147,7 +161,7 @@ function Set-WmAreaMask {
 
 function Get-WmFieldStats {
     param($Field)
-    $s = [WifiMap.HeatEngine]::Stats($Field, [double[]]@(-60, -67, -75, [double]$global:WmApp.Settings.TargetDbm))
+    $s = [WifiMap.HeatEngine]::Stats($Field, [double[]]@(-60, -67, -75, (Get-WmTargetDbm)))
     @{ Good = $s[0]; Ok = $s[1]; Slow = $s[2]; Target = $s[3]; Min = $s[4]; Avg = $s[5]; Cells = [int]$s[6] }
 }
 

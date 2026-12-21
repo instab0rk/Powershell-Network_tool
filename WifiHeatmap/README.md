@@ -23,20 +23,39 @@ If Windows warns about downloaded files, run this once in the folder:
 2. **Set scale:** click two points and type the distance between them.
 3. **Walk:** click where you start, walk straight at an even, slow pace, and click where you are at every turn or stop. Press Esc when done. Your readings are spread along the line by time.
    Or **Stand:** click where you are and hold still for a few seconds. More accurate.
-4. Choose what to show: signal of one network, one access point or this PC's connection, which access point is strongest where, or how many you can hear.
+4. When you finish, the tool asks for your internet speed (first time only) and for one click on the first access point, the one that cannot be moved. Then it marks where new access points should go.
+5. Choose what to show: one network, one access point or this PC's connection, which access point is strongest where, or how many you can hear.
 
 A PC cannot know where it is indoors, so the clicks are needed. A full scan takes a few seconds; walk slowly, about one step a second.
 
-| Colour | Signal | Means |
-|---|---|---|
-| Green | -60 dBm or better | good |
-| Yellow | about -67 dBm | OK for video calls |
-| Orange | about -75 dBm | slow, drop-outs |
-| Red | -80 dBm or worse | hardly usable |
+## The speed goal and the colours
+
+The goal is "at least 80% of the internet line everywhere". Change it with the **Goal** button. The map follows it:
+
+| Colour | Means |
+|---|---|
+| Green | at the goal or better |
+| Yellow | just below the goal |
+| Orange | well below, about half |
+| Red | far below |
+
+**Colours: signal (dBm)** switches back to plain signal strength (green from -60, yellow -67, orange -75, red -80 dBm).
+
+The speed is calculated from signal, band, channel width and Wi-Fi generation, not measured. It is what one device with two antennas should get when nobody else is using that access point. If the goal is more than the Wi-Fi can give, the tool says so instead of suggesting places.
+
+## Automatic suggestions
+
+They come after every walk, in both tabs, and again when you change the goal. **Suggest places** does it by hand; Settings can turn it off.
+
+- **Fixed AP** is the first access point. It cannot be dragged, and suggestions keep it. Where you walked, its measured signal is used.
+- Other access points you already have count as movable. Mark one that has to stay with **Add AP** in the Planner tab.
+- If the survey already meets the goal, nothing is suggested.
+- **Of the floor** (98%) is how much must reach the goal. The last corners behind a wall can cost an extra access point.
+- Every access point is assumed to have a network cable. A wireless mesh link often halves the speed or worse.
 
 ## Plan access points (Planner tab)
 
-**Quick, from the drawing:** set the scale, draw the walls with their material, press **Suggest places**. It finds the fewest access points that reach the goal, and suggests channels. Drag an access point to move it; moved ones stay when you search again.
+**Quick, from the drawing:** set the scale, draw the walls with their material, press **Suggest places**. It finds the fewest access points that reach the speed goal, and suggests channels. Drag an access point to move it; moved ones stay when you search again.
 
 **Better, by walking:** this needs no network, only a phone.
 
@@ -81,7 +100,7 @@ Launcher\            source of the exe
 src\Core\            settings, projects, log
 src\Wifi\            live scanning, demo signals, channels
 src\Heatmap\         recording while walking, turning readings into a map
-src\Planner\         walls, prediction, placement, test walks, calibration
+src\Planner\         walls, speed goal, prediction, placement, test walks, calibration
 src\Terminal\        the terminal and its extra commands
 src\UI\              themes, controls, map, panels, tabs, window
 src\Native\          small C# parts: Windows Wi-Fi API, map calculations, window helpers

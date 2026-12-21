@@ -85,6 +85,11 @@ function New-WmSettingsTab {
     Add-WmSection $cols[0] 'MEASURING' @((New-WmLabel 'Wi-Fi adapter' 'sub'), $ad,
         (New-WmStepper 'Reach of a reading' { Get-WmSetting 'RadiusM' } { param($v) $global:WmApp.Settings.RadiusM = [double]$v; Update-WmMap -Now } 1 2 20 'm' 160 'A measurement colours the map this far around it. Further away stays blank.'),
         (New-WmCheck 'sound when a Stand reading is done' { Get-WmSetting 'Beep' } { param($v) $global:WmApp.Settings.Beep = $v }))
+    $gen = New-WmDrop { foreach ($g in 5, 6, 7) { @{ Text = ('Wi-Fi {0}' -f $g); Value = $g } } } { [int](Get-WmSetting 'WifiGen') } { param($v) $global:WmApp.Settings.WifiGen = [int]$v; Update-WmGoalChange } 262 'The older one of your access points and your devices decides'
+    Update-WmDrop $gen
+    Add-WmSection $cols[1] 'SPEED GOAL' @((New-WmLabel 'Access points and devices' 'sub'), $gen,
+        (New-WmStepper 'Antennas in devices' { Get-WmSetting 'Streams' } { param($v) $global:WmApp.Settings.Streams = [int]$v; Update-WmGoalChange } 1 1 4 '' 160 'Nearly every phone and laptop has 2.'),
+        (New-WmCheck 'suggest places after every walk' { Get-WmSetting 'AutoSuggest' } { param($v) $global:WmApp.Settings.AutoSuggest = $v }))
     Add-WmSection $cols[0] 'PLANNER' @(
         (New-WmStepper 'AP power 2.4 GHz' { Get-WmSetting 'Power24' } { param($v) $global:WmApp.Settings.Power24 = [int]$v; Update-WmMap -Now } 1 5 30 'dBm' 160 'Transmit power (EIRP) from the data sheet. In Europe at most 20 dBm on 2.4 GHz.'),
         (New-WmStepper 'AP power 5 GHz' { Get-WmSetting 'Power5' } { param($v) $global:WmApp.Settings.Power5 = [int]$v; Update-WmMap -Now } 1 5 36 'dBm' 160),

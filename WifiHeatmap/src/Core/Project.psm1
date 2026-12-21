@@ -34,8 +34,8 @@ function New-WmProject {
         Areas   = New-Object System.Collections.ArrayList      # X Y W H
         Samples = New-Object System.Collections.ArrayList      # X Y T Run Full Grp R
         Runs    = New-Object System.Collections.ArrayList      # Id Name X Y Ssid
-        Aps     = New-Object System.Collections.ArrayList      # X Y Name Auto Channel
-        Model   = $null                                        # calibration: N K Err Points
+        Aps     = New-Object System.Collections.ArrayList      # X Y Name Auto Channel Main
+        Model   = $null                                        # calibration: N K Err Points, and MainA .. of the locked access point
         Demo    = $false; NextGrp = 1; Version = 0
     }
     Set-WmBlankPlan $p $WidthM $HeightM
@@ -87,15 +87,15 @@ function Export-WmSamples {
     param($Project, [string]$Path)
     $sw = New-Object System.IO.StreamWriter($Path, $false, (New-Object System.Text.UTF8Encoding $true))
     try {
-        $sw.WriteLine('Sample,TimeUtc,X,Y,XMetres,YMetres,Run,FullScan,Group,Bssid,Ssid,Rssi,FreqMHz')
+        $sw.WriteLine('Sample,TimeUtc,X,Y,XMetres,YMetres,Run,FullScan,Group,Bssid,Ssid,Rssi,FreqMHz,WidthMHz')
         $n = 0
         foreach ($s in $Project.Samples) {
             $n++
             $xm = ''; $ym = ''
             if ($Project.Mpp -gt 0) { $xm = ($s.X * $Project.Mpp).ToString('F2', $script:Inv); $ym = ($s.Y * $Project.Mpp).ToString('F2', $script:Inv) }
             $head = '{0},{1},{2},{3},{4},{5},{6},{7},{8},' -f $n, $s.T.ToString('o', $script:Inv), $s.X.ToString('F1', $script:Inv), $s.Y.ToString('F1', $script:Inv), $xm, $ym, $s.Run, [int]$s.Full, $s.Grp
-            if (@($s.R).Count -eq 0) { $sw.WriteLine($head + ',,,'); continue }
-            foreach ($r in $s.R) { $sw.WriteLine($head + $r.Bssid + ',' + (ConvertTo-WmCsvField $r.Ssid) + ',' + $r.Rssi + ',' + $r.FreqMHz) }
+            if (@($s.R).Count -eq 0) { $sw.WriteLine($head + ',,,,'); continue }
+            foreach ($r in $s.R) { $sw.WriteLine($head + $r.Bssid + ',' + (ConvertTo-WmCsvField $r.Ssid) + ',' + $r.Rssi + ',' + $r.FreqMHz + ',' + $r.WidthMHz) }
         }
     } finally { $sw.Dispose() }
 }
@@ -120,7 +120,7 @@ function Import-WmSamples {
         }
         if ($q.Bssid -ne '') {
             $r = New-Object WifiMap.ApReading
-            $r.Bssid = $q.Bssid; $r.Ssid = $q.Ssid; $r.Rssi = [int]$q.Rssi; $r.FreqMHz = [int]$q.FreqMHz
+            $r.Bssid = $q.Bssid; $r.Ssid = $q.Ssid; $r.Rssi = [int]$q.Rssi; $r.FreqMHz = [int]$q.FreqMHz; $r.WidthMHz = [int]$q.WidthMHz      # 0 in files from before the speed goal
             $r.Band = [WifiMap.WlanScanner]::FreqToBand($r.FreqMHz); $r.Channel = [WifiMap.WlanScanner]::FreqToChannel($r.FreqMHz)
             $list.Add($r)
         }
@@ -172,7 +172,10 @@ function Import-WmProject {
             [void]$p[$k].Add($h)
         }
     }
-    if ($null -ne $o.Model) { $p.Model = @{ N = [double]$o.Model.N; K = [double]$o.Model.K; Err = [double]$o.Model.Err; Points = [int]$o.Model.Points } }
+    if ($null -ne $o.Model) {
+        $p.Model = @{ N = [double]$o.Model.N; K = [double]$o.Model.K; Err = [double]$o.Model.Err; Points = [int]$o.Model.Points }
+        if ([string]$o.Model.MainBssid -ne '') { foreach ($k in 'MainBssid', 'MainSsid', 'MainBand') { $p.Model[$k] = [string]$o.Model.$k }; $p.Model.MainA = [double]$o.Model.MainA; $p.Model.MainChannel = [int]$o.Model.MainChannel }
+    }
     Import-WmSamples $p (Join-Path $dir 'samples.csv')
     $p
 }

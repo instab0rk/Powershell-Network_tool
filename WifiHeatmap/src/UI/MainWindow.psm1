@@ -179,7 +179,7 @@ function Invoke-WmKey {
         return $false
     }
     if ($n -eq 27) {
-        if ($app.Rec.Mode -ne 'none') { Stop-WmMeasure; Save-WmNow }
+        if ($app.Rec.Mode -ne 'none') { Complete-WmMeasure; return $true }
         if ($app.Page -in 'survey', 'plan') { Set-WmTool ''; Update-WmMap -Now }
         return $true
     }

@@ -62,12 +62,12 @@ try {
 
     $global:WmApp = @{
         Root = $root; AppDir = $appDir; DataDir = $data; Settings = @{}; Project = $null; Demo = $false
-        Rec = $null; Form = $null; Page = 'survey'; Scale = 1.0; LastPos = $null; LastScan = $null; BestRuns = $null
+        Rec = $null; Form = $null; Page = 'survey'; Scale = 1.0; LastPos = $null; LastScan = $null; PlanNote = ''; BestRuns = $null
         Dirty = $false; StatsDirty = $true; Errors = (New-Object System.Collections.ArrayList); OnShown = $null
         SetStatus = $null; SetReadout = $null; SetHint = $null; ApplyTheme = $null
         View = @{ Map = 'signal'; Net = '*any'; Bssid = ''; Band = 'all'; Heat = $true; Points = $true; Walls = $true; PlanMap = 'signal'; Run = 0; Material = 'drywall' }
     }
-    foreach ($m in 'Core\Settings', 'Core\Project', 'Wifi\Scanner', 'Wifi\Channels', 'Heatmap\Survey', 'Heatmap\Field', 'Planner\Planner', 'UI\Theme', 'UI\Controls', 'UI\MapView', 'Terminal\Terminal', 'UI\Panels', 'UI\Tabs', 'UI\MainWindow') {
+    foreach ($m in 'Core\Settings', 'Core\Project', 'Wifi\Scanner', 'Wifi\Channels', 'Heatmap\Survey', 'Heatmap\Field', 'Planner\Speed', 'Planner\Planner', 'UI\Theme', 'UI\Controls', 'UI\MapView', 'Terminal\Terminal', 'UI\Panels', 'UI\Tabs', 'UI\MainWindow') {
         Import-Module (Join-Path $appDir ('src\{0}.psm1' -f $m)) -DisableNameChecking -Global -Force
     }
     Import-WmSettings

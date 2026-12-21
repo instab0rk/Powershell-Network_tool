@@ -118,7 +118,8 @@ function Invoke-WmMouseDown {
             $t.P1 = $s; Update-WmMap
         }
         'area' { $t.P1 = $q }
-        'ap' { [void]$p.Aps.Add(@{ X = $q.X; Y = $q.Y; Name = ''; Auto = $false; Channel = 0 }); Update-WmApNames; Set-WmPlanChannels ([string]$app.Settings.PlanBand); $app.View.PlanMap = 'signal'; $app.Dirty = $true; Update-WmMap -Now }
+        'ap' { [void]$p.Aps.Add(@{ X = $q.X; Y = $q.Y; Name = ''; Auto = $false; Channel = 0; Main = $false }); Update-WmApNames; Set-WmPlanChannels ([string]$app.Settings.PlanBand); $app.View.PlanMap = 'signal'; $app.Dirty = $true; Update-WmMap -Now }
+        'main' { Set-WmMainAp $q }
         'test' {
             $r = Add-WmRun $q.X $q.Y; $app.Dirty = $true; $app.View.PlanMap = 'test'
             Set-WmTool ''
@@ -126,7 +127,7 @@ function Invoke-WmMouseDown {
             Update-WmMap -Now
         }
         'erase' { if (Remove-WmNearest $q) { $app.Dirty = $true; Update-WmMap -Now } }
-        default { if ($app.Page -eq 'plan') { $script:Mouse.Ap = Find-WmAp $q } }
+        default { if ($app.Page -eq 'plan') { $script:Mouse.Ap = Find-WmAp $q; if ($null -ne $script:Mouse.Ap -and $script:Mouse.Ap.Main) { $script:Mouse.Ap = $null; & $app.SetStatus 'This access point is fixed. Press Fixed AP to give it another place.' 'Sub' } } }
     }
     Update-WmPanels
 }
@@ -204,6 +205,7 @@ function Show-WmReadout {
             $v = $m.Field[$i]
             if (-not [single]::IsNaN($v)) {
                 if ($m.Kind -eq 'signal') { $t += '   {0:N0} dBm ({1})' -f $v, (Get-WmSignalWord $v) }
+                elseif ($m.Kind -eq 'speed') { $t += '   {0:N0}% of the uplink, {1:N0} Mbps' -f $v, ($v / 100.0 * $global:WmApp.Settings.UplinkMbps) }
                 elseif ($m.Kind -eq 'count') { $t += '   about {0:N0} access points' -f $v }
                 else { $t += '   ' + $m.Labels[[int]$v] }
             }
@@ -316,10 +318,11 @@ function Invoke-WmPaintPlan {
         if ($run -ge 0 -and $app.View.Points) {
             $net = $app.View.Net; $bs = $app.View.Bssid; $bd = $app.View.Band
             if ($run -gt 0) { $r = Get-WmActiveRun; $net = '*any'; $bs = ''; $bd = 'all'; if ($null -ne $r -and [string]$r.Ssid -ne '') { $net = [string]$r.Ssid } }
-            $sv = Get-WmSampleValues $run $net $bs $bd
+            $sp = $app.Settings.ColourBy -eq 'speed' -and ($run -gt 0 -or $app.View.Map -eq 'signal')
+            $sv = Get-WmSampleValues $run $net $bs $bd -Speed:$sp
             $n = $sv.X.Length
             if ($n -gt 0) {
-                $xs = New-Object 'single[]' $n; $ys = New-Object 'single[]' $n; $cs = New-Object 'int[]' $n; $sc = Get-WmScale
+                $xs = New-Object 'single[]' $n; $ys = New-Object 'single[]' $n; $cs = New-Object 'int[]' $n; $sc = $(if ($sp) { Get-WmSpeedScale } else { Get-WmScale })
                 for ($i = 0; $i -lt $n; $i++) { $xs[$i] = $V.X + $sv.X[$i] * $z; $ys[$i] = $V.Y + $sv.Y[$i] * $z; $cs[$i] = [WifiMap.HeatEngine]::Ramp($sv.V[$i], $sc.Stops, $sc.Rgb).ToArgb() }
                 [WifiMap.HeatEngine]::Dots($G, $xs, $ys, $cs, [single](8 * $S), $Ink.Back)
             }
@@ -334,17 +337,18 @@ function Invoke-WmPaintPlan {
                 $pen.Color = $Ink.Pc; $pen.Width = [single](1.6 * $S); $G.DrawPolygon($pen, $tri)
                 $brush.Color = $Ink.Pc; $G.DrawString(([string]$t.Name).Replace('Position ', ''), $f, $brush, [single]($x + $q), [single]($y - $q))
             }
-            $i = 0
+        }
+        # access points also show on the survey, as the suggestion that belongs to it
+        if ($app.Page -eq 'plan' -or $app.Rec.Mode -eq 'none') {
             foreach ($a in $p.Aps) {
                 $x = [single]($V.X + $a.X * $z); $y = [single]($V.Y + $a.Y * $z); $q = [single](9 * $S)
                 $brush.Color = $Ink.Back; $G.FillEllipse($brush, ($x - $q - 2), ($y - $q - 2), ($q * 2 + 4), ($q * 2 + 4))
                 $pen.Color = $Ink.Gw; $pen.Width = [single](2 * $S); $G.DrawEllipse($pen, ($x - $q), ($y - $q), ($q * 2), ($q * 2))
-                $brush.Color = $Ink.Gw; $G.FillEllipse($brush, [single]($x - 3.5 * $S), [single]($y - 3.5 * $S), [single](7 * $S), [single](7 * $S))
+                $brush.Color = $Ink.Gw; $h = $(if ($a.Main) { 9 } else { 3.5 }); $G.FillEllipse($brush, [single]($x - $h * $S), [single]($y - $h * $S), [single](2 * $h * $S), [single](2 * $h * $S))
                 $lab = [string]$a.Name; if ($a.Channel -gt 0) { $lab += ' ch{0}' -f $a.Channel }
                 $sz = $G.MeasureString($lab, $f)
                 $brush.Color = [System.Drawing.Color]::FromArgb(215, $Ink.Back); $G.FillRectangle($brush, [single]($x - $sz.Width / 2), [single]($y + $q + 3), $sz.Width, $sz.Height)
                 $brush.Color = $Ink.Hi; $G.DrawString($lab, $f, $brush, [single]($x - $sz.Width / 2), [single]($y + $q + 3))
-                $i++
             }
         }
     } finally { $brush.Dispose(); $pen.Dispose() }
@@ -377,6 +381,7 @@ function Invoke-WmPaintLegend {
         $b.Color = $Ink.Text; $G.DrawString($m.Title, $f, $b, [single]($X + 6 * $S), [single]($Y - $h + 3 * $S))
         $lo = -90.0; $hi = -45.0; $sc = Get-WmScale; $marks = @(@(-80, 'weak'), @(-67, 'OK'), @(-60, 'good'))
         if ($m.Kind -eq 'count') { $lo = 0.0; $hi = 6.0; $sc = Get-WmCountScale; $marks = @(@(1, ''), @(2, ''), @(4, '')) }
+        if ($m.Kind -eq 'speed') { $gp = [double]$global:WmApp.Settings.SpeedPct; $lo = 0.0; $hi = 100.0; $sc = Get-WmSpeedScale; $marks = @(@(0, '%'), @((0.5 * $gp), ''), @($gp, 'goal')) }
         $yy = $Y - $h + $lh + 5 * $S
         for ($i = 0; $i -lt $w; $i += 2) { $b.Color = [WifiMap.HeatEngine]::Ramp($lo + ($hi - $lo) * $i / $w, $sc.Stops, $sc.Rgb); $G.FillRectangle($b, [single]($X + 8 * $S + $i), [single]$yy, 2, [single](8 * $S)) }
         $b.Color = $Ink.Text

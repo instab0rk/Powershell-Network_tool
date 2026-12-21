@@ -53,8 +53,39 @@ function Get-WmPlanLayers {
     $p = $global:WmApp.Project; $g = Get-WmGrid
     $w = Get-WmWallSet $Band; $m = Get-WmModel $Band
     $l = New-Object 'System.Collections.Generic.List[single[]]'
-    foreach ($a in $p.Aps) { $l.Add([WifiMap.HeatEngine]::Predict($w, $m, $a.X, $a.Y, $g.W, $g.H, $p.Width, $p.Height)) }
+    foreach ($a in $p.Aps) {
+        if ($a.Main) { $l.Add((Get-WmMainLayer $a $Band)) }
+        else { $l.Add([WifiMap.HeatEngine]::Predict($w, $m, $a.X, $a.Y, $g.W, $g.H, $p.Width, $p.Height)) }
+    }
     , $l.ToArray()
+}
+
+function Get-WmMainAp { foreach ($a in $global:WmApp.Project.Aps) { if ($a.Main) { return $a } }; $null }
+
+# The locked access point: what the survey measured of it, and in places nobody walked the
+# prediction with its measured strength. Without a survey it is predicted like the others.
+function Get-WmMainLayer {
+    param($Ap, [string]$Band)
+    $p = $global:WmApp.Project; $g = Get-WmGrid; $m = Get-WmModel $Band
+    $known = $null -ne $p.Model -and [string]$p.Model.MainBssid -ne '' -and [string]$p.Model.MainBand -eq $Band
+    if ($known) { $m.At1m = [double]$p.Model.MainA }
+    $f = [WifiMap.HeatEngine]::Predict((Get-WmWallSet $Band), $m, $Ap.X, $Ap.Y, $g.W, $g.H, $p.Width, $p.Height)
+    if ($known) {
+        $me = Get-WmMeasuredField (Get-WmSampleValues 0 '*any' ([string]$p.Model.MainBssid))
+        if ($null -ne $me) { $f = [WifiMap.HeatEngine]::Overlay($f, $me) }
+    }
+    , $f
+}
+
+# Which radio in the survey is the locked access point: the strongest one next to it.
+function Find-WmMainRadio {
+    param([string]$Band)
+    $p = $global:WmApp.Project; $a = Get-WmMainAp
+    if ($null -eq $a) { return $null }
+    $near = @($p.Samples | Where-Object { $_.Run -eq 0 -and $_.Full } | Sort-Object { [Math]::Pow($_.X - $a.X, 2) + [Math]::Pow($_.Y - $a.Y, 2) } | Select-Object -First 3)
+    $best = $null
+    foreach ($s in $near) { foreach ($q in $s.R) { if ($q.Band -eq $Band -and ($null -eq $best -or $q.Rssi -gt $best.Rssi)) { $best = $q } } }
+    $best
 }
 
 # The rectangles that need coverage: drawn by the user, else around the walls, else the whole plan.
@@ -87,6 +118,8 @@ function Get-WmPointsIn {
 function Start-WmPlan {
     $p = $global:WmApp.Project; $s = $global:WmApp.Settings
     if ($p.Mpp -le 0) { throw 'Set the scale of the floor plan first.' }
+    $goal = Get-WmGoal
+    if (-not $goal.Possible) { throw (Get-WmGoalText) }
     $band = [string]$s.PlanBand
     $rects = Get-WmCoverRects
     $j = New-Object WifiMap.PlanJob
@@ -97,10 +130,15 @@ function Start-WmPlan {
     $ok = @(for ($i = 0; $i -lt $a.X.Length; $i++) { if ($j.Walls.Nearest($a.X[$i], $a.Y[$i]) * $p.Mpp -ge 0.3) { $i } })
     if ($ok.Count -eq 0) { $ok = @(0..($a.X.Length - 1)) }
     $j.CandX = [double[]]@($ok | ForEach-Object { $a.X[$_] }); $j.CandY = [double[]]@($ok | ForEach-Object { $a.Y[$_] })
-    $keep = @($p.Aps | Where-Object { -not $_.Auto })
+    $main = Get-WmMainAp
+    if ($null -ne $main) {
+        $f = Get-WmMainLayer $main $band; $g = Get-WmGrid; $kx = $g.W / $p.Width; $ky = $g.H / $p.Height
+        $j.FixedRssi = [double[]]@(for ($i = 0; $i -lt $j.CellX.Length; $i++) { $f[[Math]::Min($g.H - 1, [int][Math]::Floor($j.CellY[$i] * $ky)) * $g.W + [Math]::Min($g.W - 1, [int][Math]::Floor($j.CellX[$i] * $kx))] })
+    }
+    $keep = @($p.Aps | Where-Object { -not $_.Auto -and -not $_.Main })
     $j.FixedX = [double[]]@($keep | ForEach-Object { $_.X }); $j.FixedY = [double[]]@($keep | ForEach-Object { $_.Y })
-    $j.Target = [double]$s.TargetDbm; $j.Goal = [double]$s.GoalPct / 100.0
-    $j.MaxAps = [Math]::Max(0, [int]$s.MaxAps - $keep.Count)
+    $j.Target = $goal.Dbm; $j.Goal = [double]$s.CoverPct / 100.0
+    $j.MaxAps = [Math]::Max(0, [int]$s.MaxAps - $keep.Count - [int]($null -ne $main))
     $script:Job = $j
     $j.Start()
 }
@@ -114,13 +152,13 @@ function Complete-WmPlan {
     if ($j.Error -ne '') { throw $j.Error }
     $p = $global:WmApp.Project
     foreach ($a in @($p.Aps | Where-Object { $_.Auto })) { $p.Aps.Remove($a) }
-    foreach ($i in $j.Picked) { [void]$p.Aps.Add(@{ X = $j.CandX[$i]; Y = $j.CandY[$i]; Name = ''; Auto = $true; Channel = 0 }) }
+    foreach ($i in $j.Picked) { [void]$p.Aps.Add(@{ X = $j.CandX[$i]; Y = $j.CandY[$i]; Name = ''; Auto = $true; Channel = 0; Main = $false }) }
     Update-WmApNames
     Set-WmPlanChannels ([string]$global:WmApp.Settings.PlanBand)
     $j.Coverage
 }
 
-function Update-WmApNames { $n = 1; foreach ($a in $global:WmApp.Project.Aps) { $a.Name = 'AP{0}' -f $n; $n++ } }
+function Update-WmApNames { $n = 1; foreach ($a in $global:WmApp.Project.Aps) { $a.Name = 'AP{0}' -f $n; if ($a.Main) { $a.Name += ' fixed' }; $n++ } }
 
 # ---------------------------------------------------------------- test positions (measured)
 function Get-WmActiveRun {
@@ -169,7 +207,7 @@ function Update-WmBestRuns {
     $cells = (Get-WmFieldStats $all).Cells
     $single = @(for ($i = 0; $i -lt $runs.Count; $i++) { $s = Get-WmFieldStats $layers[$i]; [pscustomobject]@{ Name = $runs[$i].Name; Share = $s.Target * $s.Cells / [Math]::Max(1, $cells) } })
     $pick = New-Object System.Collections.ArrayList; $cur = $null; $share = 0.0
-    $goal = [double]$global:WmApp.Settings.GoalPct / 100.0
+    $goal = [double]$global:WmApp.Settings.CoverPct / 100.0
     while ($pick.Count -lt $runs.Count -and $share -lt $goal) {
         $bestI = -1; $bestS = $share; $bestF = $null
         for ($i = 0; $i -lt $runs.Count; $i++) {
@@ -187,26 +225,34 @@ function Update-WmBestRuns {
     $global:WmApp.BestRuns
 }
 
-# Learns the building's dampening from all test walks together.
+# Learns the building's dampening from all test walks, and from the survey when the locked access
+# point is on the map. Every transmitter may have its own strength.
 function Invoke-WmCalibration {
     $p = $global:WmApp.Project
     if ($p.Mpp -le 0) { throw 'Set the scale of the floor plan first.' }
-    $d = New-Object System.Collections.Generic.List[double]; $w = New-Object System.Collections.Generic.List[double]; $v = New-Object System.Collections.Generic.List[double]
-    $sets = @{}
-    foreach ($r in $p.Runs) {
+    $band = [string]$global:WmApp.Settings.PlanBand
+    $d = New-Object System.Collections.Generic.List[double]; $w = New-Object System.Collections.Generic.List[double]; $v = New-Object System.Collections.Generic.List[double]; $gr = New-Object System.Collections.Generic.List[int]
+    $sets = @{}; $src = New-Object System.Collections.ArrayList
+    $radio = Find-WmMainRadio $band; $main = Get-WmMainAp
+    if ($null -ne $radio) { [void]$src.Add(@{ Run = 0; X = $main.X; Y = $main.Y; Ssid = ''; Bssid = $radio.Bssid }) }
+    foreach ($r in $p.Runs) { [void]$src.Add(@{ Run = $r.Id; X = $r.X; Y = $r.Y; Ssid = [string]$r.Ssid; Bssid = '' }) }
+    $n = 0
+    foreach ($r in $src) {
         foreach ($s in $p.Samples) {
-            if ($s.Run -ne $r.Id -or -not $s.Full) { continue }
+            if ($s.Run -ne $r.Run -or -not $s.Full) { continue }
             $hit = $null
-            foreach ($q in $s.R) { if ($q.Ssid -ceq $r.Ssid -and ($null -eq $hit -or $q.Rssi -gt $hit.Rssi)) { $hit = $q } }
+            foreach ($q in $s.R) { if ($(if ($r.Bssid -ne '') { $q.Bssid -eq $r.Bssid } else { $q.Ssid -ceq $r.Ssid }) -and ($null -eq $hit -or $q.Rssi -gt $hit.Rssi)) { $hit = $q } }
             if ($null -eq $hit) { continue }
             if (-not $sets.ContainsKey($hit.Band)) { $sets[$hit.Band] = Get-WmWallSet $hit.Band }
             $dx = $s.X - $r.X; $dy = $s.Y - $r.Y
-            $d.Add([Math]::Sqrt($dx * $dx + $dy * $dy) * $p.Mpp); $w.Add($sets[$hit.Band].Between($r.X, $r.Y, $s.X, $s.Y)); $v.Add($hit.Rssi)
+            $d.Add([Math]::Sqrt($dx * $dx + $dy * $dy) * $p.Mpp); $w.Add($sets[$hit.Band].Between($r.X, $r.Y, $s.X, $s.Y)); $v.Add($hit.Rssi); $gr.Add($n)
         }
+        $n++
     }
-    if ($d.Count -lt 8) { throw ('Only {0} usable readings from test walks. Walk through a few rooms with the test device running (at least 8 readings).' -f $d.Count) }
-    $c = [WifiMap.HeatEngine]::Calibrate($d.ToArray(), $w.ToArray(), $v.ToArray(), $(if ($p.Walls.Count -gt 0) { 2.2 } else { 3.0 }))
-    $p.Model = @{ N = $c[1]; K = $c[2]; Err = $c[3]; Points = $d.Count }
+    if ($d.Count -lt 8) { throw ('Only {0} usable readings. Walk through a few rooms first (at least 8 readings).' -f $d.Count) }
+    $c = [WifiMap.HeatEngine]::Calibrate($d.ToArray(), $w.ToArray(), $v.ToArray(), $gr.ToArray(), $n, $(if ($p.Walls.Count -gt 0) { 2.2 } else { 3.0 }))
+    $p.Model = @{ N = $c[0]; K = $c[1]; Err = $c[2]; Points = $d.Count }
+    if ($null -ne $radio) { $p.Model.MainA = $c[3]; $p.Model.MainBssid = $radio.Bssid; $p.Model.MainSsid = $radio.Ssid; $p.Model.MainBand = $band; $p.Model.MainChannel = $radio.Channel }
     $p.Model
 }
 

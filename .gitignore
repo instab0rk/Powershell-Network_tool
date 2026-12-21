@@ -1,2 +1,6 @@
 /Network_tool/Data/
 /Network_tool/NetworkTool.exe
+
+WifiHeatmap/Data/
+WifiHeatmap/WifiHeatmap.exe
+WifiHeatmap/start-error.log
